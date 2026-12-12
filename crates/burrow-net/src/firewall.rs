@@ -560,18 +560,18 @@ pub fn render_with(sandboxes: &[SandboxRules], control_plane: &[IpAddr], log: Dr
 /// for the others is kept: nothing has to be read back first, and the cost of
 /// the meter does not grow with the sandboxes already on the node.
 ///
-/// `added` is `None` for a sandbox already counted, as one that took over a
+/// `added` leaves out a sandbox already counted, as one that took over a
 /// standby's counters is.
 pub fn render_adding(
     sandboxes: &[SandboxRules],
     control_plane: &[IpAddr],
-    added: Option<&SandboxRules>,
+    added: &[&SandboxRules],
     log: DropLog,
 ) -> String {
     let mut out = render_policy(sandboxes, control_plane, log);
     let _ = writeln!(out, "add table inet {METER_TABLE}");
     render_meter_chains(&mut out);
-    if let Some(added) = added {
+    for added in added {
         render_counted(&mut out, added);
     }
     out
@@ -696,9 +696,13 @@ pub fn binding(sandbox: &SandboxRules) -> Option<Binding> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding(Vec<crate::nfset::Element>);
 
-/// Adds a [`binding`]'s elements in one transaction.
-pub async fn bind(binding: &Binding) -> Result<()> {
-    Ok(crate::nfset::add(&binding.0).await?)
+/// Adds every [`binding`]'s elements in one transaction.
+pub async fn bind(bindings: &[Binding]) -> Result<()> {
+    let elements: Vec<crate::nfset::Element> = bindings
+        .iter()
+        .flat_map(|binding| binding.0.iter().cloned())
+        .collect();
+    Ok(crate::nfset::add(&elements).await?)
 }
 
 /// Whether adding `sandbox` changes no rule but its own: it has no peer,
@@ -3707,7 +3711,7 @@ mod tests {
         other.tap = "bt2".into();
         let added = sandbox(Mode::Open);
         let all = [other, added.clone()];
-        let adding = render_adding(&all, &[], Some(&added), DropLog::Off);
+        let adding = render_adding(&all, &[], &[&added], DropLog::Off);
         assert!(!adding.contains("flush table inet burrow_meter"));
         assert!(adding.contains("add counter inet burrow_meter rx_10_99_0_6"));
         assert!(adding.contains("meter tx iifname \"bt1\" counter name \"tx_10_99_0_6\""));

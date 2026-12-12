@@ -11,6 +11,7 @@ mod ca;
 use burrow_common::caibx;
 mod chunks;
 mod cmdlogs;
+mod coalesce;
 mod coldboot;
 mod cpuid;
 mod credential;

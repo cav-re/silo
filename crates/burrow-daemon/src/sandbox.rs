@@ -25,6 +25,7 @@ use burrow_proto::api::v1::{LimitsOutcome, ResourceChange, ResourceOutcome};
 
 pub(crate) mod reclaim;
 mod recreate;
+mod rules;
 pub mod stats;
 pub use recreate::Replacement;
 
@@ -4227,16 +4228,22 @@ pub struct SandboxManager {
     /// Request rules already seen to have expired, by sandbox, position,
     /// domain and expiry, so each expiry is recorded and re-rendered once.
     expired_rules: Arc<std::sync::Mutex<std::collections::HashSet<ExpiredRule>>>,
-    /// Serialises the whole of [`SandboxManager::sync_firewall`].
+    /// Every change to the ruleset, applied in batches by one task at a time.
     ///
     /// The render is taken from a snapshot of the sandbox map, but applying it
     /// touches nftables, the proxy's policy table and the resolver's pins, none
-    /// of which are under that lock. Two syncs that overlapped could therefore
-    /// apply in the opposite order to the one they rendered in, leaving the
-    /// node enforcing an older ruleset than it believes, including one that
-    /// still names a sandbox that has been deleted. Held across snapshot,
-    /// render and apply, so the last render to start is the last to land.
+    /// of which are under that lock. Two renders that overlapped could
+    /// therefore apply in the opposite order to the one they rendered in,
+    /// leaving the node enforcing an older ruleset than it believes, including
+    /// one that still names a sandbox that has been deleted. One batch at a
+    /// time, each snapshot taken after its changes are made, so the last
+    /// render to start is the last to land.
+    firewall_queue: Arc<crate::coalesce::Coalescer<rules::Change, Result<(), Status>>>,
+    /// Held by the batch being applied, for what adds to the ruleset outside
+    /// it; see [`InspectionRedirect`].
     firewall: Arc<tokio::sync::Mutex<()>>,
+    /// Where rendered rules are applied.
+    nftables: Arc<dyn rules::Nftables>,
     /// Creates whose rules are in force before their sandbox is in the map;
     /// see [`SandboxManager::rule_ahead`].
     ruled_ahead: Arc<std::sync::Mutex<HashMap<String, Ruled>>>,
@@ -4548,7 +4555,9 @@ impl SandboxManager {
             #[cfg(test)]
             temp: None,
             warm_queue: Arc::new(tokio::sync::Mutex::new(())),
+            firewall_queue: Default::default(),
             firewall: Arc::new(tokio::sync::Mutex::new(())),
+            nftables: Arc::new(rules::System),
             ruled_ahead: Default::default(),
             applied_denied: Default::default(),
             applied_peerings: Default::default(),
@@ -5364,9 +5373,8 @@ impl SandboxManager {
 
     /// Reads every sandbox's cgroup and byte counters into its running totals.
     ///
-    /// Run on the reaper's tick, and again before any ruleset is applied: the
-    /// render flushes the counter table, so a sample taken afterwards would
-    /// have lost whatever was counted since the last one.
+    /// Run on the reaper's tick. A full render banks the byte counters alone
+    /// before it flushes them; see [`Self::bank_traffic`].
     pub async fn sample_usage(&self) {
         let traffic = match firewall::counters().await {
             Ok(traffic) => traffic,
@@ -5395,6 +5403,21 @@ impl SandboxManager {
             sandbox.ensure_feed();
         }))
         .await;
+    }
+
+    /// Reads every sandbox's byte counters into its running totals, as a
+    /// render that flushes the counter table needs first.
+    async fn bank_traffic(&self) {
+        let traffic = match self.nftables.counters().await {
+            Ok(traffic) => traffic,
+            Err(err) => {
+                tracing::debug!(%err, "could not read the byte counters");
+                Default::default()
+            }
+        };
+        for sandbox in self.sandboxes.lock().await.values() {
+            self.absorb_traffic(sandbox, &traffic, !sandbox.is_parked());
+        }
     }
 
     /// Folds a sandbox's byte counters into its totals, or, while it has no
@@ -6208,77 +6231,55 @@ impl SandboxManager {
     /// rules never landed is a sandbox whose network policy is not being
     /// enforced, and whoever asked for it has to hear about that.
     async fn sync_firewall(&self) -> Result<(), Status> {
-        // Held snapshot through apply: see the field's own comment for what
-        // overlapping syncs would otherwise leave the node enforcing.
-        let _ordered = self.firewall.lock().await;
-        self.render_firewall(None).await
+        self.update_firewall(rules::Change::Sync).await
     }
 
     /// Puts a provisioned sandbox in the map with its rules already in force.
     ///
-    /// Rendered with the sandbox and applied before it is inserted, under the
-    /// one firewall lock, so no other render can land in between and leave it
-    /// out. A failure registers nothing: the caller still holds the only
+    /// One ruled ahead moves in under the map's lock, which every render
+    /// takes its snapshot under, so no render sees it in neither place and
+    /// nothing is applied. Any other is rendered and applied before it is
+    /// inserted. A failure registers nothing: the caller still holds the only
     /// handle and tears the sandbox down, so the error it returns is true.
     /// The guest may be running already, but a tap the ruleset does not name
     /// has every packet dropped by the anti-spoofing chain, so it has had no
     /// network until now.
     async fn register(&self, sandbox: &Arc<RunningSandbox>) -> Result<(), Status> {
-        let _ordered = self.firewall.lock().await;
-        // Ruled ahead by [`Self::rule_ahead`]: every render since has carried
-        // it, so it moves into the map with its rules already in force.
-        let is_ruled = self
-            .ruled_ahead
-            .lock()
-            .unwrap()
-            .remove(sandbox.id())
-            .is_some();
-        if !is_ruled {
-            self.render_firewall(Some(&Ruled::of(sandbox))).await?;
+        {
+            let mut sandboxes = self.sandboxes.lock().await;
+            if self
+                .ruled_ahead
+                .lock()
+                .unwrap()
+                .remove(sandbox.id())
+                .is_some()
+            {
+                sandboxes.insert(sandbox.id().to_string(), Arc::clone(sandbox));
+                return Ok(());
+            }
         }
-        self.sandboxes
-            .lock()
+        self.update_firewall(rules::Change::Register(Arc::clone(sandbox)))
             .await
-            .insert(sandbox.id().to_string(), Arc::clone(sandbox));
-        Ok(())
     }
 
     /// Applies a sandbox's rules before it exists, so a create can have them
     /// land while its VM is still being made. Every render carries it until
     /// [`Self::register`] moves it into the map or [`Self::unrule`] drops it.
     ///
-    /// Runs to its end on a task of its own: a caller dropped part way
-    /// through must not leave an apply running behind an [`Self::unrule`]
-    /// that has already withdrawn it.
+    /// Applied on a task of its own, so a caller dropped part way through
+    /// does not leave an apply running behind an [`Self::unrule`] that has
+    /// already withdrawn it.
     async fn rule_ahead(&self, ruled: Ruled) -> Result<(), Status> {
-        let manager = self.clone();
-        tokio::spawn(async move { manager.rule_ahead_now(ruled).await })
+        self.update_firewall(rules::Change::Rule(Box::new(ruled)))
             .await
-            .map_err(|err| Status::internal(format!("applying the rules did not run: {err}")))?
-    }
-
-    async fn rule_ahead_now(&self, ruled: Ruled) -> Result<(), Status> {
-        let _ordered = self.firewall.lock().await;
-        {
-            let mut ahead = self.ruled_ahead.lock().unwrap();
-            if let Rules::TakenOver(standby) = &ruled.rules {
-                ahead.remove(standby);
-            }
-            ahead.insert(ruled.id.clone(), ruled.clone());
-        }
-        let rendered = self.render_firewall(Some(&ruled)).await;
-        if rendered.is_err() {
-            self.ruled_ahead.lock().unwrap().remove(&ruled.id);
-        }
-        rendered
     }
 
     /// Withdraws the rules of a create that failed after [`Self::rule_ahead`],
     /// if it got that far.
     async fn unrule(&self, id: &str) {
-        let _ordered = self.firewall.lock().await;
-        if self.ruled_ahead.lock().unwrap().remove(id).is_some()
-            && let Err(err) = self.render_firewall(None).await
+        if let Err(err) = self
+            .update_firewall(rules::Change::Unrule(id.to_string()))
+            .await
         {
             tracing::warn!(
                 sandbox = id,
@@ -6307,14 +6308,16 @@ impl SandboxManager {
         Err(err)
     }
 
-    /// Renders and applies the ruleset for every sandbox in the map, plus
-    /// `pending`. The caller holds the firewall lock.
-    async fn render_firewall(&self, added: Option<&Ruled>) -> Result<(), Status> {
+    /// Renders and applies the ruleset for every sandbox in the map and every
+    /// one ruled ahead. `added` are those ruled ahead since the last render,
+    /// which are added alone where they can be unless `is_full`. Called by
+    /// the batch being applied, which holds the firewall lock.
+    async fn render_firewall(&self, added: &[Ruled], is_full: bool) -> Result<(), Status> {
         // A full render flushes the counter table, so what it has counted has
         // to be banked before it is rebuilt. Adding a sandbox only adds its
         // own counters and leaves the rest counting.
-        if added.is_none() {
-            self.sample_usage().await;
+        if is_full {
+            self.bank_traffic().await;
         }
 
         let sandboxes = self.sandboxes.lock().await;
@@ -6323,11 +6326,9 @@ impl SandboxManager {
             .map(|sandbox| Ruled::of(sandbox))
             .collect();
         members.extend(self.ruled_ahead.lock().unwrap().values().cloned());
-        if let Some(added) = added
-            && !members.iter().any(|member| member.id == added.id)
-        {
-            members.push(added.clone());
-        }
+        // In one order whatever order the maps hold them in, so a ruleset is
+        // the same text for the same sandboxes however it came about.
+        members.sort_by(|a, b| a.id.cmp(&b.id));
         let all: Vec<&Ruled> = members.iter().collect();
         // nftables is Linux's. A node elsewhere renders the same policies for
         // its sandboxes' userspace stacks and needs no ruleset so long as none
@@ -6648,40 +6649,44 @@ impl SandboxManager {
         if !is_ruleset_needed {
             return Ok(());
         }
-        let added = added.and_then(|ruled| {
-            rules
-                .iter()
-                .find(|r| r.sandbox_id == ruled.id)
-                .map(|added| (added, &ruled.rules))
-        });
-        // Added on its own to the ruleset this node last applied in full,
+        let added: Vec<(&firewall::SandboxRules, &Rules)> = added
+            .iter()
+            .filter(|_| !is_full)
+            .filter_map(|ruled| {
+                rules
+                    .iter()
+                    .find(|r| r.sandbox_id == ruled.id)
+                    .map(|added| (added, &ruled.rules))
+            })
+            .collect();
+        // Added on their own to the ruleset this node last applied in full,
         // which holds everyone else already, when nothing else changes with
-        // it. A failure falls back to the full render, which a half-known
+        // them. A failure falls back to the full render, which a half-known
         // state is no reason to skip.
         let is_current = self.applied_denied.lock().unwrap().as_ref() == Some(&denied);
-        let is_added = match added.filter(|_| is_current) {
-            Some((added, kind)) => match self.add_alone(added, kind).await {
+        let is_added = !added.is_empty()
+            && is_current
+            && match self.add_alone(&added).await {
                 Some(Ok(())) => true,
                 Some(Err(err)) => {
-                    tracing::warn!(%err, "adding a sandbox's rules alone failed; rendering them all");
+                    tracing::warn!(%err, "adding sandboxes' rules alone failed; rendering them all");
                     false
                 }
                 None => false,
-            },
-            None => false,
-        };
+            };
         if !is_added {
             *self.applied_denied.lock().unwrap() = None;
-            let ruleset = match added {
-                Some((added, kind)) => firewall::render_adding(
-                    &rules,
-                    &denied,
-                    (!matches!(kind, Rules::TakenOver(_))).then_some(added),
-                    self.config.drop_log,
-                ),
-                None => firewall::render_with(&rules, &denied, self.config.drop_log),
+            let ruleset = if is_full {
+                firewall::render_with(&rules, &denied, self.config.drop_log)
+            } else {
+                let counted: Vec<&firewall::SandboxRules> = added
+                    .iter()
+                    .filter(|(_, kind)| !matches!(kind, Rules::TakenOver(_)))
+                    .map(|(added, _)| *added)
+                    .collect();
+                firewall::render_adding(&rules, &denied, &counted, self.config.drop_log)
             };
-            firewall::apply(&ruleset).await.map_err(|err| {
+            self.nftables.apply(&ruleset).await.map_err(|err| {
                 tracing::error!(%err, "failed to apply firewall ruleset");
                 Status::internal(format!("applying the firewall ruleset: {err}"))
             })?;
@@ -6692,26 +6697,39 @@ impl SandboxManager {
         Ok(())
     }
 
-    /// Adds one sandbox's rules to the ruleset this node applied, which holds
-    /// every other's: all of its own, a standby's, or, for a sandbox that
-    /// took over a standby's, its policy bound through set elements where it
-    /// can be and its remaining rules where it cannot. `None` when they
-    /// cannot be added alone.
+    /// Adds sandboxes' rules to the ruleset this node applied, which holds
+    /// every other's: all of a sandbox's own, a standby's, or, for a sandbox
+    /// that took over a standby's, its policy bound through set elements where
+    /// it can be and its remaining rules where it cannot. Each adds only what
+    /// matches its own tap or address, where order cannot matter, so one
+    /// script adds them all exactly as one script each would. `None` when
+    /// any cannot be added alone.
     async fn add_alone(
         &self,
-        added: &firewall::SandboxRules,
-        kind: &Rules,
+        added: &[(&firewall::SandboxRules, &Rules)],
     ) -> Option<burrow_net::Result<()>> {
         let log = self.config.drop_log;
-        let script = match kind {
-            Rules::Own => firewall::render_added(added, log)?,
-            Rules::Standby => firewall::render_premade(added, log),
-            Rules::TakenOver(_) => match firewall::binding(added) {
-                Some(binding) => return Some(firewall::bind(&binding).await),
-                None => firewall::render_binding(added, log)?,
-            },
-        };
-        Some(firewall::apply(&script).await)
+        let mut script = String::new();
+        let mut bindings = Vec::new();
+        for (added, kind) in added {
+            match kind {
+                Rules::Own => script.push_str(&firewall::render_added(added, log)?),
+                Rules::Standby => script.push_str(&firewall::render_premade(added, log)),
+                Rules::TakenOver(_) => match firewall::binding(added) {
+                    Some(binding) => bindings.push(binding),
+                    None => script.push_str(&firewall::render_binding(added, log)?),
+                },
+            }
+        }
+        if !bindings.is_empty()
+            && let Err(err) = self.nftables.bind(&bindings).await
+        {
+            return Some(Err(err));
+        }
+        if script.is_empty() {
+            return Some(Ok(()));
+        }
+        Some(self.nftables.apply(&script).await)
     }
 
     /// Cuts the tracked flows between each sandbox and the peers whose
