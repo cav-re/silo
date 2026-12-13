@@ -11,6 +11,10 @@ use burrow_proto::common::v1 as common;
 mod display;
 mod term;
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 type Client = BurrowClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, BearerAuth>,
 >;
