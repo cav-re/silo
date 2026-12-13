@@ -623,7 +623,10 @@ impl<R: AsyncRead + Unpin> Buffered<R> {
                             }
                         }
                     }
-                    if out.len() as u64 + size > limit {
+                    if (out.len() as u64)
+                        .checked_add(size)
+                        .is_none_or(|total| total > limit)
+                    {
                         return Err(too_large());
                     }
                     self.copy_exact(&mut out, size).await?;
@@ -1063,6 +1066,13 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_huge_chunk_size_cannot_wrap_the_body_limit() {
+        let body = "1\r\na\r\nffffffffffffffff\r\nb\r\n0\r\n\r\n";
+        let mut reader = Buffered::new(std::io::Cursor::new(body.as_bytes().to_vec()));
+        assert!(reader.read_body_whole(&Body::Chunked, 1024).await.is_err());
     }
 
     #[tokio::test]

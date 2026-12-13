@@ -366,6 +366,9 @@ impl Shared {
                 let Ok(segment) = TcpPacket::new_checked(payload) else {
                     return;
                 };
+                if segment.src_port() == 0 || segment.dst_port() == 0 {
+                    return;
+                }
                 if segment.syn() && !segment.ack() {
                     let key = (
                         segment.src_port(),

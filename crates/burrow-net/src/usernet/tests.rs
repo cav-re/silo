@@ -882,6 +882,18 @@ async fn an_unreachable_destination_is_reset() {
 }
 
 #[tokio::test]
+async fn a_syn_to_port_zero_is_dropped() {
+    let mut guest = Guest::attach(policy(NetworkMode::Open, &[], &[], &[])).await;
+    guest
+        .send_tcp(GUEST, remote(0), Segment::syn(40006, 5))
+        .await;
+    assert!(guest.recv_tcp(Duration::from_millis(200)).await.is_none());
+
+    guest.route(remote(7), echo_server().await);
+    guest.connect(40007, remote(7)).await;
+}
+
+#[tokio::test]
 async fn spoofed_sources_are_dropped() {
     let mut guest = Guest::attach(policy(NetworkMode::Open, &[], &[], &[])).await;
     guest.route(remote(7), echo_server().await);
