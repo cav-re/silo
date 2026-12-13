@@ -35,6 +35,8 @@ pub enum StoreError {
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error("gave up choosing a {0} under contention")]
     Contended(&'static str),
+    #[error("{0}")]
+    Unmigrated(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -537,6 +539,7 @@ pub struct Store {
 
 mod builds;
 mod leases;
+mod refuse_0_3;
 pub use builds::{BUILDING, DROPPED, FAILED, READY};
 pub use builds::{BuildRow, Finished, TagRow, TemplateRow};
 pub use leases::{
@@ -648,10 +651,12 @@ impl Store {
             .max_connections(4)
             .connect_with(options)
             .await?;
+        let store = Self {
+            db: Db::Sqlite(pool.clone()),
+        };
+        store.refuse_unmigrated_0_3().await?;
         SQLITE_MIGRATIONS.run(&pool).await?;
-        Ok(Self {
-            db: Db::Sqlite(pool),
-        })
+        Ok(store)
     }
 
     /// A private in-memory SQLite database, for tests. One connection, held
@@ -676,12 +681,14 @@ impl Store {
     /// default) or off.
     pub async fn connect_postgres(url: &str) -> Result<Self> {
         let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
+        let store = Self {
+            db: Db::Postgres(pool.clone()),
+        };
+        store.refuse_unmigrated_0_3().await?;
         // The migrator holds a Postgres advisory lock while it runs, so
         // replicas starting together apply each migration once.
         POSTGRES_MIGRATIONS.run(&pool).await?;
-        Ok(Self {
-            db: Db::Postgres(pool),
-        })
+        Ok(store)
     }
 
     /// Locks the rows a select reads until the transaction ends, where the
