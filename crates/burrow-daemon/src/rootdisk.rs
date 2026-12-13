@@ -1006,20 +1006,24 @@ async fn install_agent(image: &Path, agent: &Path) -> std::io::Result<()> {
 
 /// Which version of a template's image a base copies. Linux hands a freed
 /// inode to the next file at once, so an image replaced within a second keeps
-/// its inode and whole-second times; the change time in nanoseconds and the
-/// size tell the two apart.
+/// its inode and whole-second times; the birth time in nanoseconds and the
+/// size tell the two apart. Not the change time: every sandbox directory
+/// linking the image changes it, so no base would ever match.
 fn image_version(image: &Path) -> std::io::Result<String> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(image)?;
+    let born = meta
+        .created()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_nanos());
     Ok(format!(
-        "{}-{}-{}-{}.{}-{}.{}",
+        "{}-{}-{}-{}.{}-{born}",
         meta.dev(),
         meta.ino(),
         meta.size(),
         meta.mtime(),
         meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec()
     ))
 }
 
@@ -1441,6 +1445,20 @@ mod tests {
         spares.forget("t").await;
         assert_eq!(filled(&spares).await, 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A sandbox directory links its template's image, which must not make
+    /// the image look like a new version to the base made of it.
+    #[test]
+    fn linking_an_image_keeps_its_version() {
+        let dir = scratch("image-version");
+        let image = dir.join(IMAGE);
+        std::fs::write(&image, b"image").unwrap();
+        let before = image_version(&image).unwrap();
+        std::fs::hard_link(&image, dir.join("linked")).unwrap();
+        std::fs::remove_file(dir.join("linked")).unwrap();
+        assert_eq!(image_version(&image).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;
