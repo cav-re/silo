@@ -23,6 +23,32 @@ pub(crate) const METADATA_CIDR: Cidr = Cidr {
     prefix: 16,
 };
 
+/// Cloud metadata services outside link-local space, denied alongside
+/// [`METADATA_CIDR`]: Alibaba Cloud's, AWS's IPv6 endpoint and Google
+/// Cloud's IPv6 endpoint.
+pub(crate) const METADATA_ADDRESSES: [Cidr; 3] = [
+    Cidr {
+        addr: IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+        prefix: 32,
+    },
+    Cidr {
+        addr: IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+        prefix: 128,
+    },
+    Cidr {
+        addr: IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
+        prefix: 128,
+    },
+];
+
+/// Whether `destination` is a cloud metadata service.
+pub(crate) fn is_metadata(destination: IpAddr) -> bool {
+    METADATA_CIDR.contains(destination)
+        || METADATA_ADDRESSES
+            .iter()
+            .any(|cidr| cidr.contains(destination))
+}
+
 /// Ports allowlist mode hands to the egress proxy, which decides by name.
 pub const PROXIED_PORTS: [u16; 2] = [80, 443];
 
@@ -798,13 +824,13 @@ pub fn decide(
         return Verdict::Deny("destination is a control-plane address");
     }
 
+    if is_metadata(destination) {
+        return Verdict::Deny("destination is an internal or metadata address");
+    }
     let v4 = match destination {
         IpAddr::V4(v4) => v4,
         IpAddr::V6(v6) => return decide_v6(rules, node.pool, v6, transport, port),
     };
-    if METADATA_CIDR.contains(destination) {
-        return Verdict::Deny("destination is an internal or metadata address");
-    }
     let Some(denials) = &rules.denials else {
         return Verdict::Deny("policy has a malformed denial");
     };
@@ -1178,6 +1204,7 @@ mod tests {
             peer,
             neighbour,
             metadata,
+            Ipv4Addr::new(100, 100, 100, 200),
             control,
             node,
             HOST,
@@ -1236,7 +1263,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 14 * 9 * 12);
+        assert_eq!(checked, 14 * 10 * 12);
     }
 
     /// What the rendered ruleset does with the first packet of a new flow
@@ -1895,6 +1922,29 @@ mod tests {
             transport,
             port,
         )
+    }
+
+    #[test]
+    fn ipv6_metadata_services_are_denied_in_open_mode() {
+        let rules = Rules::new(
+            "sbx",
+            Mode::Open,
+            &[],
+            &[],
+            Deny::default(),
+            &open_peers(&[]),
+        );
+        for to in ["fd00:ec2::254", "fd20:ce::254"] {
+            assert_eq!(
+                decide_v6(&rules, to, Transport::Tcp, 80),
+                Verdict::Deny("destination is an internal or metadata address"),
+                "{to}"
+            );
+        }
+        assert_eq!(
+            decide_v6(&rules, "2001:db8::1", Transport::Tcp, 80),
+            Verdict::Direct
+        );
     }
 
     #[test]

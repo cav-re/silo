@@ -20,8 +20,8 @@ use crate::error::{NetError, Result};
 #[cfg(test)]
 use crate::policy::parse_cidr;
 use crate::policy::{
-    Cidr, Denials, IngressProtocol, IngressRule, METADATA_CIDR, Peering, PortDenial, Reach,
-    Transport,
+    Cidr, Denials, IngressProtocol, IngressRule, METADATA_ADDRESSES, METADATA_CIDR, Peering,
+    PortDenial, Reach, Transport,
 };
 /// Prefix shared by every burrow tap, used for interface wildcard matches.
 pub const TAP_PREFIX: &str = "bt";
@@ -1271,6 +1271,20 @@ fn render_sandbox_denials(out: &mut String, verb: &str, sandbox: &SandboxRules, 
         &format!("ip saddr {guest} ip daddr {METADATA_CIDR}"),
         Refusal::Internal,
     );
+    for cidr in METADATA_ADDRESSES {
+        let source = match cidr.is_v4() {
+            true => format!("ip saddr {guest}"),
+            false => format!("ip6 saddr {}", src6(sandbox)),
+        };
+        refuse(
+            out,
+            log,
+            verb,
+            "sandbox",
+            &format!("{source} {} {cidr}", cidr.daddr()),
+            Refusal::Internal,
+        );
+    }
     if sandbox.is_bound {
         policy_denials(out, verb, sandbox, log);
     }
@@ -1984,12 +1998,14 @@ fn nat_rules(out: &mut String, sandbox: &SandboxRules, with_masquerade: bool) {
     // interface guard the rule matches on destination port alone, so any
     // sandbox, including one in `none` mode, could hit its own gateway
     // address on a published port and be translated into a neighbour's
-    // service; a mesh peer could do the same across nodes.
+    // service; a mesh peer could do the same across nodes. Only traffic
+    // addressed to the host itself is translated: a packet routed through
+    // the node to another address on that port is not this node's to take.
     let external = external_only();
     for port in &sandbox.ports {
         let _ = writeln!(
             out,
-            "add rule ip {NAT_TABLE} prerouting {external} {} dport {} dnat to {}:{}",
+            "add rule ip {NAT_TABLE} prerouting {external} fib daddr type local {} dport {} dnat to {}:{}",
             port.protocol.keyword(),
             port.host_port,
             sandbox.guest_ip,
@@ -2922,6 +2938,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn metadata_services_outside_link_local_are_denied_in_every_mode() {
+        for mode in [Mode::None, Mode::Allowlist, Mode::Open] {
+            let ruleset = render(&[sandbox(mode)]);
+            for deny in [
+                "sandbox ip saddr 10.99.0.6 ip daddr 100.100.100.200/32 drop",
+                "sandbox ip6 saddr fd99:b070:0:1::2 ip6 daddr fd00:ec2::254/128 drop",
+                "sandbox ip6 saddr fd99:b070:0:1::2 ip6 daddr fd20:ce::254/128 drop",
+            ] {
+                assert!(ruleset.contains(deny), "{mode:?} lacks {deny}:\n{ruleset}");
+                assert!(
+                    ruleset.find(deny)
+                        < ruleset.find("sandbox ct state established,related accept")
+                );
+            }
+        }
+    }
+
     /// The metadata denial is not something an operator opts out of: it
     /// applies even to a sandbox that names the address as a peer, since
     /// nothing on the fleet legitimately lives there.
@@ -3378,7 +3412,9 @@ mod tests {
 
         let guard = format!("iifname != \"{TAP_PREFIX}*\" iifname != \"{MESH_INTERFACE}\"");
         assert!(
-            ruleset.contains(&format!("prerouting {guard} tcp dport 18080 dnat")),
+            ruleset.contains(&format!(
+                "prerouting {guard} fib daddr type local tcp dport 18080 dnat"
+            )),
             "the dnat must exclude sandbox and mesh traffic:\n{ruleset}"
         );
         assert!(

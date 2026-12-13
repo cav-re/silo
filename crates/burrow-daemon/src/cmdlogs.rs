@@ -130,14 +130,8 @@ impl CommandLogs {
         let log = match state.logs.entry(frame.command_id.clone()) {
             std::collections::hash_map::Entry::Occupied(held) => held.into_mut(),
             std::collections::hash_map::Entry::Vacant(slot) => {
-                let rotation = if frame.log_max_bytes > 0 {
-                    Rotation {
-                        max_bytes: frame.log_max_bytes,
-                        max_files: frame.log_max_files,
-                    }
-                } else {
-                    self.rotation
-                };
+                let rotation =
+                    bounded_rotation(self.rotation, frame.log_max_bytes, frame.log_max_files);
                 match Log::create(&self.dir, &frame.command_id, rotation) {
                     Ok(log) => slot.insert(log),
                     Err(err) => {
@@ -323,6 +317,24 @@ pub fn outputs(frame: Frame) -> Vec<burrow_proto::api::v1::exec_output::Output> 
     }
 }
 
+/// The rotation a command asked for, within the node's. The guest names it
+/// on the feed, so it may only ever keep less than the node allows.
+fn bounded_rotation(node: Rotation, max_bytes: u64, max_files: u32) -> Rotation {
+    if max_bytes == 0 {
+        return node;
+    }
+    if node.max_bytes == 0 {
+        return Rotation {
+            max_bytes,
+            max_files,
+        };
+    }
+    Rotation {
+        max_bytes: max_bytes.min(node.max_bytes),
+        max_files: max_files.max(1).min(node.max_files.max(1)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +355,31 @@ mod tests {
             log_max_bytes: 0,
             log_max_files: 0,
         }
+    }
+
+    #[test]
+    fn a_guest_cannot_keep_more_than_the_node_allows() {
+        let node = Rotation {
+            max_bytes: 1 << 20,
+            max_files: 2,
+        };
+        assert_eq!(bounded_rotation(node, 0, 0), node);
+        assert_eq!(bounded_rotation(node, u64::MAX, u32::MAX), node);
+        assert_eq!(
+            bounded_rotation(node, 4096, 1),
+            Rotation {
+                max_bytes: 4096,
+                max_files: 1
+            }
+        );
+        let unbounded = Rotation::default();
+        assert_eq!(
+            bounded_rotation(unbounded, 4096, 3),
+            Rotation {
+                max_bytes: 4096,
+                max_files: 3
+            }
+        );
     }
 
     #[test]

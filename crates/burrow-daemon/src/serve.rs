@@ -2210,6 +2210,24 @@ fn restrict_to_owner(path: &std::path::Path) {
 #[cfg(not(unix))]
 fn restrict_to_owner(_path: &std::path::Path) {}
 
+/// Directories no other local user may enter, tightened on every start.
+///
+/// Guest memory, disk images, the jail chroot base and image layers unpacked
+/// with their setuid bits all live here; every one of them is created lazily
+/// by whatever first needs it, so this runs before any of them exist.
+/// Restricting the parent is what actually matters: a subdirectory's own mode
+/// is moot if another local user cannot traverse into it to begin with.
+fn private_dirs(args: &ServeArgs) -> Vec<PathBuf> {
+    [
+        args.data_dir.join("sandboxes"),
+        args.data_dir.join("snapshots"),
+        args.data_dir.join("build"),
+    ]
+    .into_iter()
+    .chain(args.jailer.as_ref().map(|_| args.chroot_base.clone()))
+    .collect()
+}
+
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     raise_open_files_limit();
     // Before the warm policy, whose shapes are sized by it.
@@ -2263,18 +2281,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     );
     refuse_0_1_state(&args.data_dir)?;
 
-    // Guest memory, disk images and the jail chroot base all live here; every
-    // one of them is created lazily by whatever first needs it, so this is
-    // the one place that runs before any of them exist. Restricting the
-    // parent is what actually matters: a subdirectory's own mode is moot if
-    // another local user cannot traverse into it to begin with.
-    for dir in [
-        args.data_dir.join("sandboxes"),
-        args.data_dir.join("snapshots"),
-    ]
-    .into_iter()
-    .chain(args.jailer.as_ref().map(|_| args.chroot_base.clone()))
-    {
+    for dir in private_dirs(&args) {
         let _ = tokio::fs::create_dir_all(&dir).await;
         restrict_to_owner(&dir);
     }
@@ -3381,6 +3388,17 @@ mod tests {
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "directory is {mode:o}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpacked_image_layers_are_owner_only() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+        let args = <Cli as clap::Parser>::parse_from(["burrowd", "--data-dir", "/srv/burrow"]);
+        assert!(private_dirs(&args.serve).contains(&PathBuf::from("/srv/burrow/build")));
     }
 
     #[test]
