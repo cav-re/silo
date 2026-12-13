@@ -93,28 +93,33 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Loads tokens from a value or a file.
 ///
 /// A path is preferred in production: a token on a command line is visible in
-/// `ps` output to every user on the host.
-pub fn load_tokens(inline: Option<&str>, path: Option<&std::path::Path>) -> Vec<String> {
+/// `ps` output to every user on the host. A file that cannot be read or holds
+/// no token is an error, never an empty set that would turn authentication off.
+pub fn load_tokens(
+    inline: Option<&str>,
+    path: Option<&std::path::Path>,
+) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     if let Some(value) = inline {
         tokens.push(value.to_string());
     }
     if let Some(path) = path {
-        match std::fs::read_to_string(path) {
-            Ok(contents) => tokens.extend(
-                contents
-                    .lines()
-                    .map(str::trim)
-                    // `#` comments so a token file can be annotated.
-                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                    .map(str::to_string),
-            ),
-            Err(err) => {
-                tracing::error!(path = %path.display(), %err, "cannot read token file");
-            }
+        let contents = std::fs::read_to_string(path)
+            .map_err(|err| format!("cannot read token file {}: {err}", path.display()))?;
+        let before = tokens.len();
+        tokens.extend(
+            contents
+                .lines()
+                .map(str::trim)
+                // `#` comments so a token file can be annotated.
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_string),
+        );
+        if tokens.len() == before {
+            return Err(format!("token file {} holds no token", path.display()));
         }
     }
-    tokens
+    Ok(tokens)
 }
 
 #[cfg(test)]
@@ -164,6 +169,23 @@ mod tests {
         // A misconfigured empty value must not become a token everyone knows.
         let auth = TokenAuth::new(["".to_string(), "   ".to_string()]);
         assert!(!auth.is_enabled());
+    }
+
+    #[test]
+    fn an_unreadable_or_empty_token_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_tokens(None, Some(&dir.path().join("missing"))).is_err());
+
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, "# no tokens\n\n  \n").unwrap();
+        assert!(load_tokens(Some("inline"), Some(&empty)).is_err());
+
+        let file = dir.path().join("tokens");
+        std::fs::write(&file, "# rotated\nold\nnew\n").unwrap();
+        assert_eq!(
+            load_tokens(None, Some(&file)).unwrap(),
+            ["old".to_string(), "new".to_string()]
+        );
     }
 
     #[test]

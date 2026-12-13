@@ -1594,9 +1594,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let health_listener = tokio::net::TcpListener::bind(args.health_listen)
         .await
         .with_context(|| format!("--health-listen {}", args.health_listen))?;
-    let operator_tokens = burrow_common::auth::load_tokens(None, args.operator_key_file.as_deref());
+    let operator_tokens = burrow_common::auth::load_tokens(None, args.operator_key_file.as_deref())
+        .map_err(|err| anyhow::anyhow!("--operator-key-file: {err}"))?;
     let mut tokens =
-        burrow_common::auth::load_tokens(args.api_key.as_deref(), args.api_key_file.as_deref());
+        burrow_common::auth::load_tokens(args.api_key.as_deref(), args.api_key_file.as_deref())
+            .map_err(|err| anyhow::anyhow!("--api-key-file: {err}"))?;
     tokens.extend(operator_tokens.iter().cloned());
     let auth = burrow_common::auth::TokenAuth::new(tokens.clone());
     if !auth.is_enabled() {
@@ -1614,7 +1616,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let node_tokens = burrow_common::auth::load_tokens(
         args.node_token.as_deref(),
         args.node_token_file.as_deref(),
-    );
+    )
+    .map_err(|err| anyhow::anyhow!("--node-token-file: {err}"))?;
     if node_tokens.is_empty() && !args.is_node_join_disabled {
         tracing::warn!(
             "no --node-token configured: no node can join, and only nodes holding their own \
@@ -1662,6 +1665,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 .unwrap_or_else(|| args.data_dir.join("secrets.key"));
             match secrets::Secrets::open(Arc::clone(store), &key) {
                 Ok(opened) => secrets = Some(opened),
+                Err(err) if args.secrets_key_file.is_some() => {
+                    anyhow::bail!("--secrets-key-file: {err}")
+                }
                 Err(err) => tracing::error!(%err, "secrets are unavailable: no usable key"),
             }
             sandboxes::SandboxRegistry::open(Arc::clone(store))
@@ -1707,6 +1713,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .context("--access-trusted-key-file")?;
     let access = match burrow_common::access::Signer::open(&access_key) {
         Ok(signer) => Some(signer),
+        Err(err) if args.access_key_file.is_some() => {
+            anyhow::bail!("--access-key-file: {err}")
+        }
         Err(err) => {
             tracing::error!(%err, "access tokens are unavailable: no usable key");
             None

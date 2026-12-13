@@ -2033,10 +2033,13 @@ fn endpoint_host(endpoint: &str) -> &str {
 
 /// The join token this node presents until it holds a credential: its
 /// first node token.
-fn join_token(args: &ServeArgs) -> Option<String> {
-    burrow_common::auth::load_tokens(args.node_token.as_deref(), args.node_token_file.as_deref())
-        .into_iter()
-        .next()
+fn join_token(args: &ServeArgs) -> anyhow::Result<Option<String>> {
+    let tokens = burrow_common::auth::load_tokens(
+        args.node_token.as_deref(),
+        args.node_token_file.as_deref(),
+    )
+    .map_err(|err| anyhow::anyhow!("--node-token-file: {err}"))?;
+    Ok(tokens.into_iter().next())
 }
 
 /// How this node reaches an https:// orchestrator, set once at startup.
@@ -2217,7 +2220,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let node_tls = configure_tls(&args)?;
     let mut node_info = local_node_info(&args)?;
     let credentials =
-        crate::credential::Credentials::load(&args.data_dir, join_token(&args), &args.node_id);
+        crate::credential::Credentials::load(&args.data_dir, join_token(&args)?, &args.node_id);
     if credentials.bearer().is_none() {
         anyhow::bail!(
             "this node holds no credential and has no join token: pass --node-token (or \
