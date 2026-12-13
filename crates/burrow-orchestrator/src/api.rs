@@ -2869,6 +2869,11 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::DrainNodeRequest>,
     ) -> Result<Response<api::DrainNodeResponse>, Status> {
+        if !ips::caller(req.metadata(), &self.0.ips).is_operator {
+            return Err(Status::permission_denied(
+                "draining a node is for operators; this credential is not an operator's",
+            ));
+        }
         let req = req.into_inner();
         let endpoint = self
             .0
@@ -6742,6 +6747,29 @@ pub(crate) mod tests {
         assert!(err.message().contains("--keep-pinned"), "{err}");
         // Past the check, to the node, which a test cannot reach.
         let err = api.drain_node(Request::new(drain(true))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    }
+
+    /// Draining moves every tenant's sandboxes, so only an operator does it.
+    #[tokio::test]
+    async fn draining_is_for_operators() {
+        let mut api = pinned(sandbox_a("node1"), &["node1"]).await;
+        Arc::get_mut(&mut api.0).unwrap().ips.operator_tokens = vec!["op-token".into()];
+        let drain = |token: &str| {
+            let mut req = Request::new(api::DrainNodeRequest {
+                node_id: "node1".into(),
+                is_draining: true,
+                is_suspending: true,
+                is_pinned_kept: true,
+            });
+            req.metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            req
+        };
+        let err = api.drain_node(drain("tenant")).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err}");
+        // Past the check, to the node, which a test cannot reach.
+        let err = api.drain_node(drain("op-token")).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
     }
 
