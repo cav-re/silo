@@ -145,8 +145,9 @@ kubectl -n burrow create secret generic burrow-node-tls --from-file=ca.crt \
 ```
 
 Keep `ca.key` off the cluster. Each node pod mounts only its own machine's
-entries of `burrow-node-tls`, selected by the machine's name with
-`subPathExpr`, so no node reads another node's TLS key. Those mounts do not follow later changes to the Secret: restart a machine's
+entries of `burrow-node-tls` and `burrow-object-store`, selected by the machine's
+name with `subPathExpr`, so no node reads another node's TLS key or object-store
+key. Those mounts do not follow later changes to the Secret: restart a machine's
 pod after rotating its entries. The CLI and SDKs check the orchestrator's and the
 Access service's certificates against the system trust store, so add `ca.crt` to
 it on every machine that runs them, or serve certificates from a public CA.

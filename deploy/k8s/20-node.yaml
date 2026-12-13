@@ -122,7 +122,8 @@ spec:
             # builds, and the snapshots, suspended sandboxes and volumes that
             # outlive a node. Each node writes only under nodes/<node id>/
             # with a key of its own, from the burrow-object-store secret
-            # below: one entry per machine, named after it.
+            # below: one entry per machine, named after it, and only that
+            # machine's entry is mounted.
             - --object-store
             - s3://burrow
             - --object-store-endpoint
@@ -130,7 +131,7 @@ spec:
             - --object-store-region
             - eu-west-1
             - --object-store-credentials-file
-            - /etc/burrow/object-store/$(NODE_NAME)
+            - /etc/burrow/object-store/key
             # Optional: one fleet TLS inspection root, so an inspected sandbox
             # can move between nodes. Without it each node generates its own
             # and keeps its inspected sandboxes. Run `burrowd ca init` once and
@@ -230,13 +231,14 @@ spec:
             # follows the machine and not the pod.
             - name: data
               mountPath: /var/lib/burrow
+            # One entry of each per-machine secret, selected by the machine's
+            # name, so a node never sees another node's object-store key or
+            # TLS key. A subPath mount does not follow later changes to the
+            # secret: restart the pod after rotating its entry.
             - name: object-store
-              mountPath: /etc/burrow/object-store
+              mountPath: /etc/burrow/object-store/key
+              subPathExpr: $(NODE_NAME)
               readOnly: true
-            # Only this machine's entries, selected by its name, so a node
-            # never sees another node's TLS key. A subPath mount does not
-            # follow later changes to the secret: restart the pod after
-            # rotating its entries.
             - name: node-tls
               mountPath: /etc/burrow/tls/node.crt
               subPathExpr: $(NODE_NAME).crt
