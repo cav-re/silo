@@ -82,6 +82,42 @@ impl JailLayout {
     }
 }
 
+/// A copy of `binary` under `chroot_base`, refreshed when it differs, for the
+/// jailer's `--exec-file`.
+///
+/// The jailer copies its exec file into every jail, and refuses a hard link.
+/// From a file on the jails' own filesystem that copy is a reflink where the
+/// filesystem has them (XFS, btrfs), which writes no data, where from
+/// `/usr/local/bin` it writes the whole binary on every start. The copy
+/// keeps the binary's name, which names the jails' directory.
+pub fn stage_exec(binary: &Path, chroot_base: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let name = binary
+        .file_name()
+        .ok_or_else(|| std::io::Error::other(format!("{} names no file", binary.display())))?;
+    let dir = chroot_base.join(".exec");
+    let staged = dir.join(name);
+    let source = std::fs::metadata(binary)?;
+    let is_current = std::fs::metadata(&staged).is_ok_and(|staged| {
+        staged.len() == source.len()
+            && staged.mtime() == source.mtime()
+            && staged.mtime_nsec() == source.mtime_nsec()
+    });
+    if !is_current {
+        std::fs::create_dir_all(&dir)?;
+        let temp = dir.join(format!(
+            ".{}.{}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        std::fs::copy(binary, &temp)?;
+        let file = std::fs::File::options().write(true).open(&temp)?;
+        file.set_modified(source.modified()?)?;
+        std::fs::rename(&temp, &staged)?;
+    }
+    Ok(staged)
+}
+
 /// Firecracker accepts only alphanumerics and hyphens in `--id`, and panics
 /// on anything else. Burrow's own ids use underscores (`sbx_1a2b…`), so they
 /// are mapped here rather than constraining the id format everywhere else.
@@ -108,6 +144,26 @@ mod tests {
         assert_eq!(sanitize_vm_id("sbx_1a2b"), "sbx-1a2b");
         assert_eq!(sanitize_vm_id("a.b/c"), "a-b-c");
         assert_eq!(sanitize_vm_id("plain123"), "plain123");
+    }
+
+    #[test]
+    fn an_exec_file_is_staged_once_and_refreshed_when_replaced() {
+        let root = std::env::temp_dir().join(format!("burrow-stage-{}", std::process::id()));
+        let bin = root.join("bin/firecracker");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "v1").unwrap();
+        let base = root.join("jail");
+        let staged = stage_exec(&bin, &base).unwrap();
+        assert_eq!(staged, base.join(".exec/firecracker"));
+        assert_eq!(std::fs::read(&staged).unwrap(), b"v1");
+        let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&staged).unwrap());
+        stage_exec(&bin, &base).unwrap();
+        let again = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&staged).unwrap());
+        assert_eq!(inode, again);
+        std::fs::write(&bin, "v2!").unwrap();
+        stage_exec(&bin, &base).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"v2!");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

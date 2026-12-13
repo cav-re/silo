@@ -2284,6 +2284,17 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     if args.jailer.is_some() {
         warn_if_unlinkable(&args.data_dir, &args.chroot_base);
     }
+    let firecracker_exec = match &args.jailer {
+        Some(_) if args.firecracker.exists() => {
+            burrow_vmm::jail::stage_exec(&args.firecracker, &args.chroot_base).map_err(|err| {
+                anyhow::anyhow!(
+                    "cannot stage {} for the jailer: {err}",
+                    args.firecracker.display()
+                )
+            })?
+        }
+        _ => args.firecracker.clone(),
+    };
 
     let store = Arc::new(
         burrow_store::Store::open(&args.data_dir.join("node.db"))
@@ -2530,7 +2541,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let sandboxes = SandboxManager::new(
         NodeConfig {
             data_dir: args.data_dir.clone(),
-            firecracker_bin: args.firecracker.clone(),
+            firecracker_bin: firecracker_exec,
             firecracker_io_engine: args.firecracker_io_engine,
             is_firecracker_huge_page_fill_enabled: args.is_firecracker_huge_page_fill_enabled,
             is_firecracker_mmio: args.is_firecracker_mmio,
