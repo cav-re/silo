@@ -1,13 +1,13 @@
-//! What every backend's VM answers to. [`crate::Vm`] dispatches each call to
-//! its variant's driver; a backend leaves out what it cannot do, and the
-//! default refuses it.
+//! What every backend's VM answers to, and the one place a backend's driver
+//! is picked. [`crate::Vm`] holds a `Box<dyn Driver>`; a backend leaves out
+//! what it cannot do, and the default refuses it.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::process::VmmProcess;
-use crate::{DriveSpec, Hypervisor, Phases, Sealing};
+use crate::{Backend, DriveSpec, Hypervisor, MachineSpec, Phases, Sealing};
 
 #[async_trait::async_trait]
 pub(crate) trait Driver: Send + Sync {
@@ -148,5 +148,63 @@ pub(crate) trait Driver: Send + Sync {
             hypervisor: self.hypervisor(),
             what,
         }
+    }
+}
+
+/// A VMM started for a restore whose snapshot is not yet loaded, from a
+/// backend that starts and loads apart.
+#[async_trait::async_trait]
+pub(crate) trait Launched: Send {
+    async fn load(self: Box<Self>, resume: bool) -> Result<Box<dyn Driver>>;
+
+    /// Stops a VMM that will not be loaded.
+    async fn abandon(self: Box<Self>);
+}
+
+/// Starts a VM under `spec.backend` and boots its guest.
+pub(crate) async fn boot(spec: MachineSpec) -> Result<Box<dyn Driver>> {
+    Ok(match spec.backend.clone() {
+        Backend::Firecracker(config) => {
+            Box::new(crate::firecracker::MicroVm::boot(spec, config).await?)
+        }
+        Backend::CloudHypervisor(config) => {
+            Box::new(crate::cloud_hypervisor::ChVm::boot(spec, config).await?)
+        }
+        #[cfg(target_os = "macos")]
+        Backend::Vz(config) => Box::new(crate::vz::VzVm::boot(spec, config).await?),
+    })
+}
+
+/// Starts a VM under `spec.backend` from the snapshot in its working
+/// directory.
+pub(crate) async fn restore(spec: MachineSpec, resume: bool) -> Result<Box<dyn Driver>> {
+    Ok(match spec.backend.clone() {
+        Backend::Firecracker(config) => {
+            Box::new(crate::firecracker::MicroVm::restore(spec, config, resume).await?)
+        }
+        Backend::CloudHypervisor(config) => {
+            Box::new(crate::cloud_hypervisor::ChVm::restore(spec, config, resume).await?)
+        }
+        #[cfg(target_os = "macos")]
+        Backend::Vz(config) => Box::new(crate::vz::VzVm::restore(spec, config, resume).await?),
+    })
+}
+
+/// Whether `backend` starts its VMM before the snapshot it loads is in
+/// place, through [`launch`].
+pub(crate) fn launches_apart(backend: &Backend) -> bool {
+    matches!(backend, Backend::Firecracker(_))
+}
+
+/// Starts the VMM of a backend that [`launches_apart`].
+pub(crate) async fn launch(spec: MachineSpec) -> Result<Box<dyn Launched>> {
+    match spec.backend.clone() {
+        Backend::Firecracker(config) => Ok(Box::new(
+            crate::firecracker::MicroVm::launch(spec, config).await?,
+        )),
+        _ => Err(Error::Unsupported {
+            hypervisor: spec.hypervisor(),
+            what: "start a VMM apart from loading its snapshot",
+        }),
     }
 }

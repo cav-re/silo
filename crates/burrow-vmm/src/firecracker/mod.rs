@@ -732,11 +732,6 @@ impl MicroVm {
         Ok(self)
     }
 
-    /// Stops a VMM from [`Self::launch`] that will not be loaded.
-    pub async fn abandon(self) {
-        let _ = Box::new(self).kill().await;
-    }
-
     /// Brings up this VM's page-fault handler, returning the path firecracker
     /// should be pointed at.
     #[cfg(target_os = "linux")]
@@ -876,6 +871,17 @@ impl MicroVm {
             self.api.update_drive_rate_limiter(&id, &limiter).await?;
         }
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::driver::Launched for MicroVm {
+    async fn load(self: Box<Self>, resume: bool) -> Result<Box<dyn Driver>> {
+        Ok(Box::new((*self).load(resume).await?))
+    }
+
+    async fn abandon(self: Box<Self>) {
+        let _ = self.kill().await;
     }
 }
 

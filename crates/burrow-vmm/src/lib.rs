@@ -6,11 +6,11 @@
 //! path asks whether the backend can take a diff or hotplug a drive, never
 //! which backend it is talking to.
 //!
-//! The backends are an enum rather than trait objects. The set is closed and
-//! lives in this crate, and every operation is async, which a `dyn` trait can
-//! only express by boxing each future. Each variant implements
-//! `Machine`, whose defaults refuse what a backend cannot do, and
-//! [`Vm`] dispatches to it.
+//! Each backend is a driver: a type implementing the crate's `Driver` trait,
+//! whose defaults refuse what a backend cannot do. [`Vm`] holds one as a
+//! `Box<dyn Driver>`, picked from [`Backend`] in one place, and adds what is
+//! the same under every backend: the cgroup, the vsock address, the memory
+//! resize loop.
 
 mod acl;
 pub mod beneath;
@@ -51,7 +51,7 @@ pub use cpu::{
     ADDRESS_LEAF, ARCH_CAPABILITIES_BIT, ARCH_CAPABILITIES_MSR, CpuTemplate, Register,
     host_arch_capabilities,
 };
-use driver::Driver;
+use driver::{Driver, Launched};
 pub use error::{Error, Result};
 pub use firecracker::{FirecrackerConfig, IoEngine, Jail, MemorySource, PageSource, Throttled};
 pub use guest::{DISPLAY_UDS, GUEST_CID, GuestAddr, VSOCK_UDS};
@@ -163,26 +163,24 @@ impl Sealing {
 }
 
 /// A VM restore under way: its VMM started, its snapshot not yet loaded.
-pub enum Restoring {
-    Firecracker(Box<firecracker::MicroVm>),
+pub struct Restoring(Pending);
+
+enum Pending {
+    Launched(Box<dyn Launched>),
     /// A backend that starts and loads in one step, which happens at load.
     Later(Box<MachineSpec>),
 }
 
 impl Restoring {
     pub async fn load(self, resume: bool) -> Result<Vm> {
-        match self {
-            Self::Firecracker(vm) => {
-                Vm::Firecracker(Box::new(vm.load(resume).await?))
-                    .restrict_display()
-                    .await
-            }
-            Self::Later(spec) => Vm::restore(*spec, resume).await,
+        match self.0 {
+            Pending::Launched(vm) => Vm(vm.load(resume).await?).restrict_display().await,
+            Pending::Later(spec) => Vm::restore(*spec, resume).await,
         }
     }
 
     pub async fn abandon(self) {
-        if let Self::Firecracker(vm) = self {
+        if let Pending::Launched(vm) = self.0 {
             vm.abandon().await;
         }
     }
@@ -206,27 +204,9 @@ const MEMORY_POLL: Duration = Duration::from_millis(50);
 const MEMORY_STALL: Duration = Duration::from_secs(3);
 const MEMORY_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Runs `$body` with `$vm` bound to the backend VM inside a [`Vm`].
-macro_rules! dispatch {
-    ($self:expr, $vm:ident => $body:expr) => {
-        match $self {
-            Vm::Firecracker($vm) => $body,
-            Vm::CloudHypervisor($vm) => $body,
-            #[cfg(target_os = "macos")]
-            Vm::Vz($vm) => $body,
-        }
-    };
-}
-
-/// A running (or paused) VM under any backend. Boxed, since each carries
-/// hundreds of bytes of process and spec and the handle is moved through
-/// every lifecycle call.
-pub enum Vm {
-    Firecracker(Box<firecracker::MicroVm>),
-    CloudHypervisor(Box<cloud_hypervisor::ChVm>),
-    #[cfg(target_os = "macos")]
-    Vz(Box<vz::VzVm>),
-}
+/// A running (or paused) VM under any backend, driven through its backend's
+/// driver.
+pub struct Vm(Box<dyn Driver>);
 
 /// Commits a booting guest's writable drives on the host while it boots.
 /// The guest flushes its root disk as it mounts it, and a disk cloned or
@@ -261,50 +241,26 @@ impl Vm {
     pub async fn boot(spec: MachineSpec) -> Result<Self> {
         spec.capabilities().check(&spec, None)?;
         commit_drives(&spec);
-        let vm = match spec.backend.clone() {
-            Backend::Firecracker(config) => {
-                Self::Firecracker(Box::new(firecracker::MicroVm::boot(spec, config).await?))
-            }
-            Backend::CloudHypervisor(config) => {
-                Self::CloudHypervisor(Box::new(cloud_hypervisor::ChVm::boot(spec, config).await?))
-            }
-            #[cfg(target_os = "macos")]
-            Backend::Vz(config) => Self::Vz(Box::new(vz::VzVm::boot(spec, config).await?)),
-        };
-        vm.restrict_display().await
+        Self(driver::boot(spec).await?).restrict_display().await
     }
 
     /// Starts the VMM for [`Restoring::load`], before the snapshot it loads
     /// need be in `spec.workdir`, so the two can be made ready together.
     pub async fn launch(spec: MachineSpec) -> Result<Restoring> {
-        match spec.backend.clone() {
-            Backend::Firecracker(config) => {
-                spec.capabilities().check(&spec, Some(&spec.restore))?;
-                Ok(Restoring::Firecracker(Box::new(
-                    firecracker::MicroVm::launch(spec, config).await?,
-                )))
-            }
-            _ => Ok(Restoring::Later(Box::new(spec))),
+        if !driver::launches_apart(&spec.backend) {
+            return Ok(Restoring(Pending::Later(Box::new(spec))));
         }
+        spec.capabilities().check(&spec, Some(&spec.restore))?;
+        Ok(Restoring(Pending::Launched(driver::launch(spec).await?)))
     }
 
     /// Starts a VM from the snapshot in `spec.workdir` instead of booting.
     /// `spec` must describe the same machine the snapshot was taken of.
     pub async fn restore(spec: MachineSpec, resume: bool) -> Result<Self> {
         spec.capabilities().check(&spec, Some(&spec.restore))?;
-        let vm = match spec.backend.clone() {
-            Backend::Firecracker(config) => Self::Firecracker(Box::new(
-                firecracker::MicroVm::restore(spec, config, resume).await?,
-            )),
-            Backend::CloudHypervisor(config) => Self::CloudHypervisor(Box::new(
-                cloud_hypervisor::ChVm::restore(spec, config, resume).await?,
-            )),
-            #[cfg(target_os = "macos")]
-            Backend::Vz(config) => {
-                Self::Vz(Box::new(vz::VzVm::restore(spec, config, resume).await?))
-            }
-        };
-        vm.restrict_display().await
+        Self(driver::restore(spec, resume).await?)
+            .restrict_display()
+            .await
     }
 
     /// Leaves the display socket the VMM bound to its own uid alone, for
@@ -317,7 +273,7 @@ impl Vm {
     }
 
     pub fn hypervisor(&self) -> Hypervisor {
-        dispatch!(self, vm => vm.hypervisor())
+        self.0.hypervisor()
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -326,19 +282,19 @@ impl Vm {
 
     /// Where the guest's vsock listeners are reached from the host.
     pub fn guest(&self) -> GuestAddr {
-        dispatch!(self, vm => GuestAddr::in_workdir(vm.workdir()))
+        GuestAddr::in_workdir(self.0.workdir())
     }
 
     /// The display socket, for a VM with a display.
     pub fn display(&self) -> Option<std::path::PathBuf> {
-        dispatch!(self, vm => vm.display())
+        self.0.display()
     }
 
     /// Tells the display the guest turns a wheel's scrolling around, so that
     /// it turns its wheel events around and a scroll goes the way it goes on
     /// every other guest.
     pub fn set_scroll_inverted(&self, is_inverted: bool) {
-        dispatch!(self, vm => vm.set_scroll_inverted(is_inverted))
+        self.0.set_scroll_inverted(is_inverted)
     }
 
     /// Waits for a guest vsock listener to accept, which is the agent's
@@ -350,35 +306,37 @@ impl Vm {
     /// The VMM's pid; for vz, the XPC service the framework spawned for the
     /// machine.
     pub fn pid(&self) -> Option<u32> {
-        dispatch!(self, vm => vm.pid())
+        self.0.pid()
     }
 
     /// Whether the VMM process has exited on its own. A vz machine runs in a
     /// service process this node does not own, so it never reads as exited.
     pub fn has_exited(&mut self) -> bool {
-        dispatch!(self, vm => vm.process_mut().is_some_and(|process| process.has_exited()))
+        self.0
+            .process_mut()
+            .is_some_and(|process| process.has_exited())
     }
 
     /// The phases of this VM's start; empty for a backend that does not
     /// record them.
     pub fn phases(&self) -> Phases {
-        dispatch!(self, vm => vm.phases())
+        self.0.phases()
     }
 
     /// From spawning the VMM to a guest that is running or ready to.
     pub fn boot_latency(&self) -> Duration {
-        dispatch!(self, vm => vm.boot_latency())
+        self.0.boot_latency()
     }
 
     /// Host CPU this VM has consumed, in microseconds; `None` without a
     /// cgroup, or for a vz machine whose process could not be found.
     pub fn cpu_usage_usec(&self) -> Option<u64> {
-        dispatch!(self, vm => vm.cpu_usage_usec())
+        self.0.cpu_usage_usec()
     }
 
     /// How the VMM process ended, once it has.
     pub fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
-        dispatch!(self, vm => vm.process_mut()?.exit_status())
+        self.0.process_mut()?.exit_status()
     }
 
     /// The last of what the VMM itself printed. Firecracker's goes to the
@@ -393,26 +351,26 @@ impl Vm {
     /// The last of the guest's serial console. A macOS guest writes nothing
     /// to one.
     pub async fn console_tail(&self, lines: usize) -> String {
-        dispatch!(self, vm => vm.console_tail(lines).await)
+        self.0.console_tail(lines).await
     }
 
     /// Writes to the guest serial console, for dev and rescue only.
     pub async fn console_write(&mut self, input: &str) -> Result<()> {
-        dispatch!(self, vm => vm.console_write(input).await)
+        self.0.console_write(input).await
     }
 
     pub async fn pause(&self) -> Result<()> {
-        dispatch!(self, vm => vm.pause().await)
+        self.0.pause().await
     }
 
     pub async fn resume(&self) -> Result<()> {
-        dispatch!(self, vm => vm.resume().await)
+        self.0.resume().await
     }
 
     /// Snapshots a **paused** VM in full, into its [`Layout`].
     pub async fn snapshot(&self) -> Result<()> {
         let _outside = self.snapshotting();
-        dispatch!(self, vm => vm.snapshot().await)
+        self.0.snapshot().await
     }
 
     /// Snapshots a **paused** VM's dirtied pages into `mem_file`, layered over
@@ -420,7 +378,7 @@ impl Vm {
     /// [`Capabilities::is_diff_snapshot_supported`].
     pub async fn snapshot_diff(&self, mem_file: &str, below: &[String]) -> Result<()> {
         let _outside = self.snapshotting();
-        dispatch!(self, vm => vm.snapshot_diff(mem_file, below).await)
+        self.0.snapshot_diff(mem_file, below).await
     }
 
     /// [`Self::snapshot_diff`], returning once the VMM has written it, with
@@ -428,17 +386,17 @@ impl Vm {
     /// in between; the layer is only there once the rest is finished.
     pub async fn write_diff(&self, mem_file: &str, below: &[String]) -> Result<Sealing> {
         let _outside = self.snapshotting();
-        dispatch!(self, vm => vm.write_diff(mem_file, below).await)
+        self.0.write_diff(mem_file, below).await
     }
 
     /// Waits for the guest to shut itself down, as after a `shutdown -h` in
     /// it. Only a vz machine is watched for that.
     pub async fn wait_stopped(&self, timeout: Duration) -> Result<()> {
-        dispatch!(self, vm => vm.wait_stopped(timeout).await)
+        self.0.wait_stopped(timeout).await
     }
 
     fn process(&self) -> Option<&process::VmmProcess> {
-        dispatch!(self, vm => vm.process())
+        self.0.process()
     }
 
     fn cgroup(&self) -> Option<&Cgroup> {
@@ -460,13 +418,13 @@ impl Vm {
     /// Whether a diff taken now would know exactly which pages it holds. A
     /// suspend or checkpoint that cannot takes a full snapshot instead.
     pub fn can_map_diff(&self) -> bool {
-        dispatch!(self, vm => vm.can_map_diff())
+        self.0.can_map_diff()
     }
 
     /// Attaches a drive to the running guest. Only where
     /// [`Capabilities::is_drive_hotplug_supported`].
     pub async fn attach_drive(&self, drive: &DriveSpec) -> Result<()> {
-        dispatch!(self, vm => vm.attach_drive(drive).await)
+        self.0.attach_drive(drive).await
     }
 
     /// Tells the running guest that the drive `id` is now `bytes` long.
@@ -474,7 +432,7 @@ impl Vm {
     /// caller has grown already. Only where
     /// [`Capabilities::is_live_disk_growth_supported`].
     pub async fn resize_disk(&self, id: &str, bytes: u64) -> Result<()> {
-        dispatch!(self, vm => vm.resize_disk(id, bytes).await)
+        self.0.resize_disk(id, bytes).await
     }
 
     /// Hotplugs vCPUs into a running Windows guest up to `vcpus`, within the
@@ -482,26 +440,26 @@ impl Vm {
     /// [`Capabilities::is_acpi_vcpu_hotplug_supported`]; a Linux guest's
     /// agent brings its parked vCPUs online instead.
     pub async fn resize_vcpus(&self, vcpus: u32) -> Result<()> {
-        dispatch!(self, vm => vm.resize_vcpus(vcpus).await)
+        self.0.resize_vcpus(vcpus).await
     }
 
     /// How often the NIC's and the drives' limiters have held the guest back
     /// since this VM started; `None` for a backend that does not count it.
     pub async fn throttled(&self) -> Option<Throttled> {
-        dispatch!(self, vm => vm.throttled().await)
+        self.0.throttled().await
     }
 
     /// Host memory this VM holds, in bytes: its cgroup's `memory.current`,
     /// or a vz machine's resident size. `None` where it cannot be read.
     pub fn resident_bytes(&self) -> Option<u64> {
-        dispatch!(self, vm => vm.resident_bytes())
+        self.0.resident_bytes()
     }
 
     /// Each drive's bytes and requests since this VM started, as of the
     /// VMM's last report, which each read asks it to renew; `None` for a
     /// backend that does not count them, or before its first report.
     pub async fn drive_io(&self) -> Option<Vec<DriveIo>> {
-        dispatch!(self, vm => vm.drive_io().await)
+        self.0.drive_io().await
     }
 
     /// Gives the running guest's NIC new token buckets. A vz guest's buckets
@@ -510,13 +468,13 @@ impl Vm {
         &mut self,
         bandwidth: &burrow_common::bandwidth::Bandwidth,
     ) -> Result<()> {
-        dispatch!(self, vm => vm.set_bandwidth(bandwidth).await)
+        self.0.set_bandwidth(bandwidth).await
     }
 
     /// Gives every drive of the running guest new token buckets. Only where
     /// [`Capabilities::is_disk_io_limited`].
     pub async fn set_disk_io(&mut self, disk_io: &burrow_common::diskio::DiskIo) -> Result<()> {
-        dispatch!(self, vm => vm.set_disk_io(disk_io).await)
+        self.0.set_disk_io(disk_io).await
     }
 
     /// Hands a VM loaded to wait paused to sandbox `vm_id`, whose working
@@ -528,7 +486,7 @@ impl Vm {
         vm_id: String,
         seal: Option<sealed::Sealer>,
     ) -> Result<()> {
-        dispatch!(self, vm => vm.move_to(workdir, vm_id, seal))
+        self.0.move_to(workdir, vm_id, seal)
     }
 
     /// Moves the running VMM's CPU and IO limits.
@@ -581,12 +539,12 @@ impl Vm {
     }
 
     async fn request_memory(&self, plugged_mib: u32) -> Result<()> {
-        dispatch!(self, vm => vm.request_memory(plugged_mib).await)
+        self.0.request_memory(plugged_mib).await
     }
 
     /// MiB of the hotplug region the guest has plugged.
     pub async fn plugged_memory(&self) -> Result<u32> {
-        dispatch!(self, vm => vm.plugged_memory().await)
+        self.0.plugged_memory().await
     }
 
     /// Moves the VMM's memory cap. A grow raises it before memory is plugged
@@ -601,6 +559,6 @@ impl Vm {
 
     /// Stops the VMM and reaps it, then releases its cgroup.
     pub async fn kill(self) -> Result<()> {
-        dispatch!(self, vm => vm.kill().await)
+        self.0.kill().await
     }
 }
