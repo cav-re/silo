@@ -627,6 +627,14 @@ fn event_row(r: EventRaw) -> EventRow {
 impl Store {
     /// Opens (creating if needed) a SQLite database and applies the schema.
     pub async fn open(path: &Path) -> Result<Self> {
+        let store = Self::open_unmigrated(path).await?;
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    /// Opens (creating if needed) a SQLite database as it is, for checks
+    /// before [`migrate`](Self::migrate).
+    pub async fn open_unmigrated(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
             restrict(parent, 0o700);
@@ -651,12 +659,9 @@ impl Store {
             .max_connections(4)
             .connect_with(options)
             .await?;
-        let store = Self {
-            db: Db::Sqlite(pool.clone()),
-        };
-        store.refuse_unmigrated_0_3().await?;
-        SQLITE_MIGRATIONS.run(&pool).await?;
-        Ok(store)
+        Ok(Self {
+            db: Db::Sqlite(pool),
+        })
     }
 
     /// A private in-memory SQLite database, for tests. One connection, held
@@ -680,15 +685,31 @@ impl Store {
     /// `sslmode` in it decides whether TLS is required, preferred (the
     /// default) or off.
     pub async fn connect_postgres(url: &str) -> Result<Self> {
-        let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
-        let store = Self {
-            db: Db::Postgres(pool.clone()),
-        };
-        store.refuse_unmigrated_0_3().await?;
-        // The migrator holds a Postgres advisory lock while it runs, so
-        // replicas starting together apply each migration once.
-        POSTGRES_MIGRATIONS.run(&pool).await?;
+        let store = Self::connect_postgres_unmigrated(url).await?;
+        store.migrate().await?;
         Ok(store)
+    }
+
+    /// Connects to PostgreSQL as the database is, for checks before
+    /// [`migrate`](Self::migrate).
+    pub async fn connect_postgres_unmigrated(url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
+        Ok(Self {
+            db: Db::Postgres(pool),
+        })
+    }
+
+    /// Applies the schema, once the database holds no state this build
+    /// refuses.
+    pub async fn migrate(&self) -> Result<()> {
+        self.refuse_unmigrated_0_3().await?;
+        match &self.db {
+            Db::Sqlite(pool) => SQLITE_MIGRATIONS.run(pool).await?,
+            // The migrator holds a Postgres advisory lock while it runs, so
+            // replicas starting together apply each migration once.
+            Db::Postgres(pool) => POSTGRES_MIGRATIONS.run(pool).await?,
+        }
+        Ok(())
     }
 
     /// Locks the rows a select reads until the transaction ends, where the

@@ -10,6 +10,7 @@ mod leader;
 mod ledger;
 mod nodeauth;
 mod objstore;
+mod refuse_0_3;
 mod registry;
 mod sandboxes;
 mod secrets;
@@ -1638,18 +1639,35 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
     let node_auth = burrow_common::auth::TokenAuth::new(node_tokens.clone());
 
+    let object_store = match (&args.object_store, &args.object_store_endpoint) {
+        (Some(url), Some(endpoint)) => {
+            let store = objstore::FleetStore::open(&objstore::Options {
+                url: url.clone(),
+                endpoint: endpoint.clone(),
+                region: args.object_store_region.clone(),
+                grant_ttl: std::time::Duration::from_secs(args.object_store_grant_ttl_secs.max(60)),
+            })?;
+            tracing::info!(store = store.describe(), "using the object store");
+            Some(store)
+        }
+        (Some(_), None) => anyhow::bail!("--object-store needs --object-store-endpoint"),
+        (None, _) => anyhow::bail!(
+            "the orchestrator needs the fleet's object store: nodes read each other's stored \
+             state only through reads it signs. Pass --object-store and --object-store-endpoint"
+        ),
+    };
     let mut secrets = None;
     let store: Option<Arc<burrow_store::Store>> = match &args.database_url {
         // A database that was asked for and cannot be reached is a
         // misconfiguration, not something to paper over with an empty
         // in-memory registry that would then diverge from it.
         Some(url) => Some(Arc::new(
-            burrow_store::Store::connect_postgres(url)
+            burrow_store::Store::connect_postgres_unmigrated(url)
                 .await
                 .context("connecting to --database-url")?,
         )),
         None => Some(Arc::new(
-            burrow_store::Store::open(&args.data_dir.join("orchestrator.db"))
+            burrow_store::Store::open_unmigrated(&args.data_dir.join("orchestrator.db"))
                 .await
                 .with_context(|| {
                     format!(
@@ -1659,6 +1677,16 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 })?,
         )),
     };
+    if let Some(store) = &store {
+        // Before migrating, so a refused start leaves the database 0.4 can
+        // still open.
+        if let Some(fleet) = &object_store
+            && store.is_from_0_4().await
+        {
+            refuse_0_3::refuse_old_layout(store, fleet).await?;
+        }
+        store.migrate().await.context("migrating the database")?;
+    }
     let pool = burrow_net::ipam::AddressPool::new(
         &args.sandbox_pool,
         &args.sandbox_pool6,
@@ -1731,24 +1759,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
             tracing::error!(%err, "access tokens are unavailable: no usable key");
             None
         }
-    };
-
-    let object_store = match (&args.object_store, &args.object_store_endpoint) {
-        (Some(url), Some(endpoint)) => {
-            let store = objstore::FleetStore::open(&objstore::Options {
-                url: url.clone(),
-                endpoint: endpoint.clone(),
-                region: args.object_store_region.clone(),
-                grant_ttl: std::time::Duration::from_secs(args.object_store_grant_ttl_secs.max(60)),
-            })?;
-            tracing::info!(store = store.describe(), "using the object store");
-            Some(store)
-        }
-        (Some(_), None) => anyhow::bail!("--object-store needs --object-store-endpoint"),
-        (None, _) => anyhow::bail!(
-            "the orchestrator needs the fleet's object store: nodes read each other's stored \
-             state only through reads it signs. Pass --object-store and --object-store-endpoint"
-        ),
     };
 
     let sandbox_lease_secs = match args.node_expiry_secs {

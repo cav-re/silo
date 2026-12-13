@@ -17,6 +17,14 @@ pub const UNMIGRATED: &str = "this database holds state from Burrow 0.3 that was
      upgrade to 0.5";
 
 impl Store {
+    /// Whether 0.4 last migrated this database, so state from 0.3 may still
+    /// be left beside it.
+    pub async fn is_from_0_4(&self) -> bool {
+        self.applied()
+            .await
+            .is_some_and(|applied| (FIRST_OF_0_4..CHECKED).contains(&applied))
+    }
+
     pub(super) async fn refuse_unmigrated_0_3(&self) -> Result<()> {
         let Some(applied) = self.applied().await else {
             return Ok(());
@@ -102,7 +110,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(is_refused(Store::open(&path).await));
+        let unmigrated = Store::open_unmigrated(&path).await.unwrap();
+        assert!(unmigrated.is_from_0_4().await);
+        assert!(is_refused(unmigrated.migrate().await.map(|()| unmigrated)));
 
         sqlx::query("UPDATE snapshots_from_0_3 SET is_resealed=1 WHERE id='snap_old'")
             .execute(&pool)
@@ -112,6 +122,7 @@ mod tests {
         let store = Store::open(&path).await.unwrap();
         let (applied, latest) = store.schema_versions().await.unwrap();
         assert_eq!(applied, latest);
+        assert!(!store.is_from_0_4().await);
         drop(store);
         assert!(Store::open(&path).await.is_ok());
         let _ = std::fs::remove_file(&path);
