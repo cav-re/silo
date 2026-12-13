@@ -2317,6 +2317,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         &args.data_dir,
         args.jailer.as_ref().map(|_| args.chroot_base.as_path()),
     )?;
+    #[cfg(target_os = "linux")]
+    refuse_old_kernel()?;
 
     for dir in private_dirs(&args) {
         let _ = tokio::fs::create_dir_all(&dir).await;
@@ -3093,6 +3095,64 @@ fn refuse_0_3_state(data_dir: &Path, chroot_base: Option<&Path>) -> anyhow::Resu
     Ok(())
 }
 
+/// Refuses a kernel without openat2, which every name burrowd opens in a VM's
+/// working directory is resolved with: Linux before 5.6, or a newer one whose
+/// seccomp profile refuses the call.
+#[cfg(target_os = "linux")]
+fn refuse_old_kernel() -> anyhow::Result<()> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let release = release.trim();
+    if kernel_version(release).is_some_and(|version| version < (5, 6)) {
+        anyhow::bail!("this node needs Linux 5.6 or later for openat2; found {release}");
+    }
+    /// openat2's `struct open_how`.
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: 0,
+    };
+    // SAFETY: openat2 reads the path and the struct passed, with its size.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            c"/".as_ptr(),
+            &how,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        anyhow::bail!(
+            "this node needs Linux 5.6 or later for openat2; found {release}, which refuses \
+             it: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    // SAFETY: the descriptor was just opened here and nothing else holds it.
+    unsafe { libc::close(fd as libc::c_int) };
+    Ok(())
+}
+
+/// The major and minor version of a kernel release such as `6.1.141` or
+/// `5.15.0-91-generic`.
+#[cfg(any(target_os = "linux", test))]
+fn kernel_version(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((major, minor.parse().ok()?))
+}
+
 fn subdirs(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     std::fs::read_dir(dir)
         .into_iter()
@@ -3134,6 +3194,20 @@ fn raise_open_files_limit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kernel_release_reads_as_its_major_and_minor_version() {
+        assert_eq!(kernel_version("6.1.141"), Some((6, 1)));
+        assert_eq!(kernel_version("5.15.0-91-generic"), Some((5, 15)));
+        assert_eq!(kernel_version("5.6-rc1"), Some((5, 6)));
+        assert_eq!(kernel_version("4.19.0-27-amd64"), Some((4, 19)));
+        assert_eq!(kernel_version("6.10.14-linuxkit"), Some((6, 10)));
+        assert_eq!(kernel_version(""), None);
+        assert_eq!(kernel_version("linux"), None);
+        assert!(kernel_version("5.4.0").unwrap() < (5, 6));
+        assert!(kernel_version("5.6.0").unwrap() >= (5, 6));
+        assert!(kernel_version("6.0.0").unwrap() >= (5, 6));
+    }
 
     /// A call is admitted only under a token minted for the method it calls.
     #[tokio::test]
