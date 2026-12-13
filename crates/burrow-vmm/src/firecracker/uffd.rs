@@ -302,6 +302,14 @@ impl Layer {
             Some(source) => memfile::Layer::full(file.metadata()?.len(), source.extents()),
             None => memfile::open_layer(path, &file, index)?,
         };
+        // Pages are read through the file's mapping, which ends at its length.
+        if pages.len > file.metadata()?.len() {
+            return Err(io::Error::other(format!(
+                "{} is shorter than the {} bytes its map defines",
+                path.display(),
+                pages.len
+            )));
+        }
         Ok(Self {
             backing: Some(Backing::map(&file)?),
             sealed: None,
@@ -1014,15 +1022,14 @@ fn serve(
     if regions.is_empty() {
         return Err(io::Error::other("firecracker sent no memory regions"));
     }
-    let total: usize = regions.iter().map(|r| r.size).sum();
     // The base is sized for the whole guest; diffs are the same size with
     // holes, so any layer being short means a mismatched snapshot.
-    if let Some(short) = layers.iter().find(|layer| total as u64 > layer.pages.len) {
-        return Err(io::Error::other(format!(
-            "guest memory is {total} bytes but a snapshot layer holds {}",
-            short.pages.len
-        )));
-    }
+    let memory = layers
+        .iter()
+        .map(|layer| layer.pages.len)
+        .min()
+        .unwrap_or(0);
+    let total = check_regions(&regions, memory)?;
     tracing::debug!(
         regions = regions.len(),
         bytes = total,
@@ -1075,6 +1082,49 @@ fn serve(
     Ok(())
 }
 
+/// Checks the layout a VMM sent against the snapshot's `memory` bytes, and
+/// returns the guest's size. Every address and offset the handler computes
+/// from a region stays inside it, so each must be page-aligned, fit the
+/// memory file and overflow nothing; the regions together may not exceed
+/// the memory either.
+fn check_regions(regions: &[RegionMapping], memory: u64) -> io::Result<u64> {
+    let refuse = |region: &RegionMapping, why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("memory region {region:?} from the VMM {why}"),
+        ))
+    };
+    let mut total = 0u64;
+    for region in regions {
+        let (size, page) = (region.size as u64, region.page_size as u64);
+        if !(page == memfile::PAGE || page == BLOCK) {
+            return refuse(region, "has an unknown page size");
+        }
+        if size == 0
+            || size % page != 0
+            || region.base_host_virt_addr % page != 0
+            || region.offset % memfile::PAGE != 0
+        {
+            return refuse(region, "is not whole pages");
+        }
+        if region.base_host_virt_addr.checked_add(size).is_none() {
+            return refuse(region, "ends past the address space");
+        }
+        if region
+            .offset
+            .checked_add(size)
+            .is_none_or(|end| end > memory)
+        {
+            return refuse(region, &format!("reaches past the {memory}-byte memory"));
+        }
+        total = match total.checked_add(size) {
+            Some(total) if total <= memory => total,
+            _ => return refuse(region, &format!("takes the guest past {memory} bytes")),
+        };
+    }
+    Ok(total)
+}
+
 /// Waits for Firecracker to connect, giving up rather than hanging forever.
 fn accept(listener: &UnixListener, stop: &Stop) -> io::Result<Option<UnixStream>> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
@@ -1119,7 +1169,8 @@ fn receive_layout(stream: &UnixStream) -> io::Result<(Vec<RegionMapping>, OwnedF
             stream.as_raw_fd(),
             &mut iov,
             Some(&mut cmsg[..]),
-            MsgFlags::empty(),
+            // Never inherited by what burrowd runs next.
+            MsgFlags::MSG_CMSG_CLOEXEC,
         )
         .map_err(io::Error::from)?;
 
@@ -1600,6 +1651,48 @@ mod tests {
                 assert_eq!((start, end), (0x1000, 0x3000));
             }
             _ => panic!("expected a remove"),
+        }
+    }
+
+    /// A VMM's layout is what the handler reads the memory file and writes
+    /// the guest at, so one reaching past the snapshot is refused.
+    #[test]
+    fn a_region_past_the_snapshot_memory_is_refused() {
+        let region = |base: u64, size: usize, offset: u64, page_size: usize| RegionMapping {
+            base_host_virt_addr: base,
+            size,
+            offset,
+            page_size,
+        };
+        let memory = 1 << 20;
+        let half = 1 << 19;
+        assert_eq!(
+            check_regions(
+                &[
+                    region(0x10000, half, 0, 4096),
+                    region(0x200000, half, half as u64, 4096)
+                ],
+                memory
+            )
+            .unwrap(),
+            memory
+        );
+        for bad in [
+            vec![region(0x10000, half, 3 * half as u64, 4096)],
+            vec![region(0x10000, 2 * memory as usize, 0, 4096)],
+            vec![region(0x10000, 4096, u64::MAX - 4095, 4096)],
+            vec![region(u64::MAX - 4095, 8192, 0, 4096)],
+            vec![
+                region(0x10000, half, 0, 4096),
+                region(0x200000, half, 0, 4096),
+                region(0x400000, 4096, 0, 4096),
+            ],
+            vec![region(0x10000, 0, 0, 4096)],
+            vec![region(0x10000, 100, 0, 4096)],
+            vec![region(0x10000, 4096, 0, 3)],
+        ] {
+            let err = check_regions(&bad, memory).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad:?}");
         }
     }
 
