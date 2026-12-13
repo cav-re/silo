@@ -287,8 +287,8 @@ macro_rules! settle_lost {
         let row: &PlacementRow = $row;
         let settled = match $unplaced {
             Some(record) => sqlx::query(
-                "UPDATE placements SET node_id='', record=$4, pending_since_ms=0, missed=0,
-                    version=version + 1
+                "UPDATE placements SET node_id='', last_node_id=node_id, record=$4,
+                    pending_since_ms=0, missed=0, version=version + 1
                  WHERE id=$1 AND node_id=$2 AND generation=$3",
             )
             .bind(&row.id)
@@ -1244,8 +1244,8 @@ impl Store {
         record: &[u8],
     ) -> Result<bool> {
         let done = on_pool!(self, pool => sqlx::query(
-            "UPDATE placements SET node_id='', record=$4, pending_since_ms=0, missed=0,
-                version=version + 1
+            "UPDATE placements SET node_id='', last_node_id=node_id, record=$4,
+                pending_since_ms=0, missed=0, version=version + 1
              WHERE id=$1 AND node_id=$2 AND generation=$3",
         )
         .bind(id)
@@ -1577,7 +1577,7 @@ impl Store {
 
     /// Gives `node_id` a credential, `digest` being its secret's and
     /// `call_key` the sealed key calls to it are signed with, unless it holds
-    /// one. False when it does.
+    /// one or was written off. False when it does or was.
     pub async fn claim_node_credential(
         &self,
         node_id: &str,
@@ -1587,7 +1587,9 @@ impl Store {
     ) -> Result<bool> {
         let done = on_pool!(self, pool => sqlx::query(
             "INSERT INTO node_credentials (node_id, digest, pending, issued_at_ms, call_key)
-             VALUES ($1, $2, NULL, $3, $4) ON CONFLICT (node_id) DO NOTHING",
+             SELECT $1, $2, NULL, $3, $4
+             WHERE NOT EXISTS (SELECT 1 FROM node_tombstones WHERE node_id=$1)
+             ON CONFLICT (node_id) DO NOTHING",
         )
         .bind(node_id)
         .bind(digest)
@@ -1597,6 +1599,29 @@ impl Store {
         .await
         .map(|done| done.rows_affected()))?;
         Ok(done == 1)
+    }
+
+    /// Whether `node_id` was written off and has not registered with its own
+    /// credential since.
+    pub async fn is_node_tombstoned(&self, node_id: &str) -> Result<bool> {
+        let row: Option<(i64,)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT last_heartbeat_ms FROM node_tombstones WHERE node_id=$1",
+        )
+        .bind(node_id)
+        .fetch_optional(pool)
+        .await)?;
+        Ok(row.is_some())
+    }
+
+    /// Clears `node_id`'s tombstone, once it has registered again with its
+    /// own credential.
+    pub async fn clear_node_tombstone(&self, node_id: &str) -> Result<()> {
+        on_pool!(self, pool => sqlx::query("DELETE FROM node_tombstones WHERE node_id=$1")
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .map(|_| ()))?;
+        Ok(())
     }
 
     /// `node_id`'s credential, if it holds one.
@@ -1979,8 +2004,8 @@ impl Store {
                     "UPDATE placements SET node_id=$1, missed=0, report_hash=0,
                         version=placements.version + 1
                      FROM reported r
-                     WHERE placements.node_id='' AND r.id = placements.id
-                       AND r.generation = placements.generation
+                     WHERE placements.node_id='' AND placements.last_node_id=$1
+                       AND r.id = placements.id AND r.generation = placements.generation
                      RETURNING {PLACEMENT_COLUMNS_OF_PLACEMENTS}"
                 )))
                 .bind(&node.id)
@@ -2516,8 +2541,10 @@ impl Store {
     /// bring back, which is kept with no node, and `None` for one only the
     /// node holds, which stays placed on it for its return. Every placement
     /// comes back, one that stayed with `unplaced` as `None`. An outage
-    /// opens from its last heartbeat. `None` when the node has been heard
-    /// from since, or a later leader has taken over.
+    /// opens from its last heartbeat. Its id is tombstoned and its credential
+    /// kept, so it returns only by presenting that credential: the join token
+    /// cannot take the id. `None` when the node has been heard from since, or
+    /// a later leader has taken over.
     pub async fn write_off_node(
         &self,
         id: &str,
@@ -2547,10 +2574,14 @@ impl Store {
                 .bind(silent_since)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query("DELETE FROM node_credentials WHERE node_id=$1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "INSERT INTO node_tombstones (node_id, last_heartbeat_ms) VALUES ($1, $2)
+                     ON CONFLICT (node_id) DO UPDATE SET last_heartbeat_ms=$2",
+                )
+                .bind(id)
+                .bind(silent_since)
+                .execute(&mut *tx)
+                .await?;
                 let rows: Vec<PlacementRaw> = sqlx::query_as(AssertSqlSafe(format!(
                     "SELECT {PLACEMENT_COLUMNS} FROM placements WHERE node_id=$1 ORDER BY id{lock}"
                 )))
@@ -4119,19 +4150,29 @@ mod tests {
     /// A node written off and back still holding a sandbox kept unplaced,
     /// at the generation the row has, holds the current copy: nothing placed
     /// it since. It is placed back there rather than destroyed. At an older
-    /// generation it is a stale copy all the same.
+    /// generation it is a stale copy all the same, and any other node is not
+    /// the one it was taken from.
     #[tokio::test]
     async fn a_returning_node_keeps_what_nothing_placed_since() {
         let store = Store::open_in_memory().await.unwrap();
         reporting(&store, "n1").await;
-        store
-            .insert_placement(&placed("kept", "", 2))
-            .await
-            .unwrap();
-        store
-            .insert_placement(&placed("stale", "", 3))
-            .await
-            .unwrap();
+        reporting(&store, "n2").await;
+        for (id, generation) in [("kept", 2), ("stale", 3)] {
+            store
+                .insert_placement(&placed(id, "n1", generation))
+                .await
+                .unwrap();
+            assert!(
+                store
+                    .unplace_placement(id, "n1", generation, b"kept")
+                    .await
+                    .unwrap()
+            );
+        }
+        // Another node reporting the same copy is not its last holder.
+        let other = applied(apply(&store, &report("n2", 1, &[("kept", 2)])).await);
+        assert!(other.replaced.is_empty());
+        assert_eq!(other.destroy, [("kept".into(), 2)]);
         let out = applied(apply(&store, &report("n1", 1, &[("kept", 2), ("stale", 2)])).await);
         let replaced: Vec<_> = out.replaced.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(replaced, ["kept"]);
@@ -4511,6 +4552,42 @@ mod tests {
         assert!(store.list_nodes().await.unwrap().is_empty());
     }
 
+    /// A written-off id keeps its credential and gains a tombstone, so the
+    /// join token cannot take it even once the credential is revoked.
+    #[tokio::test]
+    async fn a_written_off_node_id_cannot_be_claimed_again() {
+        let store = Store::open_in_memory().await.unwrap();
+        reporting(&store, "n1").await;
+        assert!(
+            store
+                .claim_node_credential("n1", b"one", b"k1", 1)
+                .await
+                .unwrap()
+        );
+        let epoch = store.leader_epoch().await.unwrap();
+        store
+            .write_off_node("n1", i64::MAX, epoch, |_| None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.is_node_tombstoned("n1").await.unwrap());
+        assert!(store.node_credential("n1").await.unwrap().is_some());
+        assert!(store.revoke_node_credential("n1").await.unwrap());
+        assert!(
+            !store
+                .claim_node_credential("n1", b"two", b"k2", 2)
+                .await
+                .unwrap()
+        );
+        store.clear_node_tombstone("n1").await.unwrap();
+        assert!(
+            store
+                .claim_node_credential("n1", b"two", b"k2", 2)
+                .await
+                .unwrap()
+        );
+    }
+
     /// A node written off never heartbeats to free its slots: the write-off
     /// frees every slot but those of what stays placed on it, so its lease
     /// can be released once none of the lessee's sandboxes stays there.
@@ -4653,15 +4730,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(store.node_credential("n1").await.unwrap().is_none());
-        assert!(store.node_call_keys().await.unwrap().is_empty());
+        assert!(store.node_credential("n1").await.unwrap().is_some());
         assert!(
-            store
+            !store
                 .claim_node_credential("n1", b"three", b"k4", 3)
                 .await
                 .unwrap()
         );
         assert!(store.revoke_node_credential("n1").await.unwrap());
+        assert!(store.node_call_keys().await.unwrap().is_empty());
         assert!(!store.revoke_node_credential("n1").await.unwrap());
     }
 

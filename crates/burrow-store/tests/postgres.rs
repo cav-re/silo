@@ -156,7 +156,17 @@ async fn the_control_tables_round_trip_on_postgres() {
         .write_off_node(&node, i64::MAX, epoch, |_| None)
         .await
         .unwrap();
-    assert!(store.node_credential(&node).await.unwrap().is_none());
+    assert!(store.node_credential(&node).await.unwrap().is_some());
+    assert!(store.is_node_tombstoned(&node).await.unwrap());
+    store.revoke_node_credential(&node).await.unwrap();
+    assert!(
+        !store
+            .claim_node_credential(&node, b"three", b"k3", 3)
+            .await
+            .unwrap()
+    );
+    store.clear_node_tombstone(&node).await.unwrap();
+    assert!(!store.is_node_tombstoned(&node).await.unwrap());
 
     store.put_secret(&a, "sealed").await.unwrap();
     store.put_secret(&a, "sealed2").await.unwrap();

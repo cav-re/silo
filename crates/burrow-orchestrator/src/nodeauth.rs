@@ -158,8 +158,8 @@ pub async fn authenticate(
         .map_err(unavailable)?
         .ok_or_else(|| {
             Status::unauthenticated(format!(
-                "node {node_id} holds no credential: it was revoked or the node was written \
-                 off; register again with the join token"
+                "node {node_id} holds no credential: it was revoked; register again with the \
+                 join token, under a new id if it was written off"
             ))
         })?;
     let digest = nodecred::digest(presented.secret);
@@ -262,8 +262,9 @@ pub fn admit(join: &Join, metadata: &MetadataMap) -> Result<(), Status> {
 }
 
 /// Issues `node_id` its first credential, as a node joins with the join
-/// token. Refused while the id holds one: the join token does not let one
-/// node take another's id.
+/// token. Refused while the id holds one, or was written off: the join token
+/// does not let one node take another's id, or pick up what a written-off
+/// node left placed on it.
 pub async fn claim(
     store: &burrow_store::Store,
     keys: &NodeKeys,
@@ -283,6 +284,21 @@ pub async fn claim(
         )
         .await
         .map_err(unavailable)?;
+    if !claimed
+        && store
+            .is_node_tombstoned(node_id)
+            .await
+            .map_err(unavailable)?
+    {
+        tracing::warn!(
+            node_id,
+            "refused a join with the join token for a written-off node id"
+        );
+        return Err(Status::permission_denied(format!(
+            "node {node_id} was written off, and the join token cannot take its id; the node \
+             returns only with its own credential, or joins under a new id"
+        )));
+    }
     if !claimed {
         tracing::warn!(
             node_id,

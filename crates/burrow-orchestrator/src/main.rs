@@ -439,7 +439,15 @@ impl NodeRegistry for NodeRegistryService {
             }
         };
         let credential = match &caller {
-            Some(caller) => caller.rotate(credentials).await?.unwrap_or_default(),
+            Some(caller) => {
+                // Its own credential proves this is the node that was written
+                // off, so its id is its own again.
+                credentials
+                    .clear_node_tombstone(&node_id)
+                    .await
+                    .map_err(|err| Status::unavailable(format!("clearing a tombstone: {err}")))?;
+                caller.rotate(credentials).await?.unwrap_or_default()
+            }
             None => joined.unwrap_or_default(),
         };
         tracing::info!(
@@ -2281,8 +2289,57 @@ mod tests {
         );
     }
 
-    /// A revoked node is refused everything until it joins again, and a
-    /// node written off loses its credential with it.
+    /// A written-off node id cannot be taken with the join token, so what
+    /// stayed placed on it, and its data keys, go only to the node that
+    /// returns with its own credential.
+    #[tokio::test]
+    async fn a_written_off_node_id_returns_only_with_its_own_credential() {
+        let (registry, store) = registry().await;
+        let credential = registry
+            .register(nodeauth::with_bearer(info("n1"), "join"))
+            .await
+            .unwrap()
+            .into_inner()
+            .credential;
+        place(&store, "sbx_1", "n1", &[]).await;
+        let row = burrow_store::NodeRow {
+            id: "n1".into(),
+            ..Default::default()
+        };
+        store.register_node(&row, None, 8).await.unwrap();
+        let epoch = store.next_leader_epoch().await.unwrap();
+        store
+            .write_off_node("n1", i64::MAX, epoch, |_| None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let taken = registry
+            .register(nodeauth::with_bearer(info("n1"), "join"))
+            .await
+            .unwrap_err();
+        assert_eq!(taken.code(), tonic::Code::PermissionDenied, "{taken}");
+
+        registry
+            .register(nodeauth::with_bearer(info("n1"), &credential))
+            .await
+            .unwrap();
+        assert!(!store.is_node_tombstoned("n1").await.unwrap());
+        assert!(
+            registry
+                .data_keys(nodeauth::with_bearer(
+                    nodepb::DataKeysRequest {
+                        node_id: "n1".into(),
+                        refs: vec![key("sandbox", "sbx_1")],
+                    },
+                    &credential,
+                ))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// A revoked node is refused everything until it joins again.
     #[tokio::test]
     async fn a_revoked_node_is_refused() {
         let (registry, store) = registry().await;
