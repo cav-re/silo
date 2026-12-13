@@ -79,7 +79,8 @@ impl SandboxManager {
     /// Queues `change` and waits for the render that carries it.
     pub(super) async fn update_firewall(&self, change: Change) -> Result<(), Status> {
         let manager = self.clone();
-        self.firewall_queue
+        self.net
+            .firewall_queue
             .submit(change, move |changes| {
                 let manager = manager.clone();
                 async move { manager.apply_changes(changes).await }
@@ -92,9 +93,9 @@ impl SandboxManager {
     /// that fails is applied again one change at a time, in the order they
     /// came, so one bad sandbox fails its own create and nobody else's.
     async fn apply_changes(&self, changes: Vec<Change>) -> Vec<Result<(), Status>> {
-        let _ordered = self.firewall.lock().await;
+        let _ordered = self.net.firewall.lock().await;
         let steps: Vec<Step> = {
-            let mut ahead = self.ruled_ahead.lock().unwrap();
+            let mut ahead = self.net.ruled_ahead.lock().unwrap();
             changes
                 .into_iter()
                 .map(|change| match change {
@@ -143,7 +144,8 @@ impl SandboxManager {
         let mut results = Vec::with_capacity(steps.len());
         for step in &steps {
             if let Some(ruled) = &step.ruled {
-                self.ruled_ahead
+                self.net
+                    .ruled_ahead
                     .lock()
                     .unwrap()
                     .insert(ruled.id.clone(), ruled.clone());
@@ -169,7 +171,7 @@ impl SandboxManager {
                     if ruled.iter().any(|other| &other.id == standby))
             });
         let added: Vec<Ruled> = {
-            let ahead = self.ruled_ahead.lock().unwrap();
+            let ahead = self.net.ruled_ahead.lock().unwrap();
             ruled
                 .iter()
                 .filter(|ruled| ahead.contains_key(&ruled.id))
@@ -181,7 +183,7 @@ impl SandboxManager {
         }
         let rendered = self.render_firewall(&added, is_full).await;
         if rendered.is_err() {
-            let mut ahead = self.ruled_ahead.lock().unwrap();
+            let mut ahead = self.net.ruled_ahead.lock().unwrap();
             for ruled in &ruled {
                 ahead.remove(&ruled.id);
             }
@@ -190,6 +192,7 @@ impl SandboxManager {
         for sandbox in steps.iter().filter_map(|step| step.registered.as_ref()) {
             let mut sandboxes = self.sandboxes.lock().await;
             if self
+                .net
                 .ruled_ahead
                 .lock()
                 .unwrap()
@@ -271,7 +274,8 @@ mod tests {
 
     async fn recorded(nftables: &Arc<Recorded>) -> SandboxManager {
         let mut manager = manager().await;
-        manager.nftables = Arc::clone(nftables) as Arc<dyn Nftables>;
+        Arc::get_mut(&mut manager.net).unwrap().nftables =
+            Arc::clone(nftables) as Arc<dyn Nftables>;
         manager
     }
 
@@ -321,7 +325,7 @@ mod tests {
         let scripts = nftables.scripts();
         assert_eq!(scripts.len(), 1);
         assert!(ruled.iter().all(|r| names(&scripts[0], r)));
-        assert_eq!(manager.ruled_ahead.lock().unwrap().len(), 16);
+        assert_eq!(manager.net.ruled_ahead.lock().unwrap().len(), 16);
     }
 
     /// A batch adds what the same creates one after another would have, and
@@ -372,7 +376,7 @@ mod tests {
             assert!(answer.unwrap_err().message().contains("refused"));
         }
         assert_eq!(nftables.scripts().len(), 1 + 4);
-        assert!(manager.ruled_ahead.lock().unwrap().is_empty());
+        assert!(manager.net.ruled_ahead.lock().unwrap().is_empty());
     }
 
     /// One sandbox whose rules will not apply fails its own create, and the
@@ -389,7 +393,7 @@ mod tests {
         assert!(answers[1].is_err());
         assert!(answers[2].is_ok());
         assert!(answers[3].is_ok());
-        let ahead = manager.ruled_ahead.lock().unwrap();
+        let ahead = manager.net.ruled_ahead.lock().unwrap();
         assert_eq!(ahead.len(), 3);
         assert!(!ahead.contains_key(&ruled[1].id));
         assert!(!names(&nftables.scripts().pop().unwrap(), &ruled[1]));
@@ -404,7 +408,7 @@ mod tests {
         manager.rule_ahead(ruled).await.unwrap();
         manager.register(&sandbox).await.unwrap();
         assert_eq!(nftables.scripts().len(), 1);
-        assert!(manager.ruled_ahead.lock().unwrap().is_empty());
+        assert!(manager.net.ruled_ahead.lock().unwrap().is_empty());
         assert!(manager.sandboxes.lock().await.contains_key(sandbox.id()));
     }
 
@@ -435,7 +439,7 @@ mod tests {
             let manager = manager.clone();
             async move { manager.sync_firewall().await }
         });
-        while manager.firewall_queue.queued() != (0, true) {
+        while manager.net.firewall_queue.queued() != (0, true) {
             tokio::task::yield_now().await;
         }
         // One stays, so the ruleset is still needed where only taps need one.
@@ -448,7 +452,7 @@ mod tests {
                 async move { manager.tear_down(sandbox).await },
             ));
         }
-        while manager.firewall_queue.queued().0 < deleted.len() {
+        while manager.net.firewall_queue.queued().0 < deleted.len() {
             tokio::task::yield_now().await;
         }
         nftables.gate.add_permits(2);

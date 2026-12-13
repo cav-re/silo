@@ -1,4 +1,5 @@
 use super::*;
+use burrow_net::Ipam;
 use burrow_vmm::DriveSpec;
 
 /// A boot keeps the kernel it last ran, names one, or takes its build's,
@@ -1148,14 +1149,14 @@ pub(crate) async fn manager() -> SandboxManager {
 #[tokio::test]
 async fn the_address_slice_is_taken_once_and_kept_while_sandboxes_exist() {
     let mut manager = manager().await;
-    *manager.ipam.lock().await = None;
-    let refused = manager.allocate_lease("sbx_a").await.unwrap_err();
+    *manager.net.ipam.lock().await = None;
+    let refused = manager.net.allocate_lease("sbx_a").await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Unavailable);
 
     let pool = AddressPool::new("100.64.0.0/16", "fd00:b070::/48", 1024).unwrap();
     manager.set_address_slice(pool, 1).await.unwrap();
     assert_eq!(manager.address_slice().await, Some((pool, 1)));
-    let lease = manager.allocate_lease("sbx_a").await.unwrap();
+    let lease = manager.net.allocate_lease("sbx_a").await.unwrap();
     assert_eq!(lease.guest_ip, std::net::Ipv4Addr::new(100, 64, 16, 2));
     assert_eq!(lease.pool(), pool);
 
@@ -2449,7 +2450,10 @@ async fn a_joined_network_resolves_and_a_left_one_does_not() {
     let api = members[0].lease.guest_ip;
     let worker = members[1].lease.guest_ip;
     manager.sync_firewall().await.unwrap();
-    assert_eq!(manager.directory.resolve(worker, "api.team.internal"), None);
+    assert_eq!(
+        manager.net.directory.resolve(worker, "api.team.internal"),
+        None
+    );
 
     let record = manager
         .update_networks("sbx_w", vec![team("w")])
@@ -2457,17 +2461,20 @@ async fn a_joined_network_resolves_and_a_left_one_does_not() {
         .unwrap();
     assert_eq!(record.policy.unwrap().networks, vec![team("w")]);
     assert_eq!(
-        manager.directory.resolve(worker, "api.team.internal"),
+        manager.net.directory.resolve(worker, "api.team.internal"),
         Some(api)
     );
     assert_eq!(
-        manager.directory.resolve(api, "w.team.internal"),
+        manager.net.directory.resolve(api, "w.team.internal"),
         Some(worker)
     );
 
     manager.update_networks("sbx_w", Vec::new()).await.unwrap();
-    assert_eq!(manager.directory.resolve(worker, "api.team.internal"), None);
-    assert_eq!(manager.directory.resolve(api, "w.team.internal"), None);
+    assert_eq!(
+        manager.net.directory.resolve(worker, "api.team.internal"),
+        None
+    );
+    assert_eq!(manager.net.directory.resolve(api, "w.team.internal"), None);
 }
 
 /// A membership change whose rules do not apply leaves the sandbox on the
@@ -2506,6 +2513,7 @@ async fn ruled_ahead_of(
     let sandbox = running(id);
     tokio::fs::create_dir_all(&sandbox.workdir).await.unwrap();
     manager
+        .net
         .ruled_ahead
         .lock()
         .unwrap()
@@ -2514,7 +2522,7 @@ async fn ruled_ahead_of(
     // before it either way.
     let _ = manager.sync_firewall().await;
     let ip = std::net::IpAddr::V4(sandbox.lease.guest_ip);
-    assert!(manager.proxy_policies.get(ip).is_some());
+    assert!(manager.net.proxy_policies.get(ip).is_some());
     (sandbox, ip)
 }
 
@@ -2528,13 +2536,13 @@ async fn a_dropped_create_withdraws_the_rules_it_ruled_ahead() {
 
     drop(Provisioning::new(&manager, sandbox.id(), &sandbox.workdir));
     for _ in 0..200 {
-        if manager.ruled_ahead.lock().unwrap().is_empty() {
+        if manager.net.ruled_ahead.lock().unwrap().is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert!(manager.ruled_ahead.lock().unwrap().is_empty());
-    assert!(manager.proxy_policies.get(ip).is_none());
+    assert!(manager.net.ruled_ahead.lock().unwrap().is_empty());
+    assert!(manager.net.proxy_policies.get(ip).is_none());
 }
 
 /// An adopt whose handshake failed tore the sandbox down without
@@ -2545,8 +2553,8 @@ async fn a_failed_adopt_withdraws_the_rules_it_ruled_ahead() {
     let (sandbox, ip) = ruled_ahead_of(&manager, "sbx_unadopted").await;
 
     let _ = manager.tear_down(sandbox).await;
-    assert!(manager.ruled_ahead.lock().unwrap().is_empty());
-    assert!(manager.proxy_policies.get(ip).is_none());
+    assert!(manager.net.ruled_ahead.lock().unwrap().is_empty());
+    assert!(manager.net.proxy_policies.get(ip).is_none());
 }
 
 /// What a warm create gave up when it stopped waiting for the guest: a
@@ -3143,7 +3151,13 @@ async fn a_sandbox_whose_agent_never_came_up_is_stopped_and_deletable() {
     let manager = manager().await;
     let sandbox = running("sbx_no_agent");
     let (id, block) = (sandbox.id(), sandbox.lease.block);
-    manager.ipam().await.unwrap().reserve(id, block).unwrap();
+    manager
+        .net
+        .ipam()
+        .await
+        .unwrap()
+        .reserve(id, block)
+        .unwrap();
     manager
         .sandboxes
         .lock()
@@ -3187,7 +3201,13 @@ async fn a_sandbox_whose_agent_never_came_up_is_stopped_and_deletable() {
     }
     assert!(manager.sandboxes.lock().await.is_empty());
     assert!(
-        manager.ipam().await.unwrap().get("sbx_no_agent").is_none(),
+        manager
+            .net
+            .ipam()
+            .await
+            .unwrap()
+            .get("sbx_no_agent")
+            .is_none(),
         "its address lease was not released"
     );
 }
@@ -3319,7 +3339,13 @@ async fn a_failed_handshake_without_a_vm_keeps_the_warm_snapshot() {
     let manager = manager().await;
     let sandbox = running("sbx_warm_gone");
     let (id, block) = (sandbox.id(), sandbox.lease.block);
-    manager.ipam().await.unwrap().reserve(id, block).unwrap();
+    manager
+        .net
+        .ipam()
+        .await
+        .unwrap()
+        .reserve(id, block)
+        .unwrap();
     manager
         .sandboxes
         .lock()
@@ -3912,6 +3938,9 @@ impl Drop for ConfigMut<'_> {
     fn drop(&mut self) {
         let config = self.0.config.clone();
         Arc::get_mut(&mut self.0.storage)
+            .expect("a test changes the configuration before sharing the manager")
+            .config = config.clone();
+        Arc::get_mut(&mut self.0.net)
             .expect("a test changes the configuration before sharing the manager")
             .config = config;
     }

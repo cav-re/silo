@@ -199,8 +199,8 @@ async fn report_suppressed(manager: &crate::sandbox::SandboxManager, owners: &Ow
 /// since the last report goes on its old sandbox's record, and its rate and
 /// count are removed, so a sandbox given the tap next starts with neither.
 #[cfg(target_os = "linux")]
-pub async fn retire(manager: &crate::sandbox::SandboxManager, gone: Vec<(String, Owner)>) {
-    let owners = manager.drop_owners();
+pub async fn retire(net: &crate::sandbox::net::Net, gone: Vec<(String, Owner)>) {
+    let owners = net.drop_owners();
     let mut seen = owners.seen.lock().await;
     let now = read_suppressed().await.unwrap_or_default();
     for (tap, owner) in gone {
@@ -212,7 +212,7 @@ pub async fn retire(manager: &crate::sandbox::SandboxManager, gone: Vec<(String,
             count
         };
         if added > 0 {
-            manager.audit(suppressed_event(owner, added));
+            net.audit(suppressed_event(owner, added));
         }
         for set in [firewall::DROP_RATE_SET, firewall::DROP_SUPPRESSED_SET] {
             let _ = tokio::process::Command::new("nft")
