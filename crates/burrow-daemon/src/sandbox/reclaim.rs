@@ -339,7 +339,7 @@ impl SandboxManager {
                 self.discard_standby(standby).await;
             }
             let _no_builds = crate::warm::hold_builds().await;
-            if let Err(err) = super::remove_shredded(&warm.dir).await {
+            if let Err(err) = super::storage::remove_shredded(&warm.dir).await {
                 tracing::warn!(template, %err, "could not remove a warm snapshot");
                 continue;
             }
@@ -409,7 +409,7 @@ mod tests {
     #[tokio::test]
     async fn making_room_never_touches_what_is_in_use() {
         let mut manager = crate::sandbox::tests::manager().await;
-        manager.config.object_store = Some(crate::objstore::fake::store(true).await);
+        manager.config_mut().object_store = Some(crate::objstore::fake::store(true).await);
         let data_dir = manager.config.data_dir.clone();
         let old = MIN_BUILD_AGE * 2;
         let tagged = build(&data_dir, b"tagged", old).await;

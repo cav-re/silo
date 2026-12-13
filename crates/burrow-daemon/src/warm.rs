@@ -684,7 +684,7 @@ pub async fn discard_broken(dir: &Path) -> std::io::Result<bool> {
     if !is_broken(dir, agent()).await {
         return Ok(false);
     }
-    crate::sandbox::remove_shredded(dir).await?;
+    crate::sandbox::storage::remove_shredded(dir).await?;
     Ok(true)
 }
 
@@ -724,7 +724,7 @@ pub async fn discard_restored(dir: &Path, restored: &Restored) -> std::io::Resul
     if (own.dev(), own.ino()) != restored.file {
         return Ok(false);
     }
-    crate::sandbox::remove_shredded(dir).await?;
+    crate::sandbox::storage::remove_shredded(dir).await?;
     Ok(true)
 }
 
@@ -1095,9 +1095,9 @@ pub async fn build_warm_snapshot(
     if let Some(owner) = config.jail_owner(hypervisor, lease.block) {
         // The kernel and image are hard links into the template's own
         // directory and are left alone for the reason
-        // [`crate::sandbox::grant_to_jail`] gives; the root disk is this
+        // [`crate::sandbox::storage::grant_to_jail`] gives; the root disk is this
         // build's own and has to be writable by the uid the VMM drops to.
-        crate::sandbox::grant_to_jail(&run_dir, owner, &crate::boot::shared())
+        crate::sandbox::storage::grant_to_jail(&run_dir, owner, &crate::boot::shared())
             .await
             .map_err(|err| Status::internal(format!("preparing the warm jail: {err}")))?;
     }
@@ -1332,7 +1332,7 @@ fn cpu_changed(built_under: &str) -> Status {
 /// hard-linked into every sandbox restored from it and is never rewritten, so
 /// leaving it owned by that uid would make one shared memory image writable by
 /// every jailed VMM on the node, the very thing
-/// [`crate::sandbox::grant_to_jail`] refuses to do for a template's rootfs.
+/// [`crate::sandbox::storage::grant_to_jail`] refuses to do for a template's rootfs.
 /// Ownership goes back to whoever owns the staging directory, which is the
 /// daemon, leaving the files readable by the jail and writable by nobody in it.
 async fn collect_products(
@@ -1489,7 +1489,7 @@ async fn profile_restore(
     // Its uid is the profiling block's, not the build's, so the files the
     // build left are handed over first.
     if let Some(owner) = config.jail_owner(hypervisor, lease.block) {
-        crate::sandbox::grant_to_jail(dir, owner, &crate::boot::shared())
+        crate::sandbox::storage::grant_to_jail(dir, owner, &crate::boot::shared())
             .await
             .map_err(|err| Status::internal(format!("preparing the profiling jail: {err}")))?;
     }

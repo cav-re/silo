@@ -1,4 +1,5 @@
 use super::*;
+use burrow_vmm::DriveSpec;
 
 /// A boot keeps the kernel it last ran, names one, or takes its build's,
 /// one of them at most.
@@ -81,7 +82,7 @@ fn cpu_admission_allows_the_overcommitted_capacity() {
 async fn memory_restores_only_under_the_build_that_wrote_it() {
     let mut manager = manager().await;
     let fc = Hypervisor::Firecracker;
-    manager.config.firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
+    manager.config_mut().firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
     assert!(
         manager
             .require_restorable("it", fc, "v1.16.2-burrow.1+4567cdef")
@@ -110,7 +111,7 @@ async fn memory_restores_only_under_the_build_that_wrote_it() {
 #[tokio::test]
 async fn a_suspended_sandbox_with_unrestorable_memory_boots_on_its_disk() {
     let mut manager = manager().await;
-    manager.config.firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
+    manager.config_mut().firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
     let workdir = std::env::temp_dir().join(format!(
         "burrow-resume-unrestorable-{}",
         uuid::Uuid::new_v4().simple()
@@ -192,7 +193,7 @@ async fn unrestorable_memory_is_discarded_unless_required() {
     let mut manager = manager().await;
     let fc = Hypervisor::Firecracker;
     let running = "v1.16.2-burrow.1+4567cdef";
-    manager.config.firecracker_version = running.into();
+    manager.config_mut().firecracker_version = running.into();
     let lenient = SavedMemory::default();
     let strict = SavedMemory {
         is_required: true,
@@ -255,16 +256,16 @@ async fn unrestorable_memory_is_discarded_unless_required() {
 #[tokio::test]
 async fn a_create_from_unrestorable_memory_boots_its_disk_unless_required() {
     let mut manager = manager().await;
-    manager.config.firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
+    manager.config_mut().firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
     let old = "v1.16.1-burrow.1+0123abcd";
     let mut manifest =
         crate::snapshot::tests::manifest("snap_old", "sbx_src", "2026-11-01T00:00:00Z");
     manifest.hypervisor_version = old.into();
-    manager.snapshots.hold_for_tests(&manifest).await;
+    manager.storage.snapshots.hold_for_tests(&manifest).await;
     let mut disk = crate::snapshot::tests::manifest("snap_disk", "sbx_src", "2026-11-01T00:00:00Z");
     disk.is_disk_only = true;
     disk.hypervisor_version = old.into();
-    manager.snapshots.hold_for_tests(&disk).await;
+    manager.storage.snapshots.hold_for_tests(&disk).await;
     let create = |snapshot: &str, memory: SavedMemory| {
         manager.create_from_snapshot(
             "sbx_new".into(),
@@ -304,7 +305,7 @@ async fn a_create_from_unrestorable_memory_boots_its_disk_unless_required() {
 #[tokio::test]
 async fn a_fork_of_unrestorable_memory_boots_its_disk_unless_required() {
     let mut manager = manager().await;
-    manager.config.firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
+    manager.config_mut().firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
     let workdir = std::env::temp_dir().join(format!(
         "burrow-fork-unrestorable-{}",
         uuid::Uuid::new_v4().simple()
@@ -356,7 +357,7 @@ async fn a_fork_of_unrestorable_memory_boots_its_disk_unless_required() {
 #[tokio::test]
 async fn creates_in_flight_hold_their_cpu() {
     let mut manager = manager().await;
-    manager.config.cpu_overcommit = 2.0;
+    manager.config_mut().cpu_overcommit = 2.0;
     let one = common::ResourcePolicy {
         vcpus: 1,
         ..Default::default()
@@ -441,7 +442,7 @@ async fn builds_and_warm_builds_hold_the_nodes_slots() {
 async fn a_node_requiring_a_lease_refuses_what_has_no_lessee() {
     let mut manager = manager().await;
     assert!(manager.require_lessee("").is_ok());
-    manager.config.is_lease_required = true;
+    manager.config_mut().is_lease_required = true;
     let refused = manager.require_lessee("").unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert!(manager.require_lessee("acme").is_ok());
@@ -465,7 +466,7 @@ async fn suspend_release_frees_the_charge_and_resume_re_admits_it() {
     assert_eq!(manager.cpu_ledger().await.1, 1000);
 
     // On: it leaves the placement ledger but is still reported asleep.
-    manager.config.cpu_suspend_release = true;
+    manager.config_mut().cpu_suspend_release = true;
     assert_eq!(manager.committed_cpu_millis().await, 0);
     assert_eq!(manager.cpu_ledger().await.1, 1000);
 
@@ -503,7 +504,7 @@ async fn suspend_release_frees_the_charge_and_resume_re_admits_it() {
 #[tokio::test]
 async fn a_suspended_sandbox_drops_a_stale_vmm() {
     let mut manager = manager().await;
-    manager.config.cpu_suspend_release = true;
+    manager.config_mut().cpu_suspend_release = true;
     let (sandbox, workdir) = under_fake_vmm(&manager, 0).await;
     sandbox.set_state(common::SandboxState::Suspended);
     let charge = sandbox.cpu_charge_millis();
@@ -538,7 +539,7 @@ async fn a_running_sandbox_drops_a_vmm_that_has_exited() {
 #[tokio::test]
 async fn a_resume_with_a_busy_vmm_slot_does_not_take_the_wake_charge() {
     let mut manager = manager().await;
-    manager.config.cpu_suspend_release = true;
+    manager.config_mut().cpu_suspend_release = true;
     let (sandbox, workdir) = under_fake_vmm(&manager, 0).await;
     sandbox.set_state(common::SandboxState::Suspended);
     sandbox.base_record.lock().unwrap().hypervisor_version =
@@ -565,7 +566,7 @@ async fn a_resume_with_a_busy_vmm_slot_does_not_take_the_wake_charge() {
 #[tokio::test]
 async fn suspend_release_covers_stopped_and_failed_sandboxes() {
     let mut manager = manager().await;
-    manager.config.cpu_suspend_release = true;
+    manager.config_mut().cpu_suspend_release = true;
     let stopped = running("sbx_stopped");
     stopped.set_state(common::SandboxState::Stopped);
     let failed = running("sbx_failed");
@@ -592,7 +593,7 @@ async fn a_windows_workdir_boots_the_nodes_firmware() {
     let firmware = template.join("CLOUDHV.fd");
     std::fs::write(&firmware, b"edk2").unwrap();
     let workdir = template.join("work");
-    prepare_workdir(&template, &workdir, burrow_vmm::GuestOs::Windows, &firmware)
+    storage::prepare_workdir(&template, &workdir, burrow_vmm::GuestOs::Windows, &firmware)
         .await
         .unwrap();
     assert!(workdir.join(TEMPLATE_ROOTFS).exists());
@@ -601,9 +602,10 @@ async fn a_windows_workdir_boots_the_nodes_firmware() {
         std::fs::read(workdir.join(crate::boot::FIRMWARE)).unwrap(),
         b"edk2"
     );
-    let missing = prepare_workdir(&template, &workdir, burrow_vmm::GuestOs::Linux, &firmware)
-        .await
-        .unwrap_err();
+    let missing =
+        storage::prepare_workdir(&template, &workdir, burrow_vmm::GuestOs::Linux, &firmware)
+            .await
+            .unwrap_err();
     assert!(missing.to_string().contains(TEMPLATE_KERNEL));
     std::fs::remove_dir_all(&template).unwrap();
 }
@@ -1171,11 +1173,11 @@ async fn the_address_slice_is_taken_once_and_kept_while_sandboxes_exist() {
     assert_eq!(manager.address_slice().await, Some((pool, 1)));
 
     manager.sandboxes.lock().await.clear();
-    manager.config.control_plane = vec!["100.64.200.1".parse().unwrap()];
+    manager.config_mut().control_plane = vec!["100.64.200.1".parse().unwrap()];
     let err = manager.set_address_slice(pool, 0).await.unwrap_err();
     assert!(err.contains("100.64.200.1"), "{err}");
     manager.config.control_plane.clear();
-    manager.config.depends_on = vec!["100.64.9.9".parse().unwrap()];
+    manager.config_mut().depends_on = vec!["100.64.9.9".parse().unwrap()];
     let err = manager.set_address_slice(pool, 0).await.unwrap_err();
     assert!(err.contains("100.64.9.9"), "{err}");
     assert_eq!(manager.address_slice().await, Some((pool, 1)));
@@ -1207,7 +1209,7 @@ async fn nested_virtualization_is_refused_where_it_cannot_be_given() {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(err.message().contains(why), "{}", err.message());
     }
-    manager.config.is_nested_virt_supported = true;
+    manager.config_mut().is_nested_virt_supported = true;
     for hypervisor in [Hypervisor::Firecracker, Hypervisor::CloudHypervisor] {
         let supported = manager.require_nested_virt(hypervisor, &nested);
         assert_eq!(supported.is_ok(), cfg!(target_arch = "x86_64"));
@@ -1277,7 +1279,7 @@ pub(super) async fn recovering(name: &str) -> (SandboxManager, PathBuf) {
         std::env::temp_dir().join(format!("burrow-recovery-{name}-{}", std::process::id()));
     tokio::fs::remove_dir_all(&data_dir).await.ok();
     let mut manager = manager().await;
-    manager.config.data_dir.clone_from(&data_dir);
+    manager.config_mut().data_dir.clone_from(&data_dir);
     (manager, data_dir)
 }
 
@@ -1503,7 +1505,7 @@ async fn a_copy_the_store_does_not_list_is_destroyed_only_at_the_generation_repo
 async fn an_unlisted_copy_is_destroyed_without_touching_stored_state() {
     let mut manager = manager().await;
     let store = crate::objstore::fake::store(true).await;
-    manager.config.object_store = Some(store.clone());
+    manager.config_mut().object_store = Some(store.clone());
     let sandbox = running("sbx_1");
     sandbox.base_record.lock().unwrap().node_id = "node-a".into();
     let manifest = crate::durable::tests::manifest("node-a", crate::durable::STATE_SUSPENDED);
@@ -1661,7 +1663,7 @@ async fn an_unknown_hypervisor_keeps_the_sandbox_on_recovery() {
         std::env::temp_dir().join(format!("burrow-recovery-unknown-{}", std::process::id()));
     tokio::fs::remove_dir_all(&data_dir).await.ok();
     let mut manager = manager().await;
-    manager.config.data_dir.clone_from(&data_dir);
+    manager.config_mut().data_dir.clone_from(&data_dir);
     let workdir = data_dir.join("sandboxes").join(id);
     std::fs::create_dir_all(&workdir).unwrap();
     tokio::fs::write(workdir.join("snapshot.future"), b"snapshot")
@@ -3068,7 +3070,7 @@ async fn a_failed_upload_is_retried_in_the_background_until_it_lands() {
     let mut manager = manager().await;
     let (store, faults) =
         crate::objstore::fake::faulty(crate::objstore::fake::options(1, 32, 8)).await;
-    manager.config.object_store = Some(store);
+    manager.config_mut().object_store = Some(store);
     let workdir =
         std::env::temp_dir().join(format!("burrow-requeue-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&workdir).unwrap();
@@ -3086,7 +3088,7 @@ async fn a_failed_upload_is_retried_in_the_background_until_it_lands() {
     *sandbox.memory_chain.lock().await = vec!["snapshot.mem".into()];
     faults.slow_downs.store(usize::MAX, Ordering::Relaxed);
 
-    manager.spawn_upload(&sandbox);
+    manager.storage.spawn_upload(&sandbox);
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(!sandbox.durable.is_current());
 
@@ -3110,7 +3112,7 @@ async fn a_resume_cancels_the_upload_retries() {
     let mut manager = manager().await;
     let (store, faults) =
         crate::objstore::fake::faulty(crate::objstore::fake::options(1, 32, 8)).await;
-    manager.config.object_store = Some(store);
+    manager.config_mut().object_store = Some(store);
     let workdir =
         std::env::temp_dir().join(format!("burrow-requeue-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&workdir).unwrap();
@@ -3118,7 +3120,7 @@ async fn a_resume_cancels_the_upload_retries() {
     sandbox.enter_suspended();
     faults.slow_downs.store(usize::MAX, Ordering::Relaxed);
 
-    manager.spawn_upload(&sandbox);
+    manager.storage.spawn_upload(&sandbox);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let uploading = sandbox.durable.stop_uploading().await;
     sandbox.set_state(common::SandboxState::Running);
@@ -3840,7 +3842,7 @@ async fn replacing_a_warm_snapshot_does_not_double_count_against_caps() {
         max_vcpus: 0,
     }
     .resolved();
-    manager.config.warm = crate::warm::WarmPolicy {
+    manager.config_mut().warm = crate::warm::WarmPolicy {
         per_template: 2,
         per_node: 2,
         pinned: vec![pinned],
@@ -3880,4 +3882,37 @@ async fn replacing_a_warm_snapshot_does_not_double_count_against_caps() {
         tokio::fs::try_exists(&unpinned_dir).await.unwrap(),
         "replacing the pinned snapshot evicted the unpinned one"
     );
+}
+
+impl SandboxManager {
+    /// The node's configuration, for a test to change before the manager is
+    /// shared. The drivers take the change once it is dropped.
+    pub(crate) fn config_mut(&mut self) -> ConfigMut<'_> {
+        ConfigMut(self)
+    }
+}
+
+pub(crate) struct ConfigMut<'a>(&'a mut SandboxManager);
+
+impl std::ops::Deref for ConfigMut<'_> {
+    type Target = NodeConfig;
+
+    fn deref(&self) -> &NodeConfig {
+        &self.0.config
+    }
+}
+
+impl std::ops::DerefMut for ConfigMut<'_> {
+    fn deref_mut(&mut self) -> &mut NodeConfig {
+        &mut self.0.config
+    }
+}
+
+impl Drop for ConfigMut<'_> {
+    fn drop(&mut self) {
+        let config = self.0.config.clone();
+        Arc::get_mut(&mut self.0.storage)
+            .expect("a test changes the configuration before sharing the manager")
+            .config = config;
+    }
 }

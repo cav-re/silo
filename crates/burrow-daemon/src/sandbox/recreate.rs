@@ -26,7 +26,7 @@ use burrow_vmm::HypervisorExt;
 
 use super::{
     ENDED_FAILED, RunningSandbox, SandboxManager, TEMPLATE_ROOTFS, charge_of, pin_boot_memory,
-    prepare_workdir, require_min_machine, require_nested_kernel, settled,
+    require_min_machine, require_nested_kernel, settled,
 };
 
 /// What a sandbox is recreated as.
@@ -234,7 +234,7 @@ impl SandboxManager {
         pin_boot_memory(&mut resources, hypervisor, guest_os)?;
         policy.resources = Some(resources.clone());
         crate::volume::validate_mounts(&policy.volumes)?;
-        self.require_volumes(&policy.volumes)?;
+        self.storage.require_volumes(&policy.volumes)?;
         let node_id = old.record().node_id;
         let _disk = self
             .admit_disk(&node_id, "recreate a sandbox", disk_bytes)
@@ -270,7 +270,7 @@ impl SandboxManager {
                     })?;
                 return Ok(());
             }
-            prepare_workdir(
+            super::storage::prepare_workdir(
                 &template_dir,
                 &staged_workdir,
                 guest_os,
@@ -278,7 +278,8 @@ impl SandboxManager {
             )
             .await
             .map_err(|err| Status::failed_precondition(format!("template {template:?}: {err}")))?;
-            self.spares
+            self.storage
+                .spares
                 .take(
                     &templates_dir,
                     &template,
@@ -322,16 +323,20 @@ impl SandboxManager {
         let switched = async {
             self.claim_volumes(id, &policy.volumes, guest_os).await?;
             let linked = async {
-                let sources = self.volume_sources(&mut policy.volumes, false).await?;
-                self.finish_workdir(
-                    &staged_workdir,
-                    hypervisor,
-                    old.lease.block,
-                    false,
-                    &policy.volumes,
-                    &sources,
-                )
-                .await?;
+                let sources = self
+                    .storage
+                    .volume_sources(&mut policy.volumes, false)
+                    .await?;
+                self.storage
+                    .finish_workdir(
+                        &staged_workdir,
+                        hypervisor,
+                        old.lease.block,
+                        false,
+                        &policy.volumes,
+                        &sources,
+                    )
+                    .await?;
                 let io = |err: std::io::Error| {
                     Status::internal(format!("moving the new root disk into place: {err}"))
                 };
@@ -345,7 +350,7 @@ impl SandboxManager {
             }
             .await;
             if linked.is_err() {
-                self.volumes.release_all(id);
+                self.storage.volumes.release_all(id);
             }
             linked
         }
@@ -453,7 +458,7 @@ impl SandboxManager {
         }
         if let Some(new) = new {
             let _ = new.shutdown().await;
-            self.volumes.release_all(id);
+            self.storage.volumes.release_all(id);
             self.close_session(new, ENDED_FAILED).await;
             self.sandboxes
                 .lock()

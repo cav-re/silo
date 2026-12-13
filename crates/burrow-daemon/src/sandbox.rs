@@ -17,7 +17,7 @@ use burrow_net::ipam::AddressPool;
 use burrow_net::{Ipam, Lease, firewall, tap};
 use burrow_proto::common::v1 as common;
 use burrow_proto::guest::v1::guest_client::GuestClient;
-use burrow_vmm::{DriveSpec, GuestAddr, Hypervisor, HypervisorExt, Layout, MachineSpec, Vm};
+use burrow_vmm::{GuestAddr, Hypervisor, HypervisorExt, Layout, MachineSpec, Vm};
 
 use crate::guestconn;
 use crate::rootdisk::IMAGE as TEMPLATE_ROOTFS;
@@ -28,6 +28,7 @@ mod recreate;
 mod rules;
 mod secrets;
 pub mod stats;
+pub(crate) mod storage;
 pub use recreate::Replacement;
 
 /// Conventional filenames inside a template directory.
@@ -601,7 +602,7 @@ impl NodeConfig {
     /// the chroot sits in.
     pub(crate) async fn remove_workdir(&self, workdir: &Path) -> std::io::Result<()> {
         burrow_vmm::scratch::unmount(workdir);
-        remove_shredded(self.tree_of(workdir)).await
+        storage::remove_shredded(self.tree_of(workdir)).await
     }
 
     /// The directory holding everything of a VM's whose working directory
@@ -1657,7 +1658,7 @@ impl<'a> Provisioning<'a> {
         // without ever hearing back.
         self.manager.unrule(&self.id).await;
         self.manager.release_lease(&self.id).await;
-        self.manager.volumes.release_all(&self.id);
+        self.manager.storage.volumes.release_all(&self.id);
         let _ = self.manager.config.remove_workdir(&self.workdir).await;
         let _ = tokio::fs::remove_dir_all(self.manager.config.tpm_dir(&self.id)).await;
         let _ = tokio::fs::remove_dir_all(self.manager.config.command_logs_dir(&self.id)).await;
@@ -1705,7 +1706,7 @@ impl Drop for Provisioning<'_> {
                 }
                 manager.unrule(&id).await;
                 manager.release_lease(&id).await;
-                manager.volumes.release_all(&id);
+                manager.storage.volumes.release_all(&id);
                 let _ = manager.config.remove_workdir(&workdir).await;
                 let _ = tokio::fs::remove_dir_all(manager.config.tpm_dir(&id)).await;
             });
@@ -3322,7 +3323,7 @@ impl RunningSandbox {
                 return Err(Status::internal(reason));
             }
         };
-        if let Err(err) = attach_volumes(&vm, hotplugged, spec.guest_os).await {
+        if let Err(err) = storage::attach_volumes(&vm, hotplugged, spec.guest_os).await {
             let _ = vm.kill().await;
             return Err(err);
         }
@@ -4117,9 +4118,8 @@ pub struct SandboxManager {
     secrets: secrets::Secrets,
     config: NodeConfig,
     sandboxes: Arc<Mutex<HashMap<String, Arc<RunningSandbox>>>>,
-    /// Disk promised to creates still building, and the lock that makes
-    /// measuring and promising one step.
-    disk_admissions: Arc<crate::diskcap::Admissions>,
+    /// Disks, volumes, snapshots and stored state; see [`storage`].
+    storage: Arc<storage::Storage>,
     /// CPU admitted to sandboxes being created, restored or recovered, until
     /// they are registered and counted on their own.
     cpu_admitted: Arc<std::sync::Mutex<u64>>,
@@ -4128,8 +4128,6 @@ pub struct SandboxManager {
     cold_boots: Arc<crate::coldboot::ColdBoots>,
     /// Held across a CPU admission, so two cannot both fit the last slot.
     cpu_admission: Arc<Mutex<()>>,
-    /// Root disks made ahead of creates, where the filesystem cannot clone.
-    spares: crate::rootdisk::Spares,
     standbys: Arc<crate::standby::Standbys>,
     resizer: Arc<crate::resizer::Resizer>,
     /// Ids claimed by a create that has not finished provisioning. Held so a
@@ -4176,9 +4174,6 @@ pub struct SandboxManager {
     directory: Arc<burrow_proxy::directory::Directory>,
     /// Durable mirror of the registry, so a restart can pick sandboxes back up.
     store: Arc<burrow_store::Store>,
-    /// Snapshot objects this node holds. Outside the sandbox map deliberately:
-    /// a snapshot outlives the sandbox it was taken from.
-    snapshots: Arc<crate::snapshot::SnapshotStore>,
     /// Live copy of the event log, for tails that are following it. The log
     /// itself is the `events` table; this only carries what is appended.
     events: tokio::sync::broadcast::Sender<common::Event>,
@@ -4191,7 +4186,6 @@ pub struct SandboxManager {
     metrics: crate::metrics::SandboxMetrics,
     /// Live readings, shared by every caller watching one sandbox.
     stats: Arc<stats::Hub>,
-    volumes: Arc<crate::volume::VolumeStore>,
     /// Woken when this node has something the orchestrator should hear about
     /// before the next scheduled heartbeat.
     announce: Arc<tokio::sync::Notify>,
@@ -4536,7 +4530,13 @@ impl SandboxManager {
             Arc::clone(&config.data_keys),
         );
         let slot_caps = config.slot_caps.clone();
+        let announce = Arc::new(tokio::sync::Notify::new());
         Self {
+            storage: Arc::new(storage::Storage::new(
+                &config,
+                secrets.clone(),
+                Arc::clone(&announce),
+            )),
             secrets,
             inspection_ca: Arc::new(std::sync::Mutex::new(None)),
             audit: Arc::new(std::sync::Mutex::new(None)),
@@ -4554,19 +4554,6 @@ impl SandboxManager {
             applied_denied: Default::default(),
             applied_peerings: Default::default(),
             drop_owners: Default::default(),
-            snapshots: Arc::new(crate::snapshot::SnapshotStore::new(
-                &config.data_dir,
-                config.object_store.clone(),
-                Hypervisor::ALL
-                    .into_iter()
-                    .map(|h| (h, config.version(h).to_string()))
-                    .collect(),
-                Arc::clone(&config.data_keys),
-            )),
-            volumes: Arc::new(
-                crate::volume::VolumeStore::new(&config.data_dir)
-                    .with_object_store(config.object_store.clone(), Arc::clone(&config.data_keys)),
-            ),
             events: tokio::sync::broadcast::channel(1024).0,
             delivery: Arc::new(crate::delivery::Delivery::new(config.event_delivery)),
             journal: crate::journal::Journal::spawn(),
@@ -4575,10 +4562,6 @@ impl SandboxManager {
                 config.share.clone(),
                 &config.data_dir,
             )),
-            spares: crate::rootdisk::Spares::new(
-                config.data_dir.join("spares"),
-                config.upgrade_for(burrow_vmm::GuestOs::Linux).cloned(),
-            ),
             standbys: Default::default(),
             resizer: Default::default(),
             cold_boots: Arc::new(crate::coldboot::ColdBoots::new(
@@ -4587,7 +4570,6 @@ impl SandboxManager {
             )),
             config,
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
-            disk_admissions: Default::default(),
             cpu_admitted: Default::default(),
             cpu_standbys: Default::default(),
             cpu_admission: Default::default(),
@@ -4606,7 +4588,7 @@ impl SandboxManager {
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             has_lessee: Default::default(),
             remote_members: Arc::new(Mutex::new(HashMap::new())),
-            announce: Arc::new(tokio::sync::Notify::new()),
+            announce,
             edge_addresses: Arc::new(std::sync::Mutex::new(Vec::new())),
             lease: Default::default(),
             releasing: Default::default(),
@@ -4635,20 +4617,6 @@ impl SandboxManager {
         }
         *self.edge_addresses.lock().unwrap() = addresses;
         self.sync_firewall().await
-    }
-
-    /// Records who owns each writable volume image before the jail is handed
-    /// it, so the grant can be taken back when the sandbox lets go.
-    ///
-    /// Only the writable ones: a read-only mount is left in `shared` and never
-    /// chowned at all.
-    async fn remember_volume_owners(&self, mounts: &[common::VolumeMount]) {
-        for mount in mounts
-            .iter()
-            .filter(|mount| !mount.is_tmpfs && !mount.is_read_only)
-        {
-            self.volumes.remember_owner(&mount.volume).await;
-        }
     }
 
     /// Every address a sandbox is denied outright, whatever its policy says.
@@ -4783,7 +4751,7 @@ impl SandboxManager {
                 tokio::fs::create_dir_all(parent).await?;
             }
             tokio::fs::rename(&found, workdir).await?;
-            grant_to_jail(workdir, owner, &crate::boot::shared()).await
+            storage::grant_to_jail(workdir, owner, &crate::boot::shared()).await
         };
         match moved.await {
             Ok(()) => {
@@ -4965,11 +4933,11 @@ impl SandboxManager {
             {
                 Ok(()) => {
                     self.resync_public(&sandbox).await;
-                    self.volumes.release_all(sandbox.id());
+                    self.storage.volumes.release_all(sandbox.id());
                     self.sample_last(&sandbox).await;
                     self.persist(&sandbox).await;
                     self.close_session(&sandbox, ENDED_SUSPENDED).await;
-                    self.spawn_upload(&sandbox);
+                    self.storage.spawn_upload(&sandbox);
                     suspended += 1;
                 }
                 Err(err) => {
@@ -5161,8 +5129,8 @@ impl SandboxManager {
             "the sandbox's VMM exited while it was running; keeping it stopped on its disk"
         );
         self.resync_public(sandbox).await;
-        self.forget_stored(sandbox).await;
-        self.volumes.release_all(sandbox.id());
+        self.storage.forget_stored(sandbox).await;
+        self.storage.volumes.release_all(sandbox.id());
         self.persist(sandbox).await;
         self.close_session(sandbox, ended_by).await;
         self.announce_now();
@@ -5736,7 +5704,7 @@ impl SandboxManager {
             lease,
             tap: row.tap.clone(),
         });
-        self.recover_durability(&sandbox).await;
+        self.storage.recover_durability(&sandbox).await;
         if !row.ports.is_empty() {
             self.ports.lock().await.insert(
                 row.id.clone(),
@@ -5783,7 +5751,7 @@ impl SandboxManager {
             reason,
             "sandbox left out of service; its files are kept"
         );
-        self.volumes.release_all(&row.id);
+        self.storage.volumes.release_all(&row.id);
         record.id = row.id.clone();
         record.state = common::SandboxState::Failed as i32;
         record.state_reason = reason;
@@ -5860,19 +5828,6 @@ impl SandboxManager {
     /// These accumulate from crashes. Each holds a root disk and possibly
     /// a memory snapshot, so left alone they quietly consume the node's disk.
     async fn collect_orphan_workdirs(&self) {
-        // An import stages under build/ and removes its directory when it is
-        // done; one that died mid-unpack, out of disk say, left gigabytes
-        // nothing will read.
-        let build = self.config.data_dir.join("build");
-        if let Ok(mut entries) = tokio::fs::read_dir(&build).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if entry.file_name().to_string_lossy().starts_with("import-") {
-                    let _ = tokio::fs::remove_dir_all(entry.path()).await;
-                }
-            }
-        }
-        crate::staged::Cache::new(&self.config.data_dir).prune();
-        crate::template::sweep_pending(&self.config.data_dir).await;
         let workdirs: Vec<PathBuf> = self
             .sandboxes
             .lock()
@@ -5880,90 +5835,14 @@ impl SandboxManager {
             .values()
             .map(|sandbox| sandbox.workdir.clone())
             .collect();
-        let mut copies = 0;
-        for workdir in &workdirs {
-            copies += crate::rootdisk::sweep_shrink_copies(workdir).await;
-            let _ = tokio::fs::remove_file(workdir.join(crate::resizer::HELPER_IMAGE)).await;
-        }
-        if copies > 0 {
-            tracing::info!(
-                copies,
-                "removed the copies of disk shrinks a stop cut short"
-            );
-        }
         let mut known: std::collections::HashSet<String> =
             self.sandboxes.lock().await.keys().cloned().collect();
         known.extend(self.held.lock().unwrap().keys().cloned());
 
-        // Both roots are scanned, not one: with `--jail` a sandbox's workdir
-        // is its chroot under the jailer's base, so scanning only
-        // `data_dir/sandboxes` would leave every jailed sandbox's directory
-        // behind forever.
-        //
-        // Each root carries the *paths* its known sandboxes occupy rather than
-        // their ids. The jailer names a chroot after its own sanitised id, so
-        // matching directory names against ids there finds nothing and reads
-        // every live sandbox as an orphan.
-        let sandboxes_root = self.config.data_dir.join("sandboxes");
-        let mut roots = vec![(
-            sandboxes_root.clone(),
-            known
-                .iter()
-                .map(|id| sandboxes_root.join(id))
-                .collect::<std::collections::HashSet<_>>(),
-        )];
-        if let Some(jail) = self.config.jail.as_ref().map(|jail| &jail.layout) {
-            for hypervisor in Hypervisor::ALL {
-                roots.push((
-                    jail.hypervisor_dir(hypervisor),
-                    known
-                        .iter()
-                        .map(|id| jail.dir_for(hypervisor, id))
-                        .collect(),
-                ));
-            }
-        }
-        let logs_root = self.config.data_dir.join("command-logs");
-        roots.push((
-            logs_root.clone(),
-            known.iter().map(|id| logs_root.join(id)).collect(),
-        ));
-        roots.push((
-            self.config.tpm_root(),
-            known.iter().map(|id| self.config.tpm_dir(id)).collect(),
-        ));
-
         let journaled = self.journaled_dirs().await;
-        let tpm_root = self.config.tpm_root();
-        let mut removed = 0;
-        for (root, live) in roots {
-            let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
-                continue;
-            };
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if live.contains(&entry.path()) || journaled.contains(&entry.path()) {
-                    continue;
-                }
-                // Beside the TPMs' directories are the captures copies of a
-                // sandbox are made from, named after it, which a live
-                // sandbox's upload or fork may be writing as this runs.
-                let is_capture =
-                    root == tpm_root && entry.file_type().await.is_ok_and(|kind| kind.is_file());
-                if is_capture && known.contains(crate::tpm::capture_owner(&entry.file_name())) {
-                    continue;
-                }
-                let gone = match is_capture {
-                    true => tokio::fs::remove_file(entry.path()).await,
-                    false => tokio::fs::remove_dir_all(entry.path()).await,
-                };
-                if gone.is_ok() {
-                    removed += 1;
-                }
-            }
-        }
-        if removed > 0 {
-            tracing::info!(removed, "removed orphaned sandbox directories");
-        }
+        self.storage
+            .collect_orphan_dirs(&workdirs, &known, &journaled)
+            .await;
         self.collect_orphan_taps(&known).await;
     }
 
@@ -6045,7 +5924,7 @@ impl SandboxManager {
                 // time waiting on the control plane must not leave the store
                 // saying `Running` over a snapshot that is on disk.
                 Ok(()) => {
-                    self.volumes.release_all(sandbox.id());
+                    self.storage.volumes.release_all(sandbox.id());
                     self.sample_last(&sandbox).await;
                     self.persist(&sandbox).await;
                     self.close_session(&sandbox, ENDED_SUSPENDED).await;
@@ -7824,7 +7703,7 @@ impl SandboxManager {
                 sandbox.durable.invalidate();
             }
             drop(uploading);
-            self.spawn_upload(sandbox);
+            self.storage.spawn_upload(sandbox);
         }
         let (change, filesystem_bytes) = applied?;
         tracing::info!(
@@ -8713,8 +8592,7 @@ impl SandboxManager {
     /// The template environment a sandbox runs with: its own copy, kept when
     /// it was taken up from the object store, or its template's.
     pub async fn environment_of(&self, sandbox: &RunningSandbox) -> crate::oci::ImageEnvironment {
-        crate::oci::sandbox_environment(&self.config.data_dir, &sandbox.workdir, sandbox.build())
-            .await
+        self.storage.environment_of(sandbox).await
     }
 
     /// The trust material to bake into `template`'s warm snapshot.
@@ -8798,7 +8676,7 @@ impl SandboxManager {
         .await?;
         let key = crate::template::key_of(digest)?;
         self.forget_build_warm(&key).await;
-        self.spares.forget(&key).await;
+        self.storage.spares.forget(&key).await;
         Ok(())
     }
 
@@ -8824,7 +8702,8 @@ impl SandboxManager {
         {
             return Some(format!("sandbox {}", held.record.id));
         }
-        self.snapshots
+        self.storage
+            .snapshots
             .list(None)
             .await
             .into_iter()
@@ -8842,7 +8721,7 @@ impl SandboxManager {
         let _no_builds = crate::warm::hold_builds().await;
         self.warm_shapes.lock().unwrap().remove(template);
         let warm = crate::warm::warm_dir(&self.config.builds_dir(), template);
-        if let Err(err) = remove_shredded(&warm).await
+        if let Err(err) = storage::remove_shredded(&warm).await
             && err.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(template, %err, "could not discard the warm snapshots");
@@ -9357,7 +9236,7 @@ impl SandboxManager {
         for index in evictions {
             let (template, warm) = &entries[index];
             let _no_builds = crate::warm::hold_builds().await;
-            if let Err(err) = remove_shredded(&warm.dir).await {
+            if let Err(err) = storage::remove_shredded(&warm.dir).await {
                 tracing::warn!(template, %err, "could not evict a warm snapshot");
                 continue;
             }
@@ -9550,7 +9429,7 @@ impl SandboxManager {
              `burrow boot` starts it again: {err}"
         );
         self.resync_public(&sandbox).await;
-        self.volumes.release_all(id);
+        self.storage.volumes.release_all(id);
         self.persist(&sandbox).await;
         self.close_session(&sandbox, ENDED_FAILED).await;
         self.announce_now();
@@ -9597,7 +9476,7 @@ impl SandboxManager {
         let booted = async {
             sandbox.shutdown().await?;
             self.close_session(sandbox, ENDED_FAILED).await;
-            self.volumes.release_all(id);
+            self.storage.volumes.release_all(id);
             self.restage_cold(sandbox).await?;
             self.start_now(id, BootKernel::Kept).await
         }
@@ -9647,7 +9526,8 @@ impl SandboxManager {
             .and_then(|policy| policy.resources)
             .unwrap_or_default()
             .disk_mib;
-        self.spares
+        self.storage
+            .spares
             .take(
                 &self.config.builds_dir(),
                 sandbox.build(),
@@ -9742,10 +9622,10 @@ impl SandboxManager {
         // Snapshots outlive the sandboxes they were taken from, so they are
         // swept here rather than as part of any one sandbox's retention: the
         // source may well be gone.
-        for id in self.snapshots.sweep_expired().await {
+        for id in self.storage.snapshots.sweep_expired().await {
             acted.push((id, "snapshot-expired"));
         }
-        self.snapshots.collect_orphans().await;
+        self.storage.snapshots.collect_orphans().await;
         self.collect_artifacts().await;
         for sandbox in candidates {
             let lifetime = sandbox.lifetime();
@@ -10031,56 +9911,17 @@ impl SandboxManager {
         })
     }
 
-    /// What this node has provisioned: every sandbox's disks and every
-    /// volume, at their sizes, and the disk its warm snapshots take.
-    async fn provisioned(&self) -> crate::diskcap::Provisioned {
-        let disks = self
-            .sandboxes
-            .lock()
-            .await
-            .values()
-            .flat_map(|sandbox| sandbox.disk_files())
-            .collect();
-        let volume_bytes = self
-            .volumes
-            .list()
-            .await
-            .iter()
-            .map(|volume| volume.size_mib.saturating_mul(burrow_common::disk::MIB))
-            .sum();
-        let warm_bytes = crate::warm::list_all(&self.config.builds_dir())
-            .await
-            .iter()
-            .map(|(_, warm)| warm.bytes)
-            .sum();
-        crate::diskcap::Provisioned {
-            disks,
-            volume_bytes,
-            warm_bytes,
-        }
-    }
-
     /// This node's disk as admission sees it, logging loudly while free disk
     /// is under the reserve with sandboxes here. `None` when the data
     /// directory cannot be measured.
     pub async fn disk_status(&self) -> Option<(burrow_common::disk::DiskCapacity, bool)> {
-        let capacity = self
-            .disk_admissions
-            .capacity(
-                &self.config.disk_dir(),
-                self.config.disk,
-                self.provisioned().await,
-            )
-            .await?;
-        let running = self
-            .sandboxes
-            .lock()
-            .await
-            .values()
-            .filter(|sandbox| sandbox.is_running())
-            .count();
-        let is_low = self.disk_admissions.watch(&capacity, running);
-        Some((capacity, is_low))
+        let (disks, running) = {
+            let sandboxes = self.sandboxes.lock().await;
+            let disks = sandboxes.values().flat_map(|s| s.disk_files()).collect();
+            let running = sandboxes.values().filter(|s| s.is_running()).count();
+            (disks, running)
+        };
+        self.storage.disk_status(disks, running).await
     }
 
     /// Admits `request_bytes` more disk for `what`, or refuses with
@@ -10092,17 +9933,19 @@ impl SandboxManager {
         what: &str,
         request_bytes: u64,
     ) -> Result<crate::diskcap::Admitted, Status> {
-        let node = if node.is_empty() { "this node" } else { node };
-        self.disk_admissions
-            .admit(
-                node,
-                what,
-                request_bytes,
-                &self.config.disk_dir(),
-                self.config.disk,
-                self.provisioned().await,
-            )
+        self.storage
+            .admit_disk(node, what, request_bytes, self.disk_files().await)
             .await
+    }
+
+    /// Every disk file the sandboxes here hold.
+    async fn disk_files(&self) -> Vec<PathBuf> {
+        self.sandboxes
+            .lock()
+            .await
+            .values()
+            .flat_map(|sandbox| sandbox.disk_files())
+            .collect()
     }
 
     /// Refuses a call that would change a sandbox while its root disk is
@@ -10408,50 +10251,6 @@ impl SandboxManager {
         Ok(record)
     }
 
-    /// Refuses mounts of volumes this node can neither attach nor fetch: one
-    /// it holds, or a read-only mount of one kept in the object store.
-    #[allow(clippy::result_large_err)]
-    fn require_volumes(&self, mounts: &[common::VolumeMount]) -> Result<(), Status> {
-        for (_, mount) in crate::volume::block_mounts(mounts) {
-            let is_reachable = self.volumes.is_local(&mount.volume)
-                || (mount.is_read_only && self.volumes.is_durable());
-            if !is_reachable {
-                return Err(Status::not_found(format!(
-                    "no volume {} on this node",
-                    mount.volume
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// The image each block mount attaches: the volume itself where this node
-    /// holds it, or a read-only copy of a durable volume another node holds,
-    /// whose generation is stamped on the mount. `is_pinned` keeps the
-    /// generation a mount already names, for a sandbox taken up elsewhere
-    /// whose guest read that one; otherwise the latest upload is fetched.
-    /// Called once the claims are held, so no reader letting go here removes
-    /// a copy in between.
-    async fn volume_sources(
-        &self,
-        mounts: &mut [common::VolumeMount],
-        is_pinned: bool,
-    ) -> Result<Vec<PathBuf>, Status> {
-        let mut sources = Vec::new();
-        for mount in mounts.iter_mut().filter(|mount| !mount.is_tmpfs) {
-            if self.volumes.is_local(&mount.volume) {
-                mount.generation = 0;
-                sources.push(self.volumes.image(&mount.volume));
-                continue;
-            }
-            let pinned = (is_pinned && mount.generation != 0).then_some(mount.generation);
-            let (copy, generation) = self.volumes.reader_copy(&mount.volume, pinned).await?;
-            mount.generation = generation;
-            sources.push(copy);
-        }
-        Ok(sources)
-    }
-
     /// Takes one sandbox's volume claims and readies the images under them,
     /// all before anything attaches one; see [`crate::volume::VolumeStore::prepare`].
     async fn claim_volumes(
@@ -10460,7 +10259,6 @@ impl SandboxManager {
         volumes: &[common::VolumeMount],
         guest_os: burrow_vmm::GuestOs,
     ) -> Result<(), Status> {
-        self.volumes.claim(id, volumes)?;
         let dormant: std::collections::HashSet<String> = self
             .sandboxes
             .lock()
@@ -10471,15 +10269,9 @@ impl SandboxManager {
             .filter(|mount| !mount.is_tmpfs && !mount.is_read_only)
             .map(|mount| mount.volume)
             .collect();
-        if let Err(err) = self
-            .volumes
-            .prepare(volumes, guest_os.as_str(), &dormant)
+        self.storage
+            .claim_volumes(id, volumes, guest_os, &dormant)
             .await
-        {
-            self.volumes.release_all(id);
-            return Err(err);
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10593,14 +10385,18 @@ impl SandboxManager {
         // Taken before any resource is, so a volume conflict fails the create
         // without a tap, an address or a directory to give back.
         crate::volume::validate_mounts(&policy.volumes)?;
-        self.require_volumes(&policy.volumes)?;
+        self.storage.require_volumes(&policy.volumes)?;
         self.claim_volumes(&id, &policy.volumes, guest_os).await?;
         // The claims above are the first thing this create holds, so the guard
         // starts here: everything taken from now on is given back by it, and
         // every failure below answers through [`Provisioning::fail`].
         let mut guard = Provisioning::new(self, &id, &workdir);
         let mut policy = policy;
-        let sources = match self.volume_sources(&mut policy.volumes, false).await {
+        let sources = match self
+            .storage
+            .volume_sources(&mut policy.volumes, false)
+            .await
+        {
             Ok(sources) => sources,
             Err(err) => return Err(guard.fail(err).await),
         };
@@ -10846,6 +10642,7 @@ impl SandboxManager {
             // nothing reads the disk before the snapshot loads, and nothing is
             // chowned once the jailer is at work in the directory.
             if let Err(err) = self
+                .storage
                 .finish_workdir(
                     &workdir,
                     hypervisor,
@@ -11005,7 +10802,7 @@ impl SandboxManager {
                             })?;
                     }
                 } else {
-                    prepare_workdir(
+                    storage::prepare_workdir(
                         &templates_dir.join(&template),
                         &workdir,
                         guest_os,
@@ -11015,7 +10812,8 @@ impl SandboxManager {
                     .map_err(|err| {
                         Status::failed_precondition(format!("template {template:?}: {err}"))
                     })?;
-                    self.spares
+                    self.storage
+                        .spares
                         .take(
                             &templates_dir,
                             &template,
@@ -11025,15 +10823,16 @@ impl SandboxManager {
                         .await?;
                 }
                 staged.mark("disk");
-                self.finish_workdir(
-                    &workdir,
-                    hypervisor,
-                    lease.block,
-                    is_warm,
-                    &policy.volumes,
-                    &sources,
-                )
-                .await?;
+                self.storage
+                    .finish_workdir(
+                        &workdir,
+                        hypervisor,
+                        lease.block,
+                        is_warm,
+                        &policy.volumes,
+                        &sources,
+                    )
+                    .await?;
                 staged.mark("jail");
                 Ok::<_, Status>(staged)
             };
@@ -11147,7 +10946,9 @@ impl SandboxManager {
 
         // Attached before the handshake, which is what tells the guest to rescan
         // its bus and mount them: firecracker cannot notify the guest itself.
-        if from_warm && let Err(err) = attach_volumes(guard.vm(), &policy.volumes, guest_os).await {
+        if from_warm
+            && let Err(err) = storage::attach_volumes(guard.vm(), &policy.volumes, guest_os).await
+        {
             return Err(guard.fail(err).await);
         }
 
@@ -11222,7 +11023,8 @@ impl SandboxManager {
             if !from_warm
                 && capabilities.is_drive_hotplug_supported
                 && !is_macos
-                && let Err(err) = attach_volumes(guard.vm(), &policy.volumes, guest_os).await
+                && let Err(err) =
+                    storage::attach_volumes(guard.vm(), &policy.volumes, guest_os).await
             {
                 return Err(guard.fail(err).await);
             }
@@ -11560,7 +11362,8 @@ impl SandboxManager {
             )
             .await
             .map_err(io)?;
-            self.finish_workdir(&workdir, hypervisor, lease.block, true, &[], &[])
+            self.storage
+                .finish_workdir(&workdir, hypervisor, lease.block, true, &[], &[])
                 .await?;
             crate::warm::clone_warm_disk(snapshot, &workdir, &mut phases)
                 .await
@@ -11685,55 +11488,6 @@ impl SandboxManager {
         let _ = self.config.remove_workdir(&standby.workdir).await;
     }
 
-    /// Hard-links a sandbox's volumes into its working directory and hands
-    /// the directory, and what in it is the sandbox's own, to its jail.
-    ///
-    /// The template's own files are always hard links; a warm boot
-    /// additionally hard-links the snapshot state and memory image (and, if
-    /// one exists, the prefetch plan) instead of writing fresh copies. A
-    /// read-only volume mount is a hard link too, regardless of warm or cold:
-    /// the many-readers side of the volume store's "many readers, one writer"
-    /// rule has nothing else keeping a reader from writing back if this
-    /// doesn't.
-    async fn finish_workdir(
-        &self,
-        workdir: &Path,
-        hypervisor: Hypervisor,
-        block: u32,
-        is_warm: bool,
-        volumes: &[common::VolumeMount],
-        sources: &[PathBuf],
-    ) -> Result<(), Status> {
-        // Hard-linked in after the template's own files, so a cold boot that
-        // rebuilt the directory does not clear them again.
-        for ((index, mount), source) in crate::volume::block_mounts(volumes).zip(sources) {
-            let dest = workdir.join(crate::sandbox::volume_image(index));
-            let _ = tokio::fs::remove_file(&dest).await;
-            tokio::fs::hard_link(source, &dest).await.map_err(|err| {
-                Status::internal(format!("attaching volume {}: {err}", mount.volume))
-            })?;
-        }
-        let Some(owner) = self.config.jail_owner(hypervisor, block) else {
-            return Ok(());
-        };
-        let mut shared = crate::boot::shared();
-        if is_warm {
-            shared.extend(hypervisor.layout().memory.map(String::from));
-            shared.insert(crate::warm::PREFETCH_PLAN.to_string());
-        }
-        for (index, mount) in crate::volume::block_mounts(volumes) {
-            if mount.is_read_only {
-                shared.insert(crate::sandbox::volume_image(index));
-            }
-        }
-        // A writable mount is the one shared inode that does get chowned, so
-        // its owner is recorded first and put back when the claim goes.
-        self.remember_volume_owners(volumes).await;
-        grant_to_jail(workdir, owner, &shared)
-            .await
-            .map_err(|err| Status::internal(format!("preparing the jail: {err}")))
-    }
-
     /// Snapshots a sandbox to disk and stops its VMM.
     pub async fn pause(&self, id: &str) -> Result<common::Sandbox, Status> {
         self.require_settled(id)?;
@@ -11746,11 +11500,11 @@ impl SandboxManager {
         self.usernets.detach(id, false);
         // The VM is stopped, so nothing is touching the volumes; a suspended
         // sandbox holding them would make a volume unusable until deleted.
-        self.volumes.release_all(id);
+        self.storage.volumes.release_all(id);
         self.sample_last(&sandbox).await;
         self.persist(&sandbox).await;
         self.close_session(&sandbox, ENDED_SUSPENDED).await;
-        self.spawn_upload(&sandbox);
+        self.storage.spawn_upload(&sandbox);
         tracing::info!(sandbox = id, "sandbox suspended");
         Ok(sandbox.record())
     }
@@ -11802,11 +11556,11 @@ impl SandboxManager {
 
     /// This node's snapshot store.
     pub fn snapshots(&self) -> &crate::snapshot::SnapshotStore {
-        &self.snapshots
+        &self.storage.snapshots
     }
 
     pub fn volumes(&self) -> &crate::volume::VolumeStore {
-        &self.volumes
+        &self.storage.volumes
     }
 
     /// The data keys guest data at rest is sealed with.
@@ -11854,7 +11608,7 @@ impl SandboxManager {
 
         let started = std::time::Instant::now();
         let environment = self.environment_of(&sandbox).await;
-        let staged = match self.snapshots.begin(&snapshot_id).await {
+        let staged = match self.storage.snapshots.begin(&snapshot_id).await {
             Ok(dir) if is_disk_only => sandbox.stage_machine_snapshot(&dir, &environment).await,
             Ok(dir) => {
                 sandbox
@@ -11868,25 +11622,27 @@ impl SandboxManager {
         let staged = match staged {
             Ok(staged) => staged,
             Err(err) => {
-                self.snapshots.abandon(&snapshot_id).await;
+                self.storage.snapshots.abandon(&snapshot_id).await;
                 return Err(err);
             }
         };
         let snapshot = match self
+            .storage
             .snapshots
             .publish(&snapshot_id, staged, expiration_secs)
             .await
         {
             Ok(snapshot) => snapshot,
             Err(err) => {
-                self.snapshots.abandon(&snapshot_id).await;
+                self.storage.snapshots.abandon(&snapshot_id).await;
                 return Err(err);
             }
         };
 
         // Applied as the snapshot lands rather than on a timer: this is the
         // one moment the count grows, so it is the moment to bound it.
-        self.snapshots
+        self.storage
+            .snapshots
             .retain_newest(sandbox_id, snapshots.keep_last, snapshots.is_evicted_kept)
             .await;
         self.emit(&sandbox, EVENT_SNAPSHOT_CREATED, &snapshot.id)
@@ -11951,7 +11707,11 @@ impl SandboxManager {
         request_id: String,
         memory: &SavedMemory,
     ) -> Result<common::Sandbox, Status> {
-        let manifest = self.snapshots.manifest_for_restore(snapshot_id).await?;
+        let manifest = self
+            .storage
+            .snapshots
+            .manifest_for_restore(snapshot_id)
+            .await?;
         let mut policy = policy;
         policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
         policy.disk_io = self
@@ -11989,7 +11749,7 @@ impl SandboxManager {
             &wanted,
         )?;
         if reshape.mem_mib.is_some_and(|mib| mib > from.mem_mib)
-            && let Some(why) = no_virtio_mem(&self.snapshots.path(snapshot_id)).await
+            && let Some(why) = no_virtio_mem(&self.storage.snapshots.path(snapshot_id)).await
         {
             return Err(Status::failed_precondition(why));
         }
@@ -12091,7 +11851,7 @@ impl SandboxManager {
         let record = sandbox.record();
         self.persist(&sandbox).await;
         // The snapshot has just proved itself worth keeping.
-        self.snapshots.touch(snapshot_id).await;
+        self.storage.snapshots.touch(snapshot_id).await;
         self.compact_behind(&sandbox, MAX_RESTORED_CHAIN);
         tracing::info!(
             is_memory_discarded = discarded.is_some(),
@@ -12125,7 +11885,7 @@ impl SandboxManager {
         request_id: String,
     ) -> Result<common::Sandbox, Status> {
         let snapshot_id = &manifest.id;
-        let dir = self.snapshots.machine_dir(snapshot_id).await?;
+        let dir = self.storage.snapshots.machine_dir(snapshot_id).await?;
         let mut policy = policy;
         let environment =
             crate::oci::sandbox_environment(&self.config.data_dir, &dir, &manifest.template).await;
@@ -12162,7 +11922,7 @@ impl SandboxManager {
                 "",
             )
             .await?;
-        self.snapshots.touch(snapshot_id).await;
+        self.storage.snapshots.touch(snapshot_id).await;
         tracing::info!(
             snapshot = snapshot_id,
             sandbox = record.id,
@@ -12757,7 +12517,7 @@ impl SandboxManager {
         // same time. Claimed first, for the reason the create path gives: a
         // conflict must fail before there is a tap or an address to give back.
         crate::volume::validate_mounts(&policy.volumes)?;
-        self.require_volumes(&policy.volumes)?;
+        self.storage.require_volumes(&policy.volumes)?;
         let guest_os = match &source {
             RestoreSource::Sandbox(source, _) => {
                 burrow_vmm::GuestOs::from_record(&source.record().guest_os).unwrap_or_default()
@@ -12774,7 +12534,11 @@ impl SandboxManager {
         };
         self.claim_volumes(&id, &policy.volumes, guest_os).await?;
         let mut guard = Provisioning::new(self, &id, &workdir);
-        let sources = match self.volume_sources(&mut policy.volumes, is_attached).await {
+        let sources = match self
+            .storage
+            .volume_sources(&mut policy.volumes, is_attached)
+            .await
+        {
             Ok(sources) => sources,
             Err(err) => return Err(guard.fail(err).await),
         };
@@ -12799,7 +12563,7 @@ impl SandboxManager {
             let logs_dir = self.config.command_logs_dir(&id);
             let _ = tokio::fs::remove_dir_all(&logs_dir).await;
             let (chain, arriving) = source
-                .stage_into(&self.snapshots, &workdir, &logs_dir)
+                .stage_into(&self.storage.snapshots, &workdir, &logs_dir)
                 .await?;
             // A TPM guest's copy brings its TPM, which goes to this sandbox's
             // own state directory before anything is the jail's.
@@ -12836,8 +12600,8 @@ impl SandboxManager {
                         shared.insert(crate::sandbox::volume_image(index));
                     }
                 }
-                self.remember_volume_owners(&policy.volumes).await;
-                grant_to_jail(&workdir, owner, &shared)
+                self.storage.remember_volume_owners(&policy.volumes).await;
+                storage::grant_to_jail(&workdir, owner, &shared)
                     .await
                     .map_err(|err| Status::internal(format!("preparing the jail: {err}")))?;
             }
@@ -13045,7 +12809,7 @@ impl SandboxManager {
         )));
 
         if !is_attached
-            && let Err(err) = attach_volumes(guard.vm(), &policy.volumes, guest_os).await
+            && let Err(err) = storage::attach_volumes(guard.vm(), &policy.volumes, guest_os).await
         {
             return Err(guard.fail(err).await);
         }
@@ -13206,8 +12970,8 @@ impl SandboxManager {
             format!("{REASON_MEMORY_UNRESTORABLE}: {}", why.message());
         self.note_memory_discarded(sandbox, why.message());
         self.resync_public(sandbox).await;
-        self.forget_stored(sandbox).await;
-        self.volumes.release_all(id);
+        self.storage.forget_stored(sandbox).await;
+        self.storage.volumes.release_all(id);
         self.persist(sandbox).await;
         self.start_now(id, BootKernel::Default).await
     }
@@ -13291,10 +13055,10 @@ impl SandboxManager {
         // stays suspended rather than resuming without its data.
         let volumes = record.policy.unwrap_or_default().volumes;
         self.claim_volumes(id, &volumes, guest_os).await?;
-        self.regrant_volumes(&sandbox, &volumes).await?;
+        self.storage.regrant_volumes(&sandbox, &volumes).await?;
         let uploading = sandbox.durable.stop_uploading().await;
-        if let Err(err) = self.mark_running(&sandbox).await {
-            self.volumes.release_all(id);
+        if let Err(err) = self.storage.mark_running(&sandbox).await {
+            self.storage.volumes.release_all(id);
             return Err(err);
         }
         sandbox.durable.invalidate();
@@ -13303,7 +13067,7 @@ impl SandboxManager {
             let mut spec = sandbox.spec.lock().unwrap();
             if let Err(err) = self.usernets.attach(id, &sandbox.lease, &mut spec) {
                 drop(spec);
-                self.volumes.release_all(id);
+                self.storage.volumes.release_all(id);
                 return Err(err);
             }
         }
@@ -13317,10 +13081,10 @@ impl SandboxManager {
             .await;
         drop(uploading);
         if let Err(err) = resumed {
-            self.volumes.release_all(id);
+            self.storage.volumes.release_all(id);
             // Still suspended on files that did not change, so the stored
             // copy can be made current again.
-            self.spawn_upload(&sandbox);
+            self.storage.spawn_upload(&sandbox);
             sandbox.base_record.lock().unwrap().state_reason =
                 format!("its last resume failed: {}", err.message());
             self.persist(&sandbox).await;
@@ -13395,8 +13159,8 @@ impl SandboxManager {
         self.resync_public(sandbox).await;
         // Its memory is gone, so what the store holds is a guest that no
         // longer exists.
-        self.forget_stored(sandbox).await;
-        self.volumes.release_all(id);
+        self.storage.forget_stored(sandbox).await;
+        self.storage.volumes.release_all(id);
         self.sample_last(sandbox).await;
         self.persist(sandbox).await;
         self.close_session(sandbox, ENDED_STOPPED).await;
@@ -13450,35 +13214,6 @@ impl SandboxManager {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         Ok(sandbox.workdir.clone())
-    }
-
-    /// Hands the jail its writable volume images again after a suspend,
-    /// which gave their ownership back with the claims. Only those: the rest
-    /// of the directory is the jail's already, or links to a template's warm
-    /// files that must stay the template's.
-    async fn regrant_volumes(
-        &self,
-        sandbox: &RunningSandbox,
-        volumes: &[common::VolumeMount],
-    ) -> Result<(), Status> {
-        let Some((uid, gid)) = self
-            .config
-            .jail_owner(sandbox.hypervisor, sandbox.lease.block)
-        else {
-            return Ok(());
-        };
-        self.remember_volume_owners(volumes).await;
-        for (index, mount) in crate::volume::block_mounts(volumes) {
-            if mount.is_read_only {
-                continue;
-            }
-            let image = sandbox.workdir.join(volume_image(index));
-            if let Err(err) = burrow_vmm::beneath::own(&image, Some((uid, gid)), None) {
-                self.volumes.release_all(sandbox.id());
-                return Err(Status::internal(format!("preparing the jail: {err}")));
-            }
-        }
-        Ok(())
     }
 
     /// Boots a stopped sandbox on its existing disks, and on the kernel
@@ -13552,9 +13287,9 @@ impl SandboxManager {
                     shared.insert(volume_image(index));
                 }
             }
-            self.remember_volume_owners(&policy.volumes).await;
-            if let Err(err) = grant_to_jail(&sandbox.workdir, owner, &shared).await {
-                self.volumes.release_all(id);
+            self.storage.remember_volume_owners(&policy.volumes).await;
+            if let Err(err) = storage::grant_to_jail(&sandbox.workdir, owner, &shared).await {
+                self.storage.volumes.release_all(id);
                 return Err(Status::internal(format!("preparing the jail: {err}")));
             }
         }
@@ -13564,7 +13299,7 @@ impl SandboxManager {
         if let Err(err) = pin_boot_memory(&mut resources, sandbox.hypervisor, guest_os)
             .and_then(|()| pin_boot_vcpus(&mut resources, sandbox.hypervisor, guest_os))
         {
-            self.volumes.release_all(id);
+            self.storage.volumes.release_all(id);
             return Err(err);
         }
         sandbox
@@ -13589,7 +13324,7 @@ impl SandboxManager {
         let (guest_cpu, cpu_template) = match guest_cpu(&environment, sandbox.hypervisor) {
             Ok(chosen) => chosen,
             Err(err) => {
-                self.volumes.release_all(id);
+                self.storage.volumes.release_all(id);
                 return Err(err);
             }
         };
@@ -13618,7 +13353,7 @@ impl SandboxManager {
         sandbox.base_record.lock().unwrap().guest_cpu = guest_cpu;
         let from = self.boundary(&sandbox).await;
         if let Err(err) = self.usernets.attach(id, &sandbox.lease, &mut spec) {
-            self.volumes.release_all(id);
+            self.storage.volumes.release_all(id);
             return Err(err);
         }
         let request = guestconn::handshake_full(
@@ -13650,7 +13385,7 @@ impl SandboxManager {
             Err(err) => Err(err),
         };
         if let Err(err) = booted {
-            self.volumes.release_all(id);
+            self.storage.volumes.release_all(id);
             sandbox.base_record.lock().unwrap().state_reason =
                 format!("its last boot failed: {}", err.message());
             self.persist(&sandbox).await;
@@ -13858,7 +13593,7 @@ impl SandboxManager {
                     crate::durable::remove_local(&sandbox.workdir).await;
                 }
             }
-            None => self.forget_stored(&sandbox).await,
+            None => self.storage.forget_stored(&sandbox).await,
         }
         // Closed before the rows go, so the same one function ends every
         // session and the store is never left holding an open one.
@@ -13905,7 +13640,7 @@ impl SandboxManager {
         // the pool. Releasing first left a window in which a create could take
         // the recycled block and inherit this sandbox's rules.
         tap::delete(&tap_name).await;
-        self.volumes.release_all(id);
+        self.storage.volumes.release_all(id);
         self.ports.lock().await.remove(id);
         self.shares.stop(id).await;
         if let Err(err) = self.store.delete_sandbox(id).await {
@@ -13942,31 +13677,10 @@ impl SandboxManager {
 
 /// Keeping suspended sandboxes in the object store, and taking them over.
 impl SandboxManager {
-    /// Whether a sandbox can live in the object store at all: one mounting
-    /// volumes only where they are kept there too.
-    fn is_movable(&self, sandbox: &RunningSandbox) -> bool {
-        self.volumes.is_durable()
-            || crate::volume::block_mounts(&sandbox.record().policy.unwrap_or_default().volumes)
-                .next()
-                .is_none()
-    }
-
-    /// Brings every volume a suspended sandbox mounts up to date in the
-    /// store, so the sandbox and its volumes move together.
-    async fn sync_volumes(&self, sandbox: &RunningSandbox) -> Result<(), Status> {
-        let policy = sandbox.record().policy.unwrap_or_default();
-        for (_, mount) in crate::volume::block_mounts(&policy.volumes)
-            .filter(|(_, mount)| self.volumes.is_local(&mount.volume))
-        {
-            self.volumes.sync(&mount.volume).await?;
-        }
-        Ok(())
-    }
-
     /// Uploads the volumes running sandboxes write, every `every`, and keeps
     /// this node's copies in step with who the store says holds them.
     pub async fn upload_volumes(&self, every: std::time::Duration) {
-        if !self.volumes.is_durable() {
+        if !self.storage.volumes.is_durable() {
             return;
         }
         let tick = match every.is_zero() {
@@ -13995,449 +13709,8 @@ impl SandboxManager {
                 if lifetime.checkpoint_secs > 0 && lifetime.is_memory_checkpointed {
                     continue;
                 }
-                self.upload_live_volumes(&sandbox).await;
+                self.storage.upload_live_volumes(&sandbox).await;
             }
-        }
-    }
-
-    /// The writable volumes a running sandbox holds, with where its guest
-    /// mounts each.
-    fn written_volumes(&self, sandbox: &RunningSandbox) -> Vec<(String, String)> {
-        let policy = sandbox.record().policy.unwrap_or_default();
-        crate::volume::block_mounts(&policy.volumes)
-            .filter(|(_, mount)| !mount.is_read_only)
-            .filter(|(_, mount)| {
-                self.volumes.writer(&mount.volume).as_deref() == Some(sandbox.id())
-            })
-            .map(|(_, mount)| (mount.volume.clone(), mount.path.clone()))
-            .collect()
-    }
-
-    /// Captures the volumes a running sandbox writes, those that changed and
-    /// are not already uploading, with its guest's filesystems frozen for
-    /// the clones, and uploads them behind it.
-    async fn upload_live_volumes(&self, sandbox: &Arc<RunningSandbox>) {
-        let mut held = Vec::new();
-        for (name, path) in self.written_volumes(sandbox) {
-            if !self.volumes.is_changed(&name).await {
-                continue;
-            }
-            if let Some(guard) = self.volumes.try_lock_upload(&name) {
-                held.push((name, path, guard));
-            }
-        }
-        if held.is_empty() {
-            return;
-        }
-        let paths = held.iter().map(|(_, path, _)| path.clone()).collect();
-        let (captures, frozen_for, is_frozen) = with_frozen(sandbox, paths, async {
-            let mut captures = Vec::new();
-            for (name, _, _) in &held {
-                captures.push(self.volumes.capture(name).await);
-            }
-            captures
-        })
-        .await;
-        tracing::info!(
-            sandbox = sandbox.id(),
-            volumes = held.len(),
-            frozen_ms = frozen_for.as_millis() as u64,
-            is_frozen,
-            "captured the volumes a running sandbox writes"
-        );
-        for ((name, _, guard), captured) in held.into_iter().zip(captures) {
-            let volumes = Arc::clone(&self.volumes);
-            tokio::spawn(async move {
-                let uploaded = match captured {
-                    Ok((capture, stamp)) => volumes.upload_capture(&name, &capture, stamp).await,
-                    Err(err) => Err(err),
-                };
-                drop(guard);
-                if let Err(err) = uploaded {
-                    tracing::warn!(
-                        volume = name,
-                        err = err.message(),
-                        "could not upload the volume"
-                    );
-                }
-            });
-        }
-    }
-
-    /// Uploads a suspended sandbox's state behind whatever suspended it, and
-    /// tries again with backoff until it is stored or the sandbox moves on: a
-    /// resume, stop or delete cancels it.
-    fn spawn_upload(&self, sandbox: &Arc<RunningSandbox>) {
-        let Some(store) = self.config.object_store.clone() else {
-            return;
-        };
-        if !self.is_movable(sandbox) {
-            return;
-        }
-        let manager = self.clone();
-        let sandbox = Arc::clone(sandbox);
-        tokio::spawn(async move {
-            for attempt in 1.. {
-                let token = sandbox.durable.cancel.lock().unwrap().clone();
-                let err = match manager.make_durable(&sandbox).await {
-                    Ok(_) => return,
-                    Err(err) => err,
-                };
-                // Refused for good: another node holds it, or it cannot be
-                // stored at all.
-                if matches!(
-                    err.code(),
-                    tonic::Code::Aborted | tonic::Code::FailedPrecondition
-                ) || !sandbox.is_suspended()
-                {
-                    tracing::warn!(
-                        sandbox = sandbox.id(),
-                        %err,
-                        "could not store the suspended sandbox; it stays on this node until its \
-                         next suspend"
-                    );
-                    return;
-                }
-                let wait = store.requeue_delay(attempt);
-                tracing::warn!(
-                    sandbox = sandbox.id(),
-                    %err,
-                    attempt,
-                    retry_in_secs = wait.as_secs(),
-                    "could not store the suspended sandbox yet; it is on this node only until a \
-                     retry lands"
-                );
-                tokio::select! {
-                    () = token.cancelled() => return,
-                    () = tokio::time::sleep(wait) => {}
-                }
-            }
-        });
-    }
-
-    /// Brings the stored copy of a suspended sandbox up to date, returning
-    /// whether it is. A resume cancels this, so it only ever reads a guest
-    /// that is not running.
-    async fn make_durable(&self, sandbox: &Arc<RunningSandbox>) -> Result<bool, Status> {
-        let Some(store) = &self.config.object_store else {
-            return Ok(false);
-        };
-        if !self.is_movable(sandbox) {
-            return Ok(false);
-        }
-        let token = sandbox.durable.cancel.lock().unwrap().clone();
-        let _uploading = sandbox.durable.upload.lock().await;
-        if token.is_cancelled() || !sandbox.is_suspended() {
-            return Ok(false);
-        }
-        let synced = tokio::select! {
-            () = token.cancelled() => return Ok(false),
-            synced = self.sync_volumes(sandbox) => synced,
-        };
-        if let Err(err) = synced {
-            tracing::warn!(
-                sandbox = sandbox.id(),
-                err = err.message(),
-                "a volume the sandbox mounts could not be uploaded; it stays on this node"
-            );
-            return Ok(false);
-        }
-        let chain = sandbox.memory_chain.lock().await.clone();
-        let previous = sandbox.durable.stored.lock().unwrap().clone();
-        if previous
-            .as_ref()
-            .is_some_and(|stored| stored.is_current(&sandbox.workdir, &chain))
-        {
-            sandbox
-                .durable
-                .is_current
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            return Ok(true);
-        }
-        let Some(mut draft) = self.draft_manifest(sandbox, previous.as_ref()).await? else {
-            return Ok(false);
-        };
-        let store = &store.sealed(self.secrets.keys().sandbox_key(sandbox.id()).await?);
-        draft.tpm_digest = self.store_tpm(store, sandbox, None).await?;
-        let uploaded = tokio::select! {
-            () = token.cancelled() => return Ok(false),
-            uploaded = async {
-                // The base of a chain that arrived from the store is read
-                // directly here, so it has to have arrived.
-                sandbox.durable.settle_memory().await;
-                crate::durable::upload(
-                    store,
-                    &crate::blobs::BlobStore::new(&self.config.data_dir),
-                    &sandbox.workdir,
-                    sandbox.logs.dir(),
-                    &chain,
-                    draft,
-                    previous.as_ref(),
-                )
-                    .await
-            } => uploaded?,
-        };
-        *sandbox.durable.stored.lock().unwrap() = Some(uploaded);
-        sandbox
-            .durable
-            .is_current
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.announce_now();
-        Ok(true)
-    }
-
-    /// Stores a shut-down macOS sandbox's machine, its disk and identity, as
-    /// a disk checkpoint marked suspended: what another Mac boots it from.
-    async fn make_machine_durable(&self, sandbox: &Arc<RunningSandbox>) -> Result<(), Status> {
-        let Some(store) = &self.config.object_store else {
-            return Err(Status::failed_precondition("this node has no object store"));
-        };
-        let _uploading = sandbox.durable.upload.lock().await;
-        let previous = sandbox.durable.stored.lock().unwrap().clone();
-        let Some(mut draft) = self.draft_manifest(sandbox, previous.as_ref()).await? else {
-            return Err(Status::failed_precondition(format!(
-                "sandbox {} holds brokered credentials and this node has no \
-                 --object-store-key-file to store them with",
-                sandbox.id()
-            )));
-        };
-        draft.state = crate::durable::STATE_SUSPENDED.to_string();
-        let capture = sandbox.workdir.join(".release.img");
-        crate::rootdisk::clone(&sandbox.disk_path(), &capture)
-            .await
-            .map_err(|err| Status::internal(format!("capturing the disk: {err}")))?;
-        let stamp = crate::durable::Stamp::of(&sandbox.disk_path())
-            .map_err(|err| Status::internal(format!("reading the disk: {err}")))?;
-        let store = &store.sealed(self.secrets.keys().sandbox_key(sandbox.id()).await?);
-        let image = self.disk_image_of(sandbox).await;
-        let uploaded = crate::durable::upload_disk_checkpoint(
-            store,
-            &crate::blobs::BlobStore::new(&self.config.data_dir),
-            &sandbox.workdir,
-            &capture,
-            image.as_deref(),
-            stamp,
-            draft,
-            previous.as_ref(),
-        )
-        .await;
-        let _ = tokio::fs::remove_file(&capture).await;
-        *sandbox.durable.stored.lock().unwrap() = Some(uploaded?);
-        sandbox
-            .durable
-            .is_current
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// What a manifest says about a sandbox, before an upload fills in its
-    /// generation and digests. `None` when its brokered credentials cannot be
-    /// sealed for the store.
-    async fn draft_manifest(
-        &self,
-        sandbox: &RunningSandbox,
-        previous: Option<&crate::durable::LocalState>,
-    ) -> Result<Option<crate::durable::Manifest>, Status> {
-        let record = sandbox.record();
-        let Some(secrets) = self.secrets.seal_for_store(&record)? else {
-            tracing::warn!(
-                sandbox = sandbox.id(),
-                "sandbox holds brokered credentials and this node has no \
-                 --object-store-key-file; it stays on this node"
-            );
-            return Ok(None);
-        };
-        let image = self.environment_of(sandbox).await;
-        let is_systemd = match previous {
-            Some(previous) => previous.manifest.is_systemd,
-            None => image.systemd,
-        };
-        Ok(Some(crate::durable::Manifest {
-            format: 0,
-            id: sandbox.id().to_string(),
-            generation: 0,
-            node_id: record.node_id.clone(),
-            placement: sandbox.generation(),
-            state: String::new(),
-            template: sandbox.template_ref(),
-            build_digest: crate::template::record_digest(sandbox.build()),
-            vcpus: sandbox.vcpus(),
-            mem_mib: sandbox.mem_mib(),
-            boot_mem_mib: sandbox.boot_mem_mib(),
-            max_mem_mib: sandbox.max_mem_mib(),
-            max_vcpus: sandbox.recorded_max_vcpus(),
-            is_nested_virt_enabled: sandbox.is_nested_virt_enabled(),
-            disk_mib: size_mib(&sandbox.disk_path()),
-            is_systemd,
-            arch: std::env::consts::ARCH.to_string(),
-            hypervisor_version: self.config.version(sandbox.hypervisor).to_string(),
-            hypervisor: sandbox.hypervisor.to_string(),
-            cpu: sandbox.recorded_cpu(),
-            kernel: record
-                .kernel
-                .as_ref()
-                .map(|k| k.name.clone())
-                .unwrap_or_default(),
-            kernel_digest: String::new(),
-            firmware_digest: String::new(),
-            tpm_digest: String::new(),
-            rootfs_digest: String::new(),
-            cpu_usage_usec: record.cpu_usage_usec,
-            rx_bytes: record.rx_bytes,
-            tx_bytes: record.tx_bytes,
-            secrets,
-            inspection_root: record.inspection_root_fingerprint.clone(),
-            checkpoint: String::new(),
-            checkpoint_at_ms: 0,
-            volumes: Default::default(),
-            image,
-        }))
-    }
-
-    /// Puts a TPM guest's packed state in the store and returns its digest,
-    /// or nothing for a guest without one. `packed` is a capture taken with
-    /// the guest paused; without one the state is packed from the TPM's own
-    /// directory: a suspended guest's whole, a running guest's permanent
-    /// state for a cold boot.
-    async fn store_tpm(
-        &self,
-        store: &crate::objstore::ObjectStore,
-        sandbox: &RunningSandbox,
-        packed: Option<&Path>,
-    ) -> Result<String, Status> {
-        if !sandbox.has_tpm() {
-            return Ok(String::new());
-        }
-        if let Some(packed) = packed {
-            return crate::snapshot::put_blob(store, packed).await;
-        }
-        let dir = sandbox
-            .tpm_dir()
-            .ok_or_else(|| Status::internal("the sandbox's TPM has no directory"))?;
-        let temp = self
-            .config
-            .tpm_root()
-            .join(format!("{}.store.tpm", sandbox.id()));
-        crate::tpm::pack(&dir, &temp).await?;
-        let digest = crate::snapshot::put_blob(store, &temp).await;
-        let _ = tokio::fs::remove_file(&temp).await;
-        digest
-    }
-
-    /// Records in the store that a sandbox with stored state is about to run
-    /// here. Refused rather than skipped when the store cannot be reached: a
-    /// node that adopted the sandbox after this one was written off would
-    /// otherwise resume the same stored state alongside it. Refused for good,
-    /// as `Aborted`, when the store names another node: that node took the
-    /// sandbox while this one was not looking.
-    async fn mark_running(&self, sandbox: &Arc<RunningSandbox>) -> Result<(), Status> {
-        let Some(store) = &self.config.object_store else {
-            return Ok(());
-        };
-        let stored = sandbox.durable.stored.lock().unwrap().clone();
-        let Some(mut stored) = stored else {
-            return Ok(());
-        };
-        if stored.manifest.state == crate::durable::STATE_RUNNING {
-            return Ok(());
-        }
-        let node_id = sandbox.record().node_id;
-        crate::durable::mark_running(store, &sandbox.workdir, &mut stored, &node_id)
-            .await
-            .map_err(|err| {
-                if err.code() == tonic::Code::Aborted {
-                    return err;
-                }
-                Status::unavailable(format!(
-                    "sandbox {} is kept in the object store and cannot resume until the store \
-                     records it as running here: {}",
-                    sandbox.id(),
-                    err.message()
-                ))
-            })?;
-        *sandbox.durable.stored.lock().unwrap() = Some(stored);
-        Ok(())
-    }
-
-    /// Removes a sandbox's stored state, for a sandbox whose guest is gone.
-    async fn forget_stored(&self, sandbox: &RunningSandbox) {
-        let _uploading = sandbox.durable.stop_uploading().await;
-        sandbox.durable.invalidate();
-        let Some(store) = &self.config.object_store else {
-            return;
-        };
-        if sandbox.durable.stored.lock().unwrap().take().is_none() {
-            return;
-        }
-        crate::durable::remove_local(&sandbox.workdir).await;
-        let holder = sandbox.record().node_id;
-        let placement = sandbox.generation();
-        if let Err(err) =
-            crate::durable::purge(store, sandbox.id(), Some((&holder, placement))).await
-        {
-            tracing::warn!(sandbox = sandbox.id(), %err, "could not remove the sandbox's stored state");
-        }
-    }
-
-    /// Reads back what a recovered sandbox has in the store. Every sandbox
-    /// with stored state comes back fenced: while this node was down another
-    /// may have adopted it, and only the orchestrator can say.
-    async fn recover_durability(&self, sandbox: &Arc<RunningSandbox>) {
-        let Some(store) = &self.config.object_store else {
-            return;
-        };
-        let workdir = &sandbox.workdir;
-        let Some(memory) = sandbox.layout().memory else {
-            return;
-        };
-        let path = workdir.join(memory);
-        let is_filling = crate::chunks::marker_path(&path).exists();
-        let resumed = match is_filling {
-            false => None,
-            true => match self.secrets.keys().sandbox_key(sandbox.id()).await {
-                Ok(key) => match store
-                    .for_object(burrow_common::datakey::Kind::Sandbox, sandbox.id())
-                    .await
-                {
-                    Ok(source) => crate::chunks::Hydrator::resume(
-                        source.sealed(key),
-                        &path,
-                        &crate::durable::load_local(workdir)
-                            .await
-                            .and_then(|local| local.memory_index_key())
-                            .unwrap_or_default(),
-                    ),
-                    Err(err) => Some(Err(std::io::Error::other(err.message().to_string()))),
-                },
-                Err(err) => Some(Err(std::io::Error::other(err.message().to_string()))),
-            },
-        };
-        match resumed {
-            Some(Ok(hydrator)) => {
-                hydrator.start();
-                *sandbox.durable.hydration.lock().unwrap() = Some(hydrator);
-            }
-            Some(Err(err)) => {
-                tracing::error!(sandbox = sandbox.id(), %err, "cannot resume filling guest memory")
-            }
-            None => {}
-        }
-        let Some(stored) = crate::durable::load_local(workdir).await else {
-            if sandbox.is_suspended() {
-                self.spawn_upload(sandbox);
-            }
-            return;
-        };
-        let chain = sandbox.memory_chain.lock().await.clone();
-        let is_current = sandbox.is_suspended() && stored.is_current(workdir, &chain);
-        sandbox
-            .durable
-            .is_current
-            .store(is_current, std::sync::atomic::Ordering::Relaxed);
-        sandbox.durable.set_fenced(true);
-        *sandbox.durable.stored.lock().unwrap() = Some(stored);
-        if sandbox.is_suspended() && !is_current {
-            self.spawn_upload(sandbox);
         }
     }
 
@@ -14660,7 +13933,7 @@ impl SandboxManager {
                  this Mac; resume it, or shut it down (`burrow shutdown {id}`), and move its disk"
             )));
         }
-        if !self.is_movable(&sandbox) {
+        if !self.storage.is_movable(&sandbox) {
             return Err(Status::failed_precondition(
                 "a sandbox with volumes moves only with an object store to carry them",
             ));
@@ -14669,7 +13942,9 @@ impl SandboxManager {
         // is, and the new node reads a copy of it.
         let mounted: Vec<String> =
             crate::volume::block_mounts(&sandbox.record().policy.unwrap_or_default().volumes)
-                .filter(|(_, mount)| !mount.is_read_only && self.volumes.is_local(&mount.volume))
+                .filter(|(_, mount)| {
+                    !mount.is_read_only && self.storage.volumes.is_local(&mount.volume)
+                })
                 .map(|(_, mount)| mount.volume.clone())
                 .collect();
         for other in self.sandboxes.lock().await.values() {
@@ -14692,7 +13967,7 @@ impl SandboxManager {
             if was_running {
                 self.halt(&sandbox, false).await?;
             }
-            if let Err(err) = self.make_machine_durable(&sandbox).await {
+            if let Err(err) = self.storage.make_machine_durable(&sandbox).await {
                 if !was_running {
                     return Err(err);
                 }
@@ -14712,7 +13987,7 @@ impl SandboxManager {
         } else if sandbox.is_running() {
             self.pause(id).await?;
         }
-        if !is_machine && !self.make_durable(&sandbox).await? {
+        if !is_machine && !self.storage.make_durable(&sandbox).await? {
             return Err(Status::failed_precondition(format!(
                 "sandbox {id} could not be stored: it must be suspended, and one holding \
                  brokered credentials needs --object-store-key-file on every node"
@@ -14732,9 +14007,9 @@ impl SandboxManager {
                 .ok_or_else(|| Status::not_found(format!("no sandbox {id} on this node")))?
         };
         let record = sandbox.record();
-        self.volumes.release_all(id);
+        self.storage.volumes.release_all(id);
         for name in &mounted {
-            if let Err(err) = self.volumes.release(name).await {
+            if let Err(err) = self.storage.volumes.release(name).await {
                 tracing::warn!(
                     sandbox = id,
                     volume = name,
@@ -14869,7 +14144,7 @@ impl SandboxManager {
         let mut discarded = None;
         if manifest.checkpoint == crate::durable::CHECKPOINT_MEMORY {
             for (name, generation) in &manifest.volumes {
-                if self.volumes.generation(name).await != Some(*generation) {
+                if self.storage.volumes.generation(name).await != Some(*generation) {
                     tracing::warn!(
                         sandbox = id,
                         volume = name,
@@ -15149,10 +14424,10 @@ impl SandboxManager {
             .await?;
         let _cpu = self.admit_new_cpu(&resources).await?;
         crate::volume::validate_mounts(&policy.volumes)?;
-        self.require_volumes(&policy.volumes)?;
+        self.storage.require_volumes(&policy.volumes)?;
         let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
         let mut guard = Provisioning::new(self, &id, &workdir);
-        let sources = match self.volume_sources(&mut policy.volumes, true).await {
+        let sources = match self.storage.volume_sources(&mut policy.volumes, true).await {
             Ok(sources) => sources,
             Err(err) => return Err(guard.fail(err).await),
         };
@@ -15166,7 +14441,8 @@ impl SandboxManager {
                 .await
                 .map_err(|err| Status::internal(format!("creating the workdir: {err}")))?;
             let local =
-                crate::durable::stage_disk(store, &self.snapshots, manifest, &workdir).await?;
+                crate::durable::stage_disk(store, &self.storage.snapshots, manifest, &workdir)
+                    .await?;
             let is_tpm = crate::tpm::take(&workdir, &self.config.tpm_dir(&id)).await?;
             for ((index, mount), source) in
                 crate::volume::block_mounts(&policy.volumes).zip(&sources)
@@ -15340,7 +14616,7 @@ impl SandboxManager {
     /// whether it finished.
     async fn collect_stored_garbage_once(&self, store: &crate::objstore::ObjectStore) -> bool {
         let collector = &self.metrics.collector;
-        match crate::durable::collect_garbage(store, &self.snapshots).await {
+        match crate::durable::collect_garbage(store, &self.storage.snapshots).await {
             Ok(()) => {
                 if collector.error().is_some() {
                     tracing::info!("the object-store collector finished a pass again");
@@ -15501,8 +14777,8 @@ impl SandboxManager {
                 return false;
             }
         }
-        for (name, _) in self.written_volumes(sandbox) {
-            if self.volumes.is_changed(&name).await {
+        for (name, _) in self.storage.written_volumes(sandbox) {
+            if self.storage.volumes.is_changed(&name).await {
                 return false;
             }
         }
@@ -15521,24 +14797,6 @@ impl SandboxManager {
             .load(std::sync::atomic::Ordering::Relaxed)
             <= since.activity
             && u128::from(spent) * 100 < since.at.elapsed().as_micros()
-    }
-
-    /// The image a sandbox's disk is stored as a diff against: its own link
-    /// to its template's image, or for a macOS machine its template's disk
-    /// while this node has the template.
-    async fn disk_image_of(&self, sandbox: &RunningSandbox) -> Option<PathBuf> {
-        let path = match crate::macnode::is_macos(sandbox.guest_os()) {
-            true => self
-                .config
-                .builds_dir()
-                .join(sandbox.build())
-                .join(burrow_vmm::VZ_DISK_FILE),
-            false => sandbox.workdir.join(TEMPLATE_ROOTFS),
-        };
-        tokio::fs::try_exists(&path)
-            .await
-            .unwrap_or(false)
-            .then_some(path)
     }
 
     /// Takes one checkpoint of a running sandbox, skipping it when nothing
@@ -15567,7 +14825,11 @@ impl SandboxManager {
             return Ok(());
         }
         let previous = sandbox.durable.stored.lock().unwrap().clone();
-        let Some(mut draft) = self.draft_manifest(sandbox, previous.as_ref()).await? else {
+        let Some(mut draft) = self
+            .storage
+            .draft_manifest(sandbox, previous.as_ref())
+            .await?
+        else {
             return Ok(());
         };
         draft.checkpoint_at_ms = burrow_common::unix_now_ms();
@@ -15575,8 +14837,8 @@ impl SandboxManager {
         // Taken before the guest is touched, so the freeze or pause never
         // waits on an upload still running.
         let mut volumes = Vec::new();
-        for (name, path) in self.written_volumes(sandbox) {
-            let guard = self.volumes.lock_upload(&name).await;
+        for (name, path) in self.storage.written_volumes(sandbox) {
+            let guard = self.storage.volumes.lock_upload(&name).await;
             volumes.push((name, path, guard));
         }
         let capture = sandbox.workdir.join(".checkpoint.ext4");
@@ -15585,7 +14847,11 @@ impl SandboxManager {
         // matches means nothing was written since the clone either.
         let stamps = || {
             std::iter::once(sandbox.disk_path())
-                .chain(volumes.iter().map(|(name, _, _)| self.volumes.image(name)))
+                .chain(
+                    volumes
+                        .iter()
+                        .map(|(name, _, _)| self.storage.volumes.image(name)),
+                )
                 .map(|path| crate::durable::Stamp::of(&path))
                 .collect::<std::io::Result<Vec<_>>>()
         };
@@ -15593,7 +14859,7 @@ impl SandboxManager {
             .iter()
             .map(|(name, _, _)| {
                 (
-                    self.volumes.image(name),
+                    self.storage.volumes.image(name),
                     sandbox.workdir.join(format!(".checkpoint-{name}.img")),
                 )
             })
@@ -15644,8 +14910,8 @@ impl SandboxManager {
                 for (((name, _, _), (_, dest)), stamp) in
                     volumes.iter().zip(&volume_captures).zip(stamps)
                 {
-                    self.volumes.upload_capture(name, dest, stamp).await?;
-                    if let Some(generation) = self.volumes.generation(name).await {
+                    self.storage.volumes.upload_capture(name, dest, stamp).await?;
+                    if let Some(generation) = self.storage.volumes.generation(name).await {
                         draft.volumes.insert(name.clone(), generation);
                     }
                 }
@@ -15665,8 +14931,7 @@ impl SandboxManager {
                         draft.checkpoint = crate::durable::CHECKPOINT_MEMORY.to_string();
                         let chain = sandbox.stage_fork(&staged, None, Some(&capture)).await?;
                         let packed = staged.join(crate::tpm::FILE);
-                        draft.tpm_digest = self
-                            .store_tpm(&store, sandbox, Some(&packed))
+                        draft.tpm_digest = self.storage.store_tpm(&store, sandbox, Some(&packed))
                             .await?;
                         let mut uploaded = crate::durable::upload(
                             &store,
@@ -15687,8 +14952,8 @@ impl SandboxManager {
                         uploaded
                     }
                     false => {
-                        let image = self.disk_image_of(sandbox).await;
-                        draft.tpm_digest = self.store_tpm(&store, sandbox, None).await?;
+                        let image = self.storage.disk_image_of(sandbox).await;
+                        draft.tpm_digest = self.storage.store_tpm(&store, sandbox, None).await?;
                         crate::durable::upload_disk_checkpoint(
                             &store,
                             &blobs,
@@ -15801,27 +15066,6 @@ fn aux_storage(boot: &burrow_vmm::Boot) -> Option<String> {
     }
 }
 
-/// Hotplugs a sandbox's volumes onto its running VM, in the order the
-/// handshake names their devices.
-async fn attach_volumes(
-    vm: &Vm,
-    mounts: &[common::VolumeMount],
-    guest_os: burrow_vmm::GuestOs,
-) -> Result<(), Status> {
-    for (index, mount) in crate::volume::block_mounts(mounts) {
-        let drive = DriveSpec {
-            id: crate::volume::drive_id(index, guest_os),
-            path: volume_image(index),
-            is_root: false,
-            is_read_only: mount.is_read_only,
-        };
-        vm.attach_drive(&drive)
-            .await
-            .map_err(|err| Status::internal(format!("attaching volume {}: {err}", mount.volume)))?;
-    }
-    Ok(())
-}
-
 /// The node's extra kernel arguments, made verbose for a sandbox debugging
 /// its template: `quiet` and any `loglevel` dropped for `loglevel=7`, so the
 /// kernel's whole boot reaches the console.
@@ -15859,89 +15103,6 @@ pub(crate) fn guest_mode_arg(
         args.push_str(&systemd.unmask.join(","));
     }
     args
-}
-
-/// Hands a sandbox's staged files to the uid and gid its VMM drops to, which
-/// no other VM on the node has: the directory becomes theirs alone, 0700, and
-/// every file in it the VMM uses theirs alone, 0600.
-///
-/// `shared` names the entries in `workdir` that are hard links into a
-/// directory this sandbox does not own alone (the template's kernel and
-/// rootfs, a warm snapshot's files, a read-only volume mount), and those are
-/// left untouched: a shared inode cannot carry one sandbox's owner, and
-/// handing it to one VMM would let a guest that escapes it write what every
-/// other sandbox restores from. The warm snapshot's files are root's alone and
-/// reach the VMM without its opening them, its memory through the page-fault
-/// handler. What is not in `shared` is this sandbox's alone, a copy rather
-/// than a link.
-///
-/// The one shared inode that is *not* in `shared` is a writable volume mount,
-/// which has to be writable by the VMM and cannot be a copy without ceasing to
-/// be the volume. That grant is therefore made temporary rather than avoided:
-/// the image's owner is recorded before this runs (see
-/// [`crate::volume::VolumeStore::remember_owner`]) and put back the moment the
-/// sandbox's claim is released, so it lasts as long as the mount and not the
-/// life of the volume.
-///
-/// What only burrowd reads (the TPM's state, the console log) stays root's.
-pub(crate) async fn grant_to_jail(
-    workdir: &Path,
-    (uid, gid): (u32, u32),
-    shared: &std::collections::HashSet<String>,
-) -> std::io::Result<()> {
-    let workdir = workdir.to_path_buf();
-    let shared = shared.clone();
-    tokio::task::spawn_blocking(move || own_tree(&workdir, (uid, gid), &shared))
-        .await
-        .map_err(|err| std::io::Error::other(format!("chown did not run: {err}")))?
-}
-
-/// [`grant_to_jail`]'s work, blocking.
-pub(crate) fn own_tree(
-    workdir: &Path,
-    (uid, gid): (u32, u32),
-    shared: &std::collections::HashSet<String>,
-) -> std::io::Result<()> {
-    // Through descriptors: a VMM that has run here owns the directory and
-    // can have put a link to anything in place of any name.
-    let dir = burrow_vmm::beneath::Dir::open(workdir)?;
-    dir.own_self(Some((uid, gid)), 0o700)?;
-    // What Firecracker's jailer makes in the chroot, its copy of the binary
-    // and the device and mount points, is the jailer's to own.
-    const JAILER_MADE: [&str; 5] = ["firecracker", "firecracker.pid", "dev", "run", "sys"];
-    for entry in dir.names()? {
-        let name = entry.to_string_lossy().into_owned();
-        if shared.contains(&name) || JAILER_MADE.contains(&name.as_str()) {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(workdir.join(&entry)) else {
-            continue;
-        };
-        if meta.is_symlink() {
-            continue;
-        }
-        if name == crate::tpm::FILE
-            || name == burrow_vmm::console::LOG
-            || name == burrow_vmm::console::ROTATED
-        {
-            dir.own(&entry, Some((0, 0)), 0o600)?;
-            continue;
-        }
-        let mode = match meta.is_dir() {
-            true => 0o700,
-            false => 0o600,
-        };
-        dir.own(&entry, Some((uid, gid)), mode)?;
-    }
-    Ok(())
-}
-
-/// Removes a directory holding guest memory, shredding the memory first:
-/// see [`burrow_vmm::memfile::shred`].
-pub(crate) async fn remove_shredded(dir: &Path) -> std::io::Result<()> {
-    let tree = dir.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || burrow_vmm::memfile::shred_memory(&tree)).await;
-    tokio::fs::remove_dir_all(dir).await
 }
 
 /// Refuses nested virtualization from a template whose kernel could not
@@ -15986,39 +15147,6 @@ async fn no_virtio_mem(workdir: &Path) -> Option<String> {
             crate::kernels::short(&inspected.digest)
         )
     })
-}
-
-/// Creates a sandbox working directory with the template's image linked in
-/// beside the guest's boot file: the template's kernel, linked, or for a
-/// Windows guest the node's `firmware`, copied. Hard links keep creation
-/// cheap; the root disk cloned from the image is the sandbox's own, and the
-/// guest never sees the image itself.
-async fn prepare_workdir(
-    template_dir: &Path,
-    workdir: &Path,
-    guest_os: burrow_vmm::GuestOs,
-    firmware: &Path,
-) -> std::io::Result<()> {
-    if tokio::fs::try_exists(workdir).await.unwrap_or(false) {
-        tokio::fs::remove_dir_all(workdir).await?;
-    }
-    tokio::fs::create_dir_all(workdir).await?;
-    let mut linked = vec![TEMPLATE_ROOTFS];
-    match crate::boot::file(guest_os) {
-        crate::boot::FIRMWARE => crate::boot::take_firmware(firmware, workdir).await?,
-        kernel => linked.push(kernel),
-    }
-    for file in linked {
-        let source = template_dir.join(file);
-        if !tokio::fs::try_exists(&source).await.unwrap_or(false) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("missing {}", source.display()),
-            ));
-        }
-        crate::rootdisk::link_or_clone(&source, &workdir.join(file)).await?;
-    }
-    Ok(())
 }
 
 /// A request rule seen to have expired.
