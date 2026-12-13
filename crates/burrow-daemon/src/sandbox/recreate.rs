@@ -26,7 +26,7 @@ use burrow_vmm::HypervisorExt;
 
 use super::{
     ENDED_FAILED, RunningSandbox, SandboxManager, TEMPLATE_ROOTFS, charge_of, pin_boot_memory,
-    prepare_workdir, require_min_machine, require_nested_kernel, seal_secrets, settled,
+    prepare_workdir, require_min_machine, require_nested_kernel, settled,
 };
 
 /// What a sandbox is recreated as.
@@ -295,7 +295,7 @@ impl SandboxManager {
 
         let mut sealed = old.base_record.lock().unwrap().clone();
         sealed.state = old.record().state;
-        if let Err(err) = seal_secrets(&self.vault, &mut sealed) {
+        if let Err(err) = self.secrets.seal_record(&mut sealed) {
             let _ = tokio::fs::remove_dir_all(&next).await;
             return Err(Status::internal(format!("sealing the record: {err}")));
         }

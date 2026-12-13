@@ -1721,17 +1721,17 @@ async fn a_persisted_record_carries_its_secrets_sealed() {
         kit_credentials: [("github".to_string(), "ghp_x".to_string())].into(),
         ..Default::default()
     };
-    seal_secrets(&manager.vault, &mut record).unwrap();
+    manager.secrets.seal_record(&mut record).unwrap();
     let encoded = prost::Message::encode_to_vec(&record);
     assert!(!String::from_utf8_lossy(&encoded).contains("Bearer token"));
     assert!(!String::from_utf8_lossy(&encoded).contains("ghp_x"));
-    open_secrets(&manager.vault, &mut record).unwrap();
+    manager.secrets.open_record(&mut record).unwrap();
     assert_eq!(record.kit_credentials["github"], "ghp_x");
     let mut moved = record.clone();
     moved.id = "sbx_b".into();
-    seal_secrets(&manager.vault, &mut moved).unwrap();
+    manager.secrets.seal_record(&mut moved).unwrap();
     moved.id = "sbx_a".into();
-    assert!(open_secrets(&manager.vault, &mut moved).is_err());
+    assert!(manager.secrets.open_record(&mut moved).is_err());
 }
 
 /// A fork of a sandbox this node does not hold must fail before it claims

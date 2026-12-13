@@ -26,6 +26,7 @@ use burrow_proto::api::v1::{LimitsOutcome, ResourceChange, ResourceOutcome};
 pub(crate) mod reclaim;
 mod recreate;
 mod rules;
+mod secrets;
 pub mod stats;
 pub use recreate::Replacement;
 
@@ -2906,7 +2907,7 @@ impl RunningSandbox {
         if flattened {
             self.compact_memory_chain().await;
         }
-        crate::keys::installed().forget(burrow_common::datakey::Kind::Sandbox, self.id());
+        secrets::sandbox_keys().forget(self.id());
         tracing::info!(
             sandbox = self.id(),
             took_ms = began.elapsed().as_millis() as u64,
@@ -2960,7 +2961,6 @@ impl RunningSandbox {
     pub(crate) async fn seal_plain_layers(&self) {
         use std::os::unix::fs::MetadataExt as _;
         let chain = self.memory_chain.lock().await.clone();
-        let kind = burrow_common::datakey::Kind::Sandbox;
         for (index, name) in chain.iter().enumerate() {
             let path = self.workdir.join(name);
             let is_own = std::fs::metadata(&path).is_ok_and(|meta| meta.nlink() == 1);
@@ -2970,8 +2970,8 @@ impl RunningSandbox {
             {
                 continue;
             }
-            let key = match crate::keys::installed().hold(kind, self.id()).await {
-                Ok(key) => key,
+            let sealer = match secrets::sandbox_keys().memory_sealer(self.id()).await {
+                Ok(sealer) => sealer,
                 Err(err) => {
                     tracing::warn!(
                         sandbox = self.id(),
@@ -2980,10 +2980,6 @@ impl RunningSandbox {
                     );
                     return;
                 }
-            };
-            let sealer = burrow_vmm::sealed::Sealer {
-                owner: burrow_common::datakey::owner(kind, self.id()),
-                key,
             };
             let sealed = tokio::task::spawn_blocking(move || {
                 burrow_vmm::sealed::seal_in_place(&path, index, &sealer)
@@ -3011,15 +3007,13 @@ impl RunningSandbox {
         let target = self.workdir.join(memory);
         let started = std::time::Instant::now();
         // Into one sealed file, through this process alone.
-        let keys = crate::keys::installed();
+        let keys = secrets::sandbox_keys();
         let sealing = async {
-            let key = keys
-                .hold(burrow_common::datakey::Kind::Sandbox, self.id())
-                .await?;
+            let sealer = keys.memory_sealer(self.id()).await?;
             let opened = keys.for_files(&paths).await?;
-            Ok::<_, Status>((key, opened))
+            Ok::<_, Status>((sealer, opened))
         };
-        let (key, opened) = match sealing.await {
+        let (sealer, opened) = match sealing.await {
             Ok(sealing) => sealing,
             Err(err) => {
                 tracing::warn!(
@@ -3029,10 +3023,6 @@ impl RunningSandbox {
                 );
                 return;
             }
-        };
-        let sealer = burrow_vmm::sealed::Sealer {
-            owner: burrow_common::datakey::owner(burrow_common::datakey::Kind::Sandbox, self.id()),
-            key,
         };
 
         let merged = tokio::task::spawn_blocking({
@@ -3130,7 +3120,7 @@ impl RunningSandbox {
         }
         spec.restore.memory.source = self.durable.arriving().map(|h| burrow_vmm::MemorySource(h));
         record_working_set(&mut spec, is_stored);
-        crate::keys::installed()
+        secrets::sandbox_keys()
             .prepare(self.id(), &mut spec)
             .await?;
         phases.mark("keys");
@@ -3262,7 +3252,7 @@ impl RunningSandbox {
     /// a snapshot a later resume would restore around.
     async fn discard_memory(&self) {
         self.memory_chain.lock().await.clear();
-        crate::keys::installed().forget(burrow_common::datakey::Kind::Sandbox, self.id());
+        secrets::sandbox_keys().forget(self.id());
         let layout = self.layout();
         for file in layout.files() {
             let path = self.workdir.join(file);
@@ -3313,7 +3303,7 @@ impl RunningSandbox {
             crate::macnode::seed(&spec.workdir, &request.inspection_ca_pem).await;
         }
         let mut sealed = spec.clone();
-        crate::keys::installed()
+        secrets::sandbox_keys()
             .prepare(self.id(), &mut sealed)
             .await?;
         let deferred = crate::diskio::defer(&mut sealed);
@@ -3612,7 +3602,7 @@ impl RunningSandbox {
         let mut spec = self.spec.lock().unwrap().clone();
         spec.restore.memory.chain = self.memory_chain.lock().await.clone();
         let limits = spec.limits.clone();
-        crate::keys::installed()
+        secrets::sandbox_keys()
             .prepare(self.id(), &mut spec)
             .await?;
         let restored = Vm::restore(spec, true).await;
@@ -4123,10 +4113,8 @@ fn error_chain(err: &dyn std::error::Error) -> String {
 
 #[derive(Clone)]
 pub struct SandboxManager {
-    /// Seals the secrets a persisted record carries: brokered header values,
-    /// forward tokens and Kit credentials. The record in memory stays plain,
-    /// since the proxy injects from it.
-    vault: Arc<burrow_common::vault::Vault>,
+    /// Seals records and memory; see [`secrets`].
+    secrets: secrets::Secrets,
     config: NodeConfig,
     sandboxes: Arc<Mutex<HashMap<String, Arc<RunningSandbox>>>>,
     /// Disk promised to creates still building, and the lock that makes
@@ -4542,10 +4530,14 @@ impl SandboxManager {
         store: Arc<burrow_store::Store>,
         vault: burrow_common::vault::Vault,
     ) -> Self {
-        crate::keys::install(&config.data_keys);
+        let secrets = secrets::Secrets::new(
+            vault,
+            config.store_vault.clone(),
+            Arc::clone(&config.data_keys),
+        );
         let slot_caps = config.slot_caps.clone();
         Self {
-            vault: Arc::new(vault),
+            secrets,
             inspection_ca: Arc::new(std::sync::Mutex::new(None)),
             audit: Arc::new(std::sync::Mutex::new(None)),
             expired_rules: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -5014,7 +5006,7 @@ impl SandboxManager {
             .cloned()
             .unwrap_or_default();
         let mut sealed = record.clone();
-        if let Err(err) = seal_secrets(&self.vault, &mut sealed) {
+        if let Err(err) = self.secrets.seal_record(&mut sealed) {
             tracing::error!(sandbox = record.id, %err, "could not seal the record's secrets; not persisting it");
             return;
         }
@@ -5610,7 +5602,7 @@ impl SandboxManager {
         }
 
         let mut record = stored.clone();
-        if let Err(err) = open_secrets(&self.vault, &mut record) {
+        if let Err(err) = self.secrets.open_record(&mut record) {
             let reason = format!("its stored secrets do not open: {err}");
             return self.hold(&row, stored, Some(workdir), false, reason).await;
         }
@@ -10795,7 +10787,7 @@ impl SandboxManager {
             let boot_spec = spec.clone();
             guard.tap = Some(tap_name.clone());
             let bound = async {
-                crate::keys::installed().prepare(&id, &mut spec).await?;
+                self.secrets.keys().prepare(&id, &mut spec).await?;
                 vm.move_to(workdir.clone(), id.clone(), spec.seal.clone())
                     .map_err(|err| Status::internal(format!("taking over a standby: {err}")))?;
                 if spec.cgroup_root.is_some() {
@@ -10933,7 +10925,8 @@ impl SandboxManager {
             // kills the VMM it made.
             let launch = async {
                 let mut spec = spec;
-                crate::keys::installed()
+                self.secrets
+                    .keys()
                     .prepare(&id, &mut spec)
                     .await
                     .map_err(|err| std::io::Error::other(err.message().to_string()))?;
@@ -11063,7 +11056,7 @@ impl SandboxManager {
                 return Err(guard.fail(err).await);
             }
             let boot_spec = spec.clone();
-            if let Err(err) = crate::keys::installed().prepare(&id, &mut spec).await {
+            if let Err(err) = self.secrets.keys().prepare(&id, &mut spec).await {
                 return Err(guard.fail(err).await);
             }
             record_working_set(&mut spec, self.config.object_store.is_some());
@@ -11635,7 +11628,7 @@ impl SandboxManager {
             if is_learning {
                 spec.restore.memory.record_early = Some(crate::warm::EARLY_SET.to_string());
             }
-            crate::keys::installed().open_chain(&mut spec).await?;
+            self.secrets.keys().open_chain(&mut spec).await?;
             // Mounted before the VMM starts, for the sandbox that takes it to
             // seal its snapshots through: a jailed Cloud Hypervisor sees only
             // what is mounted in its directory when it starts.
@@ -11818,7 +11811,7 @@ impl SandboxManager {
 
     /// The data keys guest data at rest is sealed with.
     pub fn data_keys(&self) -> &Arc<crate::keys::DataKeys> {
-        &self.config.data_keys
+        self.secrets.keys().data_keys()
     }
 
     /// Takes a sandbox's state and keeps it as a snapshot object.
@@ -13030,7 +13023,7 @@ impl SandboxManager {
         spec.restore.memory.source = arriving.clone().map(|h| burrow_vmm::MemorySource(h));
         record_working_set(&mut spec, self.config.object_store.is_some());
         phases.mark("spec");
-        if let Err(err) = crate::keys::installed().prepare(&id, &mut spec).await {
+        if let Err(err) = self.secrets.keys().prepare(&id, &mut spec).await {
             return Err(guard.fail(err).await);
         }
 
@@ -13819,9 +13812,7 @@ impl SandboxManager {
     /// this node holds the sandbox at another by now.
     async fn destroy(&self, id: &str, how: Destroy) -> Result<(), Status> {
         self.require_settled(id)?;
-        self.config
-            .data_keys
-            .forget(burrow_common::datakey::Kind::Sandbox, id);
+        self.secrets.keys().forget(id);
         let (detail, unlisted) = match how {
             Destroy::Deleted => ("", None),
             Destroy::Unlisted(generation) => (DETAIL_UNLISTED, Some(generation)),
@@ -14166,12 +14157,7 @@ impl SandboxManager {
         let Some(mut draft) = self.draft_manifest(sandbox, previous.as_ref()).await? else {
             return Ok(false);
         };
-        let store = &store.sealed(
-            self.config
-                .data_keys
-                .get(burrow_common::datakey::Kind::Sandbox, sandbox.id())
-                .await?,
-        );
+        let store = &store.sealed(self.secrets.keys().sandbox_key(sandbox.id()).await?);
         draft.tpm_digest = self.store_tpm(store, sandbox, None).await?;
         let uploaded = tokio::select! {
             () = token.cancelled() => return Ok(false),
@@ -14222,12 +14208,7 @@ impl SandboxManager {
             .map_err(|err| Status::internal(format!("capturing the disk: {err}")))?;
         let stamp = crate::durable::Stamp::of(&sandbox.disk_path())
             .map_err(|err| Status::internal(format!("reading the disk: {err}")))?;
-        let store = &store.sealed(
-            self.config
-                .data_keys
-                .get(burrow_common::datakey::Kind::Sandbox, sandbox.id())
-                .await?,
-        );
+        let store = &store.sealed(self.secrets.keys().sandbox_key(sandbox.id()).await?);
         let image = self.disk_image_of(sandbox).await;
         let uploaded = crate::durable::upload_disk_checkpoint(
             store,
@@ -14258,7 +14239,7 @@ impl SandboxManager {
         previous: Option<&crate::durable::LocalState>,
     ) -> Result<Option<crate::durable::Manifest>, Status> {
         let record = sandbox.record();
-        let Some(secrets) = self.seal_for_store(&record)? else {
+        let Some(secrets) = self.secrets.seal_for_store(&record)? else {
             tracing::warn!(
                 sandbox = sandbox.id(),
                 "sandbox holds brokered credentials and this node has no \
@@ -14343,70 +14324,6 @@ impl SandboxManager {
         digest
     }
 
-    /// The record's brokered credentials sealed for the store, or `None` when
-    /// it has some and there is no key to seal them with.
-    #[allow(clippy::result_large_err)]
-    fn seal_for_store(
-        &self,
-        record: &common::Sandbox,
-    ) -> Result<Option<std::collections::BTreeMap<String, String>>, Status> {
-        let found = std::cell::RefCell::new(Vec::new());
-        let mut copy = record.clone();
-        map_secrets(&mut copy, |context, value| {
-            found
-                .borrow_mut()
-                .push((context.to_string(), value.to_string()));
-            Ok(value.to_string())
-        })
-        .map_err(|err| Status::internal(format!("reading the record's secrets: {err}")))?;
-        let found = found.into_inner();
-        if found.is_empty() {
-            return Ok(Some(Default::default()));
-        }
-        let Some(vault) = &self.config.store_vault else {
-            return Ok(None);
-        };
-        found
-            .into_iter()
-            .map(|(context, value)| {
-                vault
-                    .seal(&context, &value)
-                    .map(|sealed| (context, sealed))
-                    .map_err(|err| Status::internal(format!("sealing a secret: {err}")))
-            })
-            .collect::<Result<_, _>>()
-            .map(Some)
-    }
-
-    /// Puts the brokered credentials stored with a sandbox back into the
-    /// redacted record the orchestrator holds.
-    #[allow(clippy::result_large_err)]
-    fn unseal_from_store(
-        &self,
-        record: &mut common::Sandbox,
-        sealed: &std::collections::BTreeMap<String, String>,
-    ) -> Result<(), Status> {
-        map_secrets(record, |context, _| {
-            let value = sealed.get(context).ok_or_else(|| {
-                burrow_common::vault::Error::Open(format!(
-                    "{context}, which the stored state does not carry"
-                ))
-            })?;
-            match &self.config.store_vault {
-                Some(vault) => vault.unseal(context, value),
-                None => Err(burrow_common::vault::Error::Key(
-                    "this node has no --object-store-key-file".into(),
-                )),
-            }
-        })
-        .map_err(|err| {
-            Status::failed_precondition(format!(
-                "sandbox {}'s brokered credentials cannot be restored here: {err}",
-                record.id
-            ))
-        })
-    }
-
     /// Records in the store that a sandbox with stored state is about to run
     /// here. Refused rather than skipped when the store cannot be reached: a
     /// node that adopted the sandbox after this one was written off would
@@ -14477,12 +14394,7 @@ impl SandboxManager {
         let is_filling = crate::chunks::marker_path(&path).exists();
         let resumed = match is_filling {
             false => None,
-            true => match self
-                .config
-                .data_keys
-                .get(burrow_common::datakey::Kind::Sandbox, sandbox.id())
-                .await
-            {
+            true => match self.secrets.keys().sandbox_key(sandbox.id()).await {
                 Ok(key) => match store
                     .for_object(burrow_common::datakey::Kind::Sandbox, sandbox.id())
                     .await
@@ -14896,11 +14808,7 @@ impl SandboxManager {
             Status::failed_precondition("this node has no object store to adopt sandboxes from")
         })?;
         let id = record.id.clone();
-        let key = self
-            .config
-            .data_keys
-            .get(burrow_common::datakey::Kind::Sandbox, &id)
-            .await?;
+        let key = self.secrets.keys().sandbox_key(&id).await?;
         let store = &store.sealed(key);
         let source = &store
             .for_object(burrow_common::datakey::Kind::Sandbox, &id)
@@ -15003,7 +14911,8 @@ impl SandboxManager {
             self.require_inspection_root(&id, &manifest.inspection_root)?;
         }
         let mut record = record;
-        self.unseal_from_store(&mut record, &manifest.secrets)?;
+        self.secrets
+            .unseal_from_store(&mut record, &manifest.secrets)?;
         let _slot = self.hold_slot(&id, &hypervisor.to_string()).await?;
         {
             let sandboxes = self.sandboxes.lock().await;
@@ -15642,12 +15551,7 @@ impl SandboxManager {
         let Some(store) = self.config.object_store.clone() else {
             return Ok(());
         };
-        let store = store.sealed(
-            self.config
-                .data_keys
-                .get(burrow_common::datakey::Kind::Sandbox, sandbox.id())
-                .await?,
-        );
+        let store = store.sealed(self.secrets.keys().sandbox_key(sandbox.id()).await?);
         self.require_vmm(sandbox).await?;
         let is_memory = sandbox.lifetime().is_memory_checkpointed
             && sandbox.layout().memory.is_some()
@@ -15852,56 +15756,6 @@ fn record_working_set(spec: &mut MachineSpec, is_stored: bool) {
     if is_stored && is_served {
         spec.restore.memory.record_prefetch = Some(crate::durable::WORKING_SET.to_string());
     }
-}
-
-/// Replaces every secret on a record with its sealed form, keyed by the
-/// sandbox and the place the value sits, for the row on disk.
-fn seal_secrets(
-    vault: &burrow_common::vault::Vault,
-    record: &mut common::Sandbox,
-) -> Result<(), burrow_common::vault::Error> {
-    map_secrets(record, |context, value| vault.seal(context, value))
-}
-
-fn open_secrets(
-    vault: &burrow_common::vault::Vault,
-    record: &mut common::Sandbox,
-) -> Result<(), burrow_common::vault::Error> {
-    map_secrets(record, |context, value| vault.unseal(context, value))
-}
-
-/// Rewrites each secret on a record in place, passing `f` the value and a
-/// context naming the sandbox and where the value sits.
-fn map_secrets(
-    record: &mut common::Sandbox,
-    f: impl Fn(&str, &str) -> Result<String, burrow_common::vault::Error>,
-) -> Result<(), burrow_common::vault::Error> {
-    let id = &record.id;
-    let apply = |place: String, value: &mut String| -> Result<(), burrow_common::vault::Error> {
-        *value = f(&format!("{id}/{place}"), value)?;
-        Ok(())
-    };
-    if let Some(network) = record.policy.as_mut().and_then(|p| p.network.as_mut()) {
-        for (i, rule) in network.rules.iter_mut().enumerate() {
-            match rule.action.as_mut() {
-                Some(common::request_rule::Action::SetHeaders(set)) => {
-                    for (j, header) in set.headers.iter_mut().enumerate() {
-                        apply(format!("rules/{i}/headers/{j}"), &mut header.value)?;
-                    }
-                }
-                Some(common::request_rule::Action::Forward(forward))
-                    if !forward.secret.is_empty() =>
-                {
-                    apply(format!("rules/{i}/forward"), &mut forward.secret)?;
-                }
-                _ => {}
-            }
-        }
-    }
-    for (service, value) in record.kit_credentials.iter_mut() {
-        apply(format!("credentials/{service}"), value)?;
-    }
-    Ok(())
 }
 
 /// Writes the sections a caller named onto a sandbox's policy.
