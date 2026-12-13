@@ -47,12 +47,17 @@ pub const MAX_HEAD: usize = 16 * 1024;
 /// A client that connects and sends nothing holds a socket for nothing.
 pub const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// How long a guest has to say whether it accepts an upgrade.
+/// How long a guest has to start answering a request.
 ///
 /// Longer than [`HEAD_TIMEOUT`], because this one waits on an application
-/// rather than on a client that has already connected. Nothing else on the
-/// forwarded path waits for a response at all.
-pub const UPGRADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// rather than on a client that has already connected.
+pub const RESPONSE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a forwarded connection may carry no bytes in either direction.
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long a client has to send the whole of a request body.
+pub const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// Longest chain honoured from a trusted proxy, before the edge's own peer is
 /// appended. A chain is caller-supplied even when the caller is trusted, so it
@@ -528,13 +533,14 @@ pub(crate) async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::
 
 /// Reads a guest's response head and reports the status it carries.
 ///
-/// Read only where the client asked to upgrade: whether the guest agreed is
-/// what says whether the connection may carry anything more. A status that does
-/// not parse is not an agreement, so it reports `0` rather than failing.
+/// Whether the guest agreed to an upgrade is what says whether the connection
+/// may carry anything more. A status that does not parse is not an agreement,
+/// so it reports `0` rather than failing.
 pub async fn read_response_head<S: AsyncRead + Unpin>(
     stream: &mut S,
+    timeout: std::time::Duration,
 ) -> std::io::Result<(Vec<u8>, u16)> {
-    let head = tokio::time::timeout(UPGRADE_TIMEOUT, read_head(stream))
+    let head = tokio::time::timeout(timeout, read_head(stream))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no response head"))??;
     let status = String::from_utf8_lossy(&head)
@@ -544,6 +550,32 @@ pub async fn read_response_head<S: AsyncRead + Unpin>(
         .and_then(|code| code.parse().ok())
         .unwrap_or(0);
     Ok((head, status))
+}
+
+/// A guest's response head with its hop headers replaced by `Connection:
+/// close`.
+///
+/// The client's connection was routed by one request's hostname. A proxy in
+/// front that pools connections would send its next request, which may be
+/// another tenant's, down a connection the guest said to keep, and that guest
+/// would answer it.
+pub fn close_response_head(head: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(head.len() + 19);
+    let mut lines = head.split(|byte| *byte == b'\n').map(trim_cr);
+    if let Some(status_line) = lines.next() {
+        out.extend_from_slice(status_line);
+        out.extend_from_slice(b"\r\n");
+    }
+    for line in lines.filter(|line| !line.is_empty()) {
+        let is_hop =
+            split_header(line).is_some_and(|(name, _)| HOP_HEADERS.contains(&name.as_str()));
+        if !is_hop {
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out
 }
 
 /// Extracts the `Host` header from a request head.
@@ -584,6 +616,20 @@ pub async fn respond<S: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_response_head_is_rewritten_to_close() {
+        let head = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\
+                     Content-Length: 1\r\nconnection: Upgrade\r\n\r\n";
+        assert_eq!(
+            close_response_head(head),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            close_response_head(b"HTTP/1.0 204 No Content\n\n"),
+            b"HTTP/1.0 204 No Content\r\nConnection: close\r\n\r\n"
+        );
+    }
 
     #[test]
     fn a_url_names_the_port_then_the_sandbox() {

@@ -14,18 +14,24 @@
 //! alone.
 //!
 //! A connection carries one request, because the hostname in that request is
-//! what chose the sandbox; see [`relay`].
+//! what chose the sandbox, and every response tells the client to close it;
+//! see [`relay`].
 //!
 //! Reading the head, validating it and rewriting it so a guest sees the real
 //! client belong to [`burrow_common::edge`], whose tests check that faithfulness.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use burrow_common::edge::{Cidr, Exchange, Routed, Target, read_response_head, respond, route};
+use burrow_common::edge::{
+    BODY_TIMEOUT, Cidr, Exchange, IDLE_TIMEOUT, RESPONSE_HEAD_TIMEOUT, Routed, Target,
+    close_response_head, read_response_head, respond, route,
+};
 use burrow_proto::common::v1 as common;
 
 use crate::sandbox::SandboxManager;
@@ -86,7 +92,13 @@ impl NodeEdge {
             %guest,
             "node edge forwarded a connection"
         );
-        relay(&mut client, &mut upstream, &forward.exchange).await
+        relay(
+            &mut client,
+            &mut upstream,
+            &forward.exchange,
+            &Timeouts::default(),
+        )
+        .await
     }
 
     /// The guest address to splice into, resuming a suspended sandbox first.
@@ -141,6 +153,23 @@ impl NodeEdge {
     }
 }
 
+/// How long each part of a forwarded exchange may take.
+struct Timeouts {
+    response_head: Duration,
+    idle: Duration,
+    body: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            response_head: RESPONSE_HEAD_TIMEOUT,
+            idle: IDLE_TIMEOUT,
+            body: BODY_TIMEOUT,
+        }
+    }
+}
+
 /// Relays one request and its answer, and nothing else.
 ///
 /// A connection is routed by the hostname in its first request, so a second
@@ -148,65 +177,163 @@ impl NodeEdge {
 /// whatever hostname it carried. A reverse proxy in front pools connections per
 /// upstream, so that second request is routinely another tenant's.
 ///
-/// Two things keep it to one. The head carries `Connection: close`, so the guest
-/// ends the connection after answering, and that close is what ends the copy of
-/// the response: the edge never has to find a response boundary it does not
-/// parse. And the client is read only as far as its own request body, so bytes
-/// pipelined behind it are never delivered to a guest at all.
+/// Three things keep it to one. The head carries `Connection: close`, so the
+/// guest ends the connection after answering, and that close is what ends the
+/// copy of the response. The response head carries `Connection: close` whatever
+/// the guest wrote, so the proxy in front does not reuse the connection. And
+/// the client is read only as far as its own request body, so bytes pipelined
+/// behind it are never delivered to a guest at all.
 ///
 /// An upgrade is the exception, because a `101` is one request that never ends.
 /// Only the guest can say whether it is one, and that answer cannot be read once
 /// a blind copy is draining the same socket, so it is read here first.
-async fn relay<C, U>(client: &mut C, upstream: &mut U, exchange: &Exchange) -> std::io::Result<()>
+///
+/// The response head, the request body and any silence in both directions are
+/// each bounded, so neither side can hold the connection open indefinitely.
+async fn relay<C, U>(
+    client: &mut C,
+    upstream: &mut U,
+    exchange: &Exchange,
+    timeouts: &Timeouts,
+) -> std::io::Result<()>
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (client_read, mut client_write) = tokio::io::split(client);
     let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
+    let activity = Activity::new();
 
     if exchange.is_upgrade_requested {
-        let (head, status) = read_response_head(&mut upstream_read).await?;
-        client_write.write_all(&head).await?;
+        let (head, status) = read_response_head(&mut upstream_read, timeouts.response_head).await?;
         if status != 101 {
             // Not an upgrade after all, so the connection is still a sequence
             // of requests and this one has had its answer. The write half is
             // closed so the guest finishes and lets go, since it was not told
             // to close; nothing further from the client goes upstream.
+            client_write.write_all(&close_response_head(&head)).await?;
             let _ = upstream_write.shutdown().await;
-            tokio::io::copy(&mut upstream_read, &mut client_write).await?;
+            copy_watched(
+                &mut upstream_read,
+                &mut client_write,
+                &activity,
+                timeouts.idle,
+            )
+            .await?;
             let _ = client_write.shutdown().await;
             return Ok(());
         }
+        client_write.write_all(&head).await?;
+        let upward = async {
+            let moved =
+                copy_watched(client_read, &mut upstream_write, &activity, timeouts.idle).await;
+            // The client half of a tunnel has ended, which the guest is
+            // entitled to see.
+            let _ = upstream_write.shutdown().await;
+            moved
+        };
+        let downward = async {
+            let moved = copy_watched(
+                &mut upstream_read,
+                &mut client_write,
+                &activity,
+                timeouts.idle,
+            )
+            .await;
+            let _ = client_write.shutdown().await;
+            moved
+        };
+        return tokio::try_join!(upward, downward).map(|_| ());
     }
 
-    // A tunnel's bytes are the one request that never ends. Anything past an
-    // ordinary request's body is a second request, and this connection belongs
-    // to the sandbox the first one named.
-    let allowance = if exchange.is_upgrade_requested {
-        u64::MAX
-    } else {
-        exchange.body
-    };
-    let mut request = tokio::io::AsyncReadExt::take(client_read, allowance);
-
+    // Anything past an ordinary request's body is a second request, and this
+    // connection belongs to the sandbox the first one named. A guest that reads
+    // EOF before it has answered is entitled to abandon the request, so the
+    // upstream write half is left open.
+    let mut request = tokio::io::AsyncReadExt::take(client_read, exchange.body);
     let upward = async {
-        let moved = tokio::io::copy(&mut request, &mut upstream_write).await;
-        if exchange.is_upgrade_requested {
-            // The client half of a tunnel has ended, which the guest is
-            // entitled to see. Not done for an ordinary request: a guest that
-            // reads EOF before it has answered is entitled to abandon it.
-            let _ = upstream_write.shutdown().await;
-        }
-        moved
+        tokio::time::timeout(
+            timeouts.body,
+            copy_watched(&mut request, &mut upstream_write, &activity, timeouts.idle),
+        )
+        .await
+        .map_err(|_| timed_out("request body"))?
     };
     let downward = async {
-        let moved = tokio::io::copy(&mut upstream_read, &mut client_write).await;
+        let (head, _) = read_response_head(&mut upstream_read, timeouts.response_head).await?;
+        client_write.write_all(&close_response_head(&head)).await?;
+        activity.touch();
+        copy_watched(
+            &mut upstream_read,
+            &mut client_write,
+            &activity,
+            timeouts.idle,
+        )
+        .await?;
         let _ = client_write.shutdown().await;
-        moved
+        Ok(())
     };
-    let (up, down) = tokio::join!(upward, downward);
-    up.and(down).map(|_| ())
+    tokio::try_join!(upward, downward).map(|_| ())
+}
+
+fn timed_out(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{what} timed out"))
+}
+
+/// When either direction of a relay last moved a byte.
+struct Activity {
+    start: Instant,
+    last_ms: AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let now = self.start.elapsed().as_millis() as u64;
+        self.last_ms.store(now, Ordering::Relaxed);
+    }
+
+    fn quiet_for(&self) -> Duration {
+        let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+        self.start.elapsed().saturating_sub(last)
+    }
+}
+
+/// Copies until `from` ends, failing once neither direction has moved a byte
+/// for `idle`.
+async fn copy_watched<R, W>(
+    mut from: R,
+    to: &mut W,
+    activity: &Activity,
+    idle: Duration,
+) -> std::io::Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut moved = 0u64;
+    loop {
+        let read = match tokio::time::timeout(idle, from.read(&mut buf)).await {
+            Ok(read) => read?,
+            Err(_) if activity.quiet_for() >= idle => return Err(timed_out("idle connection")),
+            Err(_) => continue,
+        };
+        if read == 0 {
+            return Ok(moved);
+        }
+        tokio::time::timeout(idle, to.write_all(&buf[..read]))
+            .await
+            .map_err(|_| timed_out("idle connection"))??;
+        moved += read as u64;
+        activity.touch();
+    }
 }
 
 /// Whether `guest_port` is one of a sandbox's published ports.
@@ -234,7 +361,6 @@ impl Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
 
     /// A node edge serving no sandboxes: enough for the answers that never
     /// reach a guest.
@@ -355,7 +481,7 @@ mod tests {
         caller.write_all(pending.as_bytes()).await.unwrap();
 
         let relaying = tokio::spawn(async move {
-            let _ = relay(&mut client, &mut upstream, &exchange).await;
+            let _ = relay(&mut client, &mut upstream, &exchange, &Timeouts::default()).await;
         });
         let mut answered = Vec::new();
         caller.read_to_end(&mut answered).await.unwrap();
@@ -392,6 +518,83 @@ mod tests {
         );
         assert!(answered.starts_with("HTTP/1.1 200 OK\r\n"), "{answered}");
         assert!(answered.ends_with("\r\n\r\na"), "{answered}");
+    }
+
+    /// A guest that answers keep-alive must not leave the client's connection
+    /// reusable: a proxy in front would send the next tenant's request down it,
+    /// and this guest would be the one to answer.
+    #[tokio::test]
+    async fn the_response_closes_the_connection_whatever_the_guest_says() {
+        let (_, answered) = relayed(
+            "GET /a HTTP/1.1\r\nHost: 8000-sbx_a.node-a.local\r\nConnection: close\r\n\r\n",
+            "",
+            Exchange {
+                body: 0,
+                is_upgrade_requested: false,
+            },
+            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=60\r\n\
+             Content-Length: 1\r\n\r\na",
+        )
+        .await;
+        let head = answered
+            .split("\r\n\r\n")
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(head.contains("\r\nconnection: close"), "{answered}");
+        assert!(!head.contains("keep-alive"), "{answered}");
+        assert!(answered.ends_with("\r\n\r\na"), "{answered}");
+    }
+
+    /// A guest that answers and then holds the connection open is cut off
+    /// once it goes quiet.
+    #[tokio::test]
+    async fn a_quiet_guest_is_cut_off() {
+        let (mut guest, mut upstream) = tokio::io::duplex(16 * 1024);
+        let (_caller, mut client) = tokio::io::duplex(16 * 1024);
+        guest
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+            .await
+            .unwrap();
+        let exchange = Exchange {
+            body: 0,
+            is_upgrade_requested: false,
+        };
+        let timeouts = Timeouts {
+            idle: std::time::Duration::from_millis(100),
+            ..Timeouts::default()
+        };
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            relay(&mut client, &mut upstream, &exchange, &timeouts),
+        )
+        .await
+        .expect("the relay outlived its idle timeout");
+        assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        drop(guest);
+    }
+
+    /// A client that never finishes its body is cut off too.
+    #[tokio::test]
+    async fn a_request_body_that_never_arrives_is_cut_off() {
+        let (_guest, mut upstream) = tokio::io::duplex(16 * 1024);
+        let (mut caller, mut client) = tokio::io::duplex(16 * 1024);
+        caller.write_all(b"hel").await.unwrap();
+        let exchange = Exchange {
+            body: 5,
+            is_upgrade_requested: false,
+        };
+        let timeouts = Timeouts {
+            body: std::time::Duration::from_millis(100),
+            ..Timeouts::default()
+        };
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            relay(&mut client, &mut upstream, &exchange, &timeouts),
+        )
+        .await
+        .expect("the relay outlived its body timeout");
+        assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
     /// An ordinary request still works, body and all, and ends when the guest
