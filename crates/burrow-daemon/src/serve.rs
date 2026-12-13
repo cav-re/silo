@@ -620,9 +620,11 @@ pub struct ServeArgs {
     /// node's sandboxes, called by clients directly with a token from the
     /// orchestrator's IssueAccess. It is the only way that traffic reaches a
     /// sandbox, so clients have to be able to reach it. Any address beyond
-    /// loopback needs --access-tls-cert, or --insecure-plaintext.
-    #[arg(long, default_value = "127.0.0.1:7073", env = "BURROWD_ACCESS_LISTEN")]
-    pub access_listen: std::net::SocketAddr,
+    /// loopback needs --access-tls-cert, or --insecure-plaintext. Defaults to
+    /// 127.0.0.1:7073, and a node that advertises the service to other
+    /// machines refuses to start on that default.
+    #[arg(long, value_name = "ADDR", env = "BURROWD_ACCESS_LISTEN")]
+    pub access_listen: Option<std::net::SocketAddr>,
     /// The H.264 encoder helper that streams displays to browsers. Defaults
     /// to `burrow-h264` beside burrowd.
     #[arg(long)]
@@ -772,6 +774,10 @@ impl ServeArgs {
         Ok(base)
     }
 
+    fn access_listen(&self) -> std::net::SocketAddr {
+        self.access_listen.unwrap_or(ACCESS_LISTEN_DEFAULT)
+    }
+
     /// What this node tells the orchestrator to send sandbox traffic to.
     fn access_advertisement(&self) -> String {
         if let Some(explicit) = &self.access_advertise {
@@ -782,15 +788,14 @@ impl ServeArgs {
         } else {
             "http"
         };
-        let port = self.access_listen.port();
+        let listen = self.access_listen();
+        let port = listen.port();
         let host = match &self.advertise {
             Some(advertised) => advertised
                 .rsplit_once(':')
                 .map_or(advertised.as_str(), |(host, _)| host)
                 .to_string(),
-            None if !self.access_listen.ip().is_unspecified() => {
-                self.access_listen.ip().to_string()
-            }
+            None if !listen.ip().is_unspecified() => listen.ip().to_string(),
             None => sysinfo::System::host_name().unwrap_or_else(|_| "localhost".into()),
         };
         format!("{scheme}://{host}:{port}")
@@ -2065,6 +2070,40 @@ fn tls_identity(args: &ServeArgs) -> anyhow::Result<Option<tonic::transport::Ide
     })
 }
 
+/// Where the Access service listens without --access-listen.
+const ACCESS_LISTEN_DEFAULT: std::net::SocketAddr =
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 7073);
+
+/// Refuses an Access service left on its loopback default while clients on
+/// other machines are sent to it, where every exec and file call would fail.
+/// A loopback address given outright is taken as meant, for a node reached
+/// through a forward on this machine, and only warned about.
+fn check_access_reach(
+    listen: Option<std::net::SocketAddr>,
+    advertised: &str,
+) -> anyhow::Result<()> {
+    let address = listen.unwrap_or(ACCESS_LISTEN_DEFAULT);
+    if !address.ip().is_loopback() || burrow_common::auth::stays_on_host(advertised) {
+        return Ok(());
+    }
+    match listen {
+        None => anyhow::bail!(
+            "this node advertises its Access service as {advertised}, but the service listens \
+             on {address}, which only this machine reaches, so clients elsewhere cannot exec, \
+             attach or transfer files. --access-listen defaults to {address} since 0.5.0: set \
+             it to an address clients can reach, such as 0.0.0.0:{port}",
+            port = address.port()
+        ),
+        Some(_) => tracing::warn!(
+            listen = %address,
+            advertised,
+            "the Access service listens on loopback but is advertised beyond it; clients reach \
+             it only through a forward on this machine"
+        ),
+    }
+    Ok(())
+}
+
 /// TLS for the node gRPC API, and for its calls to the orchestrator.
 /// Refuses a channel that would carry credentials in plaintext beyond this
 /// machine, unless --insecure-plaintext says the network is trusted.
@@ -2078,7 +2117,7 @@ fn refuse_plaintext(args: &ServeArgs) -> anyhow::Result<()> {
         check("--listen", &args.listen.to_string())?;
     }
     if args.access_tls_cert.is_none() {
-        check("--access-listen", &args.access_listen.to_string())?;
+        check("--access-listen", &args.access_listen().to_string())?;
     }
     Ok(())
 }
@@ -2268,6 +2307,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     // Before anything is opened: a malformed label is a startup error, not a
     // node that comes up unplaceable.
     refuse_plaintext(&args)?;
+    check_access_reach(args.access_listen, &args.access_advertisement())?;
     let node_tls = configure_tls(&args)?;
     let mut node_info = local_node_info(&args)?;
     let credentials =
@@ -2990,7 +3030,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         )),
         recordings: Arc::default(),
     };
-    let access_server = serve_access(&args, args.access_listen, access)?;
+    let access_server = serve_access(&args, args.access_listen(), access)?;
     node_info.access_endpoint = args.access_advertisement();
 
     let mut server = Server::builder();
@@ -3194,6 +3234,23 @@ fn raise_open_files_limit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node that would send clients elsewhere to an Access service only
+    /// this machine reaches refuses to start, unless loopback was asked for.
+    #[test]
+    fn an_access_service_on_its_loopback_default_is_not_advertised_beyond_it() {
+        let set = |addr: &str| Some(addr.parse().unwrap());
+        assert!(check_access_reach(None, "http://node:7073").is_err());
+        assert!(check_access_reach(None, "https://node-a.example.com:7073").is_err());
+        assert!(check_access_reach(None, "http://10.0.0.5:7073").is_err());
+        assert!(check_access_reach(None, "http://127.0.0.1:7073").is_ok());
+        assert!(check_access_reach(None, "http://localhost:7073").is_ok());
+        assert!(check_access_reach(set("0.0.0.0:7073"), "http://node:7073").is_ok());
+        assert!(check_access_reach(set("10.0.0.5:7073"), "http://node:7073").is_ok());
+        assert!(
+            check_access_reach(set("127.0.0.1:7173"), "http://host.lima.internal:7173").is_ok()
+        );
+    }
 
     #[test]
     fn a_kernel_release_reads_as_its_major_and_minor_version() {
