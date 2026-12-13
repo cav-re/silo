@@ -121,6 +121,9 @@ pub struct Checked {
     pub host: String,
     /// The body length the request declared, if it declared one.
     pub content_length: Option<u64>,
+    /// `:path`, normalised as the HTTP/1.1 relay normalises a target, with
+    /// its query.
+    pub path_and_query: String,
 }
 
 /// Checks one request's head against policy.
@@ -210,10 +213,17 @@ pub fn check_request(
 
     inspect::inner_host_allowed(opened_for, &host, policy)
         .map_err(|reason| format!("{reason} ({host})"))?;
-    policy.check_request(&host, parts.method.as_str(), parts.uri.path())?;
+    let path =
+        crate::http::normalize_path(parts.uri.path()).map_err(|err| format!("{err} ({host})"))?;
+    policy.check_request(&host, parts.method.as_str(), &path)?;
+    let path_and_query = match parts.uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    };
     Ok(Checked {
         host,
         content_length,
+        path_and_query,
     })
 }
 
@@ -363,7 +373,7 @@ async fn serve_stream(
     sender: ::h2::client::SendRequest<Bytes>,
     session: Arc<Session>,
 ) -> StreamOutcome {
-    let (parts, mut body) = request.into_parts();
+    let (mut parts, mut body) = request.into_parts();
     // Recorded as the request named it, so a refusal says which host was asked
     // for rather than only that one was.
     let named = parts
@@ -392,6 +402,22 @@ async fn serve_stream(
         }
     };
 
+    // The origin is sent the path the policy judged.
+    let mut uri = std::mem::take(&mut parts.uri).into_parts();
+    uri.path_and_query = checked.path_and_query.parse().ok();
+    parts.uri = match ::http::Uri::from_parts(uri) {
+        Ok(uri) => uri,
+        Err(err) => {
+            refuse(&mut respond);
+            return StreamOutcome {
+                host: named,
+                is_allowed: false,
+                reason: format!("rebuilding the request path: {err}"),
+                sent: 0,
+                received: 0,
+            };
+        }
+    };
     let (path, query, headers) = facts(&parts);
     let request = policy::Request {
         method: parts.method.as_str(),
@@ -816,6 +842,45 @@ mod tests {
         .unwrap();
         assert_eq!(checked.host, "api.example.com");
         assert_eq!(checked.content_length, None);
+    }
+
+    /// `:path` is judged as the origin will resolve it, as an HTTP/1.1 target
+    /// is.
+    #[test]
+    fn a_deny_rule_sees_through_dot_segments_in_path() {
+        let policy = policy::SandboxPolicy {
+            http_rules: Arc::new(vec![policy::HttpRule {
+                hosts: vec!["*".into()],
+                methods: vec![],
+                paths: vec!["/admin/**".into()],
+                is_denying: true,
+            }]),
+            ..allowed()
+        };
+        for uri in [
+            "https://api.example.com/x/../admin",
+            "https://api.example.com//admin/x",
+            "https://api.example.com/%2e%2e/admin",
+        ] {
+            let refusal =
+                check_request(&parts(request(uri)), &policy, "api.example.com").unwrap_err();
+            assert!(refusal.contains("deny rule"), "{uri}: {refusal}");
+        }
+        assert!(
+            check_request(
+                &parts(request("https://api.example.com/a%2fadmin")),
+                &policy,
+                "api.example.com"
+            )
+            .is_err()
+        );
+        let checked = check_request(
+            &parts(request("https://api.example.com/a/./b/../c?q=1")),
+            &policy,
+            "api.example.com",
+        )
+        .unwrap();
+        assert_eq!(checked.path_and_query, "/a/c?q=1");
     }
 
     /// The case the whole feature exists for, in its HTTP/2 spelling: the

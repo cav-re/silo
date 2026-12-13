@@ -1096,7 +1096,7 @@ fn check_request(
     require_match: bool,
 ) -> Result<http::RequestHead, String> {
     let text = std::str::from_utf8(head).map_err(|_| "request head is not text".to_string())?;
-    let parsed = http::parse_head(text).map_err(|err| err.to_string())?;
+    let mut parsed = http::parse_head(text).map_err(|err| err.to_string())?;
     let Some(host) = parsed.host.clone() else {
         return Err("request has no Host header".into());
     };
@@ -1122,6 +1122,15 @@ fn check_request(
         _ => inspect::host_allowed(policy, &host),
     };
     verdict.map_err(|reason| format!("{reason} ({host})"))?;
+    // From here on the target is the normalised origin-form the policy judges
+    // and the upstream is sent, so the two cannot read it differently.
+    let (path, query) = parsed.path_and_query();
+    let path = http::normalize_path(path).map_err(|err| format!("{err} ({host})"))?;
+    parsed.target = if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{query}")
+    };
     let (path, _) = parsed.path_and_query();
     policy.check_request(&host, &parsed.method, path)?;
     Ok(parsed)
@@ -1137,15 +1146,11 @@ fn apply_rules(
     rules: &[policy::Rule],
     applied: &std::sync::Mutex<Applied>,
 ) -> Result<Vec<u8>, String> {
-    // The target's authority was checked against Host in `check_request`, but
-    // an upstream that honours absolute-form still routes on it, not on
-    // `Host`, so it's rewritten to origin-form regardless of whether any
-    // rule matches, not only on the branches that happen to rebuild the head.
-    let head = if http::target_authority(&parsed.target).is_some() {
-        http::normalize_absolute_target(&head, &parsed.origin_form()).map_err(str::to_string)?
-    } else {
-        head
-    };
+    // The request line carries the normalised origin-form target whether or
+    // not a rule matches: an absolute-form authority is a second place an
+    // upstream could route on, and an unnormalised path one it could resolve
+    // differently from the policy.
+    let head = http::rewrite_target(&head, &parsed.target).map_err(str::to_string)?;
     if rules.is_empty() {
         return Ok(head);
     }
@@ -1594,6 +1599,78 @@ mod tests {
         let allowed = policy::SandboxPolicy::allowing(&["api.example.com"]);
         let err = check_request(head, &allowed, None, false).unwrap_err();
         assert!(err.contains("does not match Host"), "{err}");
+    }
+
+    fn denying_admin() -> policy::SandboxPolicy {
+        policy::SandboxPolicy {
+            http_rules: Arc::new(vec![policy::HttpRule {
+                hosts: vec!["*".into()],
+                methods: vec![],
+                paths: vec!["/admin/**".into()],
+                is_denying: true,
+            }]),
+            ..policy::SandboxPolicy::allowing(&["api.example.com"])
+        }
+    }
+
+    /// A deny rule is matched against the path the origin will resolve, not
+    /// the spelling the sandbox chose for it.
+    #[test]
+    fn a_deny_rule_sees_through_dot_segments_and_encodings() {
+        let policy = denying_admin();
+        for target in [
+            "/x/../admin",
+            "/x/../admin/users",
+            "//admin",
+            "/./admin",
+            "/x/%2e%2e/admin",
+            "/x/%2E./admin",
+            "/%61dmin",
+            "/../../admin",
+            "http://api.example.com/x/../admin",
+        ] {
+            let head = format!("GET {target} HTTP/1.1\r\nHost: api.example.com\r\n\r\n");
+            let err = check_request(head.as_bytes(), &policy, None, false).unwrap_err();
+            assert!(err.contains("deny rule"), "{target}: {err}");
+        }
+        let head = b"GET /x/../public HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        assert!(check_request(head, &policy, None, false).is_ok());
+    }
+
+    /// Spellings an origin may resolve differently from the proxy are refused
+    /// rather than guessed at.
+    #[test]
+    fn ambiguous_path_encodings_are_refused() {
+        let policy = denying_admin();
+        for target in [
+            "/x%2f..%2fadmin",
+            "/admin%2Fusers",
+            "/x\\..\\admin",
+            "/x/%5c../admin",
+            "/x/%00",
+            "/x/%zz",
+            "/x/..;/admin",
+            "relative",
+        ] {
+            let head = format!("GET {target} HTTP/1.1\r\nHost: api.example.com\r\n\r\n");
+            let err = check_request(head.as_bytes(), &policy, None, false).unwrap_err();
+            assert!(!err.contains("deny rule"), "{target}: {err}");
+        }
+    }
+
+    /// The origin receives the path the policy judged, so the two cannot
+    /// disagree about what was asked for.
+    #[tokio::test]
+    async fn the_normalised_path_is_what_is_forwarded() {
+        let seen = relayed(
+            b"GET http://api.example.com/a//b/./c/../%7Eu%3a?q=/../x HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+            vec![],
+        )
+        .await;
+        assert!(
+            seen.starts_with("GET /a/b/~u%3A?q=/../x HTTP/1.1\r\n"),
+            "{seen}"
+        );
     }
 
     /// An absolute-form target that does agree with `Host` is allowed, but

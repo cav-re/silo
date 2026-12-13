@@ -338,14 +338,89 @@ fn strip_scheme<'a>(target: &'a str, scheme: &str) -> Option<&'a str> {
         .then(|| &target[scheme.len()..])
 }
 
-/// Rewrites an absolute-form request line to origin-form, keeping the method
-/// and version untouched.
+/// The path policy is matched against and the origin is sent.
 ///
-/// Called only once the target's authority has been checked against `Host`
-/// ([`target_authority`]): forwarding the absolute-form target verbatim would
-/// still hand the upstream a second, unchecked place to route on even after
-/// the two are confirmed to agree.
-pub fn normalize_absolute_target(head: &[u8], origin_form: &str) -> Result<Vec<u8>, &'static str> {
+/// Percent-encoded unreserved characters are decoded, other escapes have
+/// their hex uppercased, `.` and `..` segments are resolved and repeated
+/// slashes merged. Spellings that origins resolve in different ways are
+/// refused rather than normalised one way: an encoded `/`, any `\`, an
+/// encoded NUL, a malformed escape, and a dot segment carrying `;`
+/// parameters. `*` (asterisk-form) passes unchanged.
+pub fn normalize_path(path: &str) -> Result<String, &'static str> {
+    if path == "*" {
+        return Ok(path.to_string());
+    }
+    if !path.starts_with('/') {
+        return Err("request target is not an absolute path");
+    }
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == b'\\' {
+            return Err("request path contains a backslash");
+        }
+        if byte != b'%' {
+            decoded.push(byte);
+            at += 1;
+            continue;
+        }
+        let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+        let (Some(high), Some(low)) = (hex(bytes.get(at + 1)), hex(bytes.get(at + 2))) else {
+            return Err("request path has a malformed percent-encoding");
+        };
+        let value = (high * 16 + low) as u8;
+        match value {
+            b'/' | b'\\' | 0 => {
+                return Err("request path encodes a slash, backslash or NUL");
+            }
+            b if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') => {
+                decoded.push(b);
+            }
+            b => decoded.extend_from_slice(format!("%{b:02X}").as_bytes()),
+        }
+        at += 3;
+    }
+    let decoded = String::from_utf8(decoded).map_err(|_| "request path is not text")?;
+
+    let mut segments: Vec<&str> = Vec::new();
+    let mut is_directory = false;
+    for segment in decoded.split('/').skip(1) {
+        if let Some((name, _)) = segment.split_once(';')
+            && matches!(name, "." | "..")
+        {
+            return Err("request path has a dot segment with parameters");
+        }
+        is_directory = matches!(segment, "" | "." | "..");
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    let mut out = String::with_capacity(decoded.len());
+    for segment in &segments {
+        out.push('/');
+        out.push_str(segment);
+    }
+    if is_directory || segments.is_empty() {
+        out.push('/');
+    }
+    Ok(out)
+}
+
+/// Rewrites the request line's target, keeping the method and version
+/// untouched.
+///
+/// Every forwarded request goes through this with its normalised origin-form
+/// target. An absolute-form target is rewritten once its authority has been
+/// checked against `Host` ([`target_authority`]): forwarding it verbatim would
+/// still hand the upstream a second, unchecked place to route on even after the
+/// two are confirmed to agree.
+pub fn rewrite_target(head: &[u8], origin_form: &str) -> Result<Vec<u8>, &'static str> {
     let text = std::str::from_utf8(head).map_err(|_| "request head is not text")?;
     let Some((request_line, rest)) = text.split_once("\r\n") else {
         return Err("malformed request head");
@@ -1130,11 +1205,37 @@ mod tests {
     #[test]
     fn absolute_form_is_rewritten_to_origin_form() {
         let head = b"GET http://example.com/x?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let rewritten = normalize_absolute_target(head, "/x?a=1").unwrap();
+        let rewritten = rewrite_target(head, "/x?a=1").unwrap();
         assert_eq!(
             rewritten,
             b"GET /x?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn paths_normalise_to_what_an_origin_resolves() {
+        for (path, normal) in [
+            ("/", "/"),
+            ("/a/b", "/a/b"),
+            ("/a/b/", "/a/b/"),
+            ("//a///b", "/a/b"),
+            ("/a/./b/.", "/a/b/"),
+            ("/a/../b", "/b"),
+            ("/a/..", "/"),
+            ("/../../a", "/a"),
+            ("/%2e%2E/a", "/a"),
+            ("/%7euser/%41", "/~user/A"),
+            ("/a%3ab%c3%a9", "/a%3Ab%C3%A9"),
+            ("/caf\u{e9}", "/caf\u{e9}"),
+            ("*", "*"),
+        ] {
+            assert_eq!(normalize_path(path).as_deref(), Ok(normal), "{path}");
+        }
+        for path in [
+            "a/b", "/a%2fb", "/a%5Cb", "/a\\b", "/a%00", "/a%2", "/a%g0", "/..;/a", "/.;x/a",
+        ] {
+            assert!(normalize_path(path).is_err(), "{path}");
+        }
     }
 
     #[test]
