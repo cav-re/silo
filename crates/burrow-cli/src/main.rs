@@ -2948,9 +2948,19 @@ enum LeasesCommand {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// The command line is parsed before the runtime exists, so `--help` and a
+/// mistyped flag start none, and the runtime has one thread: a command waits
+/// on a call or two, and a worker per core cost more to start than anything
+/// here does.
+fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(args))
+}
+
+async fn run(args: Args) -> anyhow::Result<()> {
     let api_key = load_api_key(args.api_key.as_deref(), args.api_key_file.as_deref())?;
     let _ = INSECURE.set(args.is_insecure);
     let _ = RELAYED.set(args.route == "orchestrator");
