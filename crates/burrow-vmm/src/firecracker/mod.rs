@@ -19,6 +19,11 @@ pub use process::Jail;
 #[cfg(target_os = "linux")]
 pub use uffd::UffdBackend;
 
+#[cfg(target_os = "linux")]
+type MemoryHold = uffd::Hold;
+#[cfg(not(target_os = "linux"))]
+type MemoryHold = ();
+
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::unix::pipe;
 
@@ -427,6 +432,7 @@ impl MicroVm {
         if let Some(sealer) = &self.spec.seal {
             return self.write_sealed(kind, mem_file, sealer, below).await;
         }
+        let _held = self.hold_memory(kind);
         self.api
             .create_snapshot(&CreateSnapshot {
                 snapshot_type: kind,
@@ -473,6 +479,7 @@ impl MicroVm {
             .and_then(|cgroup| cgroup.raise_memory(guest_mib));
         let mut phases = crate::Phases::start();
         let written = async {
+            let _held = self.hold_memory(kind);
             self.api
                 .create_snapshot(&CreateSnapshot {
                     snapshot_type: kind,
@@ -562,6 +569,18 @@ impl MicroVm {
             map.insert_bytes(start, end);
         }
         Ok(map)
+    }
+
+    /// Keeps the page-fault handler from filling pages ahead of the guest
+    /// while a diff is written, which takes what it served as what the diff
+    /// holds.
+    fn hold_memory(&self, kind: SnapshotType) -> Option<MemoryHold> {
+        #[cfg(target_os = "linux")]
+        if let (SnapshotType::Diff, Some(memory)) = (kind, &self.memory) {
+            return Some(memory.hold());
+        }
+        let _ = kind;
+        None
     }
 
     /// Which pages the diff just written to `path` holds. Through the
