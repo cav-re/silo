@@ -76,9 +76,23 @@ pub struct Sessions {
 }
 
 pub struct Session {
+    /// Cancelled by a revoke.
     ended: CancellationToken,
+    /// Cancelled by a revoke, by the token expiring, or by the call finishing:
+    /// what every stream, wait and recording the session holds stops on.
+    closed: CancellationToken,
     /// When the token that opened it was issued, in unix milliseconds.
     issued_ms: i64,
+}
+
+impl Session {
+    /// Why a closed session closed.
+    fn closing(&self) -> Status {
+        match self.ended.is_cancelled() {
+            true => revoked(),
+            false => expired(),
+        }
+    }
 }
 
 /// Holds a session open for as long as the call it belongs to runs.
@@ -90,6 +104,7 @@ struct Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
+        self.session.closed.cancel();
         let mut open = self.sessions.open.lock().unwrap();
         if let Some(list) = open.get_mut(&self.sandbox) {
             list.retain(|held| !Arc::ptr_eq(held, &self.session));
@@ -101,9 +116,24 @@ impl Drop for Held {
 }
 
 impl Sessions {
-    fn open(self: &Arc<Self>, sandbox: &str, issued_ms: i64) -> Held {
+    /// Opens a session for a token issued at `issued_ms` that expires at
+    /// `expires_ms`, which closes it then.
+    fn open(self: &Arc<Self>, sandbox: &str, issued_ms: i64, expires_ms: i64) -> Held {
+        let ended = CancellationToken::new();
+        let closed = ended.child_token();
+        let left = expires_ms
+            .saturating_sub(burrow_common::unix_now_ms())
+            .max(0) as u64;
+        let expiry = closed.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(left)) => expiry.cancel(),
+                _ = expiry.cancelled() => {}
+            }
+        });
         let session = Arc::new(Session {
-            ended: CancellationToken::new(),
+            ended,
+            closed,
             issued_ms,
         });
         self.open
@@ -205,6 +235,10 @@ pub(crate) fn revoked() -> Status {
     Status::unauthenticated("this access token was revoked")
 }
 
+fn expired() -> Status {
+    Status::unauthenticated("this access token expired")
+}
+
 pub struct AccessApi {
     pub api: Arc<NodeApi>,
     pub keys: SharedKeys,
@@ -246,7 +280,11 @@ impl AccessApi {
     /// sees the stamp or is already registered to be ended.
     async fn admit(&self, claims: &Claims, sandbox_id: &str, op: &str) -> Result<Held, Status> {
         permit(claims, sandbox_id, op)?;
-        let held = self.sessions.open(sandbox_id, claims.issued_ms());
+        let held = self.sessions.open(
+            sandbox_id,
+            claims.issued_ms(),
+            (claims.exp as i64).saturating_mul(1000),
+        );
         let record = self.api.sandboxes.get(sandbox_id).await?.record();
         if claims.issued_ms() <= record.access_revoked_at_ms {
             return Err(revoked());
@@ -381,18 +419,19 @@ fn permit(claims: &Claims, sandbox_id: &str, op: &str) -> Result<(), Status> {
     Ok(())
 }
 
-/// Passes `stream` on until its session is ended, then fails it.
+/// Passes `stream` on until its session is revoked or its token expires,
+/// then fails it.
 fn until_ended<T: Send + 'static>(
     stream: impl Stream<Item = Result<T, Status>> + Send + 'static,
     held: Held,
 ) -> impl Stream<Item = Result<T, Status>> + Send + 'static {
     async_stream::stream! {
-        let ended = held.session.ended.clone();
+        let closed = held.session.closed.clone();
         tokio::pin!(stream);
         loop {
             tokio::select! {
-                _ = ended.cancelled() => {
-                    yield Err(revoked());
+                _ = closed.cancelled() => {
+                    yield Err(held.session.closing());
                     break;
                 }
                 item = stream.next() => match item {
@@ -652,7 +691,7 @@ impl Access for AccessApi {
         let started = Instant::now();
         let settled = tokio::select! {
             settled = crate::display::settle(viewer, quiet, timeout) => settled,
-            _ = held.session.ended.cancelled() => return Err(revoked()),
+            _ = held.session.closed.cancelled() => return Err(held.session.closing()),
         }
         .map_err(|err| Status::unavailable(format!("{}'s display: {err}", req.sandbox_id)))?;
         if !settled.is_quiet {
@@ -693,8 +732,8 @@ impl Access for AccessApi {
         let steps = crate::input::plan(&action, size).map_err(Status::invalid_argument)?;
         // Spawned, so a caller that goes away leaves no key held down.
         tokio::spawn(async move {
-            let ended = held.session.ended.clone();
-            crate::input::run(&viewer, steps, &ended).await
+            let closed = held.session.closed.clone();
+            crate::input::run(&viewer, steps, &closed).await
         })
         .await
         .map_err(|err| Status::internal(err.to_string()))??;
@@ -725,7 +764,7 @@ impl Access for AccessApi {
             max_fps,
             bitrate: req.bitrate_kbps.saturating_mul(1000),
         };
-        let ended = held.session.ended.clone();
+        let ended = held.session.closed.clone();
         let (recording_id, path) = self
             .recordings
             .start(&self.api, &self.encoders, start, ended, held)
@@ -993,8 +1032,8 @@ mod tests {
     #[tokio::test]
     async fn ending_a_sandbox_s_sessions_fails_their_streams() {
         let sessions = Arc::new(Sessions::default());
-        let held = sessions.open("sbx_a", 1_000);
-        let other = sessions.open("sbx_b", 1_000);
+        let held = sessions.open("sbx_a", 1_000, i64::MAX);
+        let other = sessions.open("sbx_b", 1_000, i64::MAX);
         let pending = tokio_stream::pending::<Result<u32, Status>>();
         let mut stream = Box::pin(until_ended(pending, held));
         assert_eq!(sessions.end_revoked("sbx_a", 1_000), 1);
@@ -1004,10 +1043,28 @@ mod tests {
         assert!(!other.session.ended.is_cancelled());
     }
 
+    /// A stream opened with a token lasts no longer than the token.
+    #[tokio::test]
+    async fn a_stream_ends_when_its_token_expires() {
+        let sessions = Arc::new(Sessions::default());
+        let held = sessions.open("sbx_a", 1_000, burrow_common::unix_now_ms() + 100);
+        let pending = tokio_stream::pending::<Result<u32, Status>>();
+        let mut stream = Box::pin(until_ended(pending, held));
+        let item = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the stream outlived its token")
+            .unwrap();
+        let status = item.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        assert!(status.message().contains("expired"), "{status}");
+        assert!(stream.next().await.is_none());
+        assert!(sessions.open.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn a_finished_session_leaves_the_registry() {
         let sessions = Arc::new(Sessions::default());
-        drop(sessions.open("sbx_a", 1_000));
+        drop(sessions.open("sbx_a", 1_000, i64::MAX));
         assert_eq!(sessions.end_revoked("sbx_a", 1_000), 0);
     }
 
@@ -1016,8 +1073,8 @@ mod tests {
     #[tokio::test]
     async fn a_session_from_a_token_issued_after_the_revoke_is_kept() {
         let sessions = Arc::new(Sessions::default());
-        let before = sessions.open("sbx_a", 1_793_000_000_400);
-        let after = sessions.open("sbx_a", 1_793_000_000_600);
+        let before = sessions.open("sbx_a", 1_793_000_000_400, i64::MAX);
+        let after = sessions.open("sbx_a", 1_793_000_000_600, i64::MAX);
         assert_eq!(sessions.end_revoked("sbx_a", 1_793_000_000_500), 1);
         assert!(before.session.ended.is_cancelled());
         assert!(!after.session.ended.is_cancelled());
@@ -1029,9 +1086,9 @@ mod tests {
     #[tokio::test]
     async fn a_revoke_takes_every_command_its_tokens_drove() {
         let sessions = Arc::new(Sessions::default());
-        let old = sessions.open("sbx_a", 400);
-        let new = sessions.open("sbx_a", 600);
-        let elsewhere = sessions.open("sbx_b", 400);
+        let old = sessions.open("sbx_a", 400, i64::MAX);
+        let new = sessions.open("sbx_a", 600, i64::MAX);
+        let elsewhere = sessions.open("sbx_b", 400, i64::MAX);
         assert!(!sessions.own("sbx_a", "cmd_1", &old.session));
         assert!(!sessions.own("sbx_a", "cmd_2", &new.session));
         assert!(!sessions.own("sbx_a", "cmd_3", &new.session));
@@ -1049,7 +1106,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_noted_after_its_session_was_ended_is_killed() {
         let sessions = Arc::new(Sessions::default());
-        let held = sessions.open("sbx_a", 400);
+        let held = sessions.open("sbx_a", 400, i64::MAX);
         sessions.end_revoked("sbx_a", 500);
         assert!(sessions.take_revoked("sbx_a", 500).is_empty());
         assert!(sessions.own("sbx_a", "cmd_1", &held.session));
