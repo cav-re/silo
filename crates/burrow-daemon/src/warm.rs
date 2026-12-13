@@ -971,7 +971,9 @@ pub async fn clone_warm_disk(
     phases: &mut burrow_vmm::Phases,
 ) -> std::io::Result<()> {
     let warm = &snapshot.dir;
-    crate::rootdisk::clone(&warm.join(ROOT_DISK), &workdir.join(ROOT_DISK)).await?;
+    let disk = workdir.join(ROOT_DISK);
+    crate::rootdisk::clone_fresh(&warm.join(ROOT_DISK), &disk).await?;
+    crate::rootdisk::sync_behind(&disk);
     phases.mark("disk");
     // Best effort, and behind the create: a snapshot whose use went
     // unrecorded is only evicted a little sooner than it should be.
@@ -1086,6 +1088,7 @@ pub async fn build_warm_snapshot(
         &run_dir.join(ROOT_DISK),
         shape.disk_mib,
         guest_os == burrow_vmm::GuestOs::Linux,
+        true,
     )
     .await?;
     let lease = pool.warm_lease();

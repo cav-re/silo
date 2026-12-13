@@ -91,11 +91,14 @@ fn device_of(path: &Path) -> std::io::Result<u64> {
 /// Makes `dest` a copy of `source` that shares its blocks where the
 /// filesystem can, and a sparse copy where it cannot.
 pub fn clone_blocking(source: &Path, dest: &Path) -> std::io::Result<Made> {
-    clone_created(source, dest, 0o666)
+    clone_created(source, dest, 0o666, true)
 }
 
-/// [`clone_blocking`], creating `dest` with `mode` less the umask.
-fn clone_created(source: &Path, dest: &Path, mode: u32) -> std::io::Result<Made> {
+/// [`clone_blocking`], creating `dest` with `mode` less the umask. A copy
+/// is synced only when `is_synced`: a disk a crash discards along with its
+/// sandbox has nothing to keep, and the sync held creates for up to a second
+/// on a busy disk.
+fn clone_created(source: &Path, dest: &Path, mode: u32, is_synced: bool) -> std::io::Result<Made> {
     let _ = std::fs::remove_file(dest);
     let pair = (
         device_of(source)?,
@@ -132,7 +135,7 @@ fn clone_created(source: &Path, dest: &Path, mode: u32) -> std::io::Result<Made>
             Err(err) => return Err(err),
         }
     }
-    sparse_copy(source, dest, mode)?;
+    sparse_copy(source, dest, mode, is_synced)?;
     Ok(Made::Copy)
 }
 
@@ -141,6 +144,27 @@ pub async fn clone(source: &Path, dest: &Path) -> std::io::Result<Made> {
     tokio::task::spawn_blocking(move || clone_blocking(&source, &dest))
         .await
         .map_err(std::io::Error::other)?
+}
+
+/// [`clone`] for a sandbox's new disk, or a base for one, left unsynced:
+/// a sandbox's disk is synced by [`sync_behind`] while its guest boots, and
+/// a base is dropped by a node that restarts.
+pub async fn clone_fresh(source: &Path, dest: &Path) -> std::io::Result<Made> {
+    let (source, dest) = (source.to_path_buf(), dest.to_path_buf());
+    tokio::task::spawn_blocking(move || clone_created(&source, &dest, 0o666, false))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Syncs a sandbox's new disk behind its create, so a host that loses
+/// power just after finds the disk whole, and no create waits on it.
+pub fn sync_behind(disk: &Path) {
+    let disk = disk.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = burrow_vmm::beneath::open(&disk).and_then(|file| file.sync_all()) {
+            tracing::debug!(disk = %disk.display(), %err, "could not sync a new disk");
+        }
+    });
 }
 
 /// Gives `source` a second name at `dest`: a hard link, or where the two are
@@ -185,7 +209,7 @@ fn clone_owned(source: &Path, dest: &Path) -> std::io::Result<Made> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::symlink_metadata(source)?;
     let mode = burrow_vmm::plain_mode(source)?;
-    let made = clone_created(source, dest, 0o600)?;
+    let made = clone_created(source, dest, 0o600, true)?;
     burrow_vmm::beneath::own(dest, Some((meta.uid(), meta.gid())), mode)?;
     Ok(made)
 }
@@ -277,7 +301,7 @@ fn reflink(_source: &Path, _dest: &Path, _mode: u32) -> std::io::Result<()> {
 }
 
 /// Copies `source`'s data to a new `dest` of the same size, leaving holes.
-fn sparse_copy(source: &Path, dest: &Path, mode: u32) -> std::io::Result<()> {
+fn sparse_copy(source: &Path, dest: &Path, mode: u32, is_synced: bool) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let from = burrow_vmm::beneath::open(source)?;
     let to = std::fs::OpenOptions::new()
@@ -299,7 +323,10 @@ fn sparse_copy(source: &Path, dest: &Path, mode: u32) -> std::io::Result<()> {
             at += len as u64;
         }
     }
-    to.sync_all()
+    match is_synced {
+        true => to.sync_all(),
+        false => Ok(()),
+    }
 }
 
 /// The magic an Apple sparse image (ASIF), a macOS guest's disk, starts with.
@@ -329,6 +356,11 @@ pub fn provisioned_bytes(path: &Path) -> u64 {
 /// Grows a disk file to `mib`. Disks only grow: a smaller size is refused,
 /// since the filesystem on it already reaches past it.
 pub async fn grow(path: &Path, mib: u32) -> Result<bool, Status> {
+    extend(path, mib, true).await
+}
+
+/// [`grow`], syncing the new length only when `is_synced`.
+async fn extend(path: &Path, mib: u32, is_synced: bool) -> Result<bool, Status> {
     let wanted = u64::from(mib) * MIB;
     let file = burrow_vmm::beneath::open_rw(path)
         .map_err(|err| Status::internal(format!("opening {}: {err}", path.display())))?;
@@ -346,7 +378,10 @@ pub async fn grow(path: &Path, mib: u32) -> Result<bool, Status> {
         return Ok(false);
     }
     file.set_len(wanted)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| match is_synced {
+            true => file.sync_all(),
+            false => Ok(()),
+        })
         .map_err(|err| Status::internal(format!("growing {}: {err}", path.display())))?;
     Ok(true)
 }
@@ -394,9 +429,15 @@ pub async fn fill(path: &Path) {
 }
 
 /// Grows a disk no guest has booted yet to `mib` and, for an ext4 one,
-/// [`fill`]s its filesystem to it.
-pub async fn grow_filled(path: &Path, mib: u32, is_ext4: bool) -> Result<(), Status> {
-    if grow(path, mib).await? && is_ext4 {
+/// [`fill`]s its filesystem to it. The new length is synced only when
+/// `is_synced`, as for [`clone_fresh`].
+pub async fn grow_filled(
+    path: &Path,
+    mib: u32,
+    is_ext4: bool,
+    is_synced: bool,
+) -> Result<(), Status> {
+    if extend(path, mib, is_synced).await? && is_ext4 {
         fill(path).await;
     }
     Ok(())
@@ -855,7 +896,7 @@ impl Spares {
         });
         let (made_mib, refill) = match base {
             Some((made, base)) if is_clonable(&base, dir) => {
-                clone(&base, dest).await.map_err(io)?;
+                clone_fresh(&base, dest).await.map_err(io)?;
                 (Some(made.mib), None)
             }
             Some((made, base)) if tokio::fs::rename(&base, dest).await.is_ok() => {
@@ -863,7 +904,7 @@ impl Spares {
                 (Some(made.mib), Some(made))
             }
             _ => {
-                clone(&image, dest).await.map_err(io)?;
+                clone_fresh(&image, dest).await.map_err(io)?;
                 let made = BaseKey {
                     version,
                     mib: wanted.mib,
@@ -873,8 +914,9 @@ impl Spares {
             }
         };
         if made_mib != Some(wanted.mib) {
-            grow_filled(dest, wanted.mib, wanted.is_linux).await?;
+            grow_filled(dest, wanted.mib, wanted.is_linux, false).await?;
         }
+        sync_behind(dest);
         if let Some(made) = refill {
             self.refill(template.to_string(), made, image);
         }
@@ -901,7 +943,7 @@ impl Spares {
             let made = async {
                 tokio::fs::create_dir_all(&spares.dir).await?;
                 let temp = path.with_extension("tmp");
-                clone(&image, &temp).await?;
+                clone_fresh(&image, &temp).await?;
                 let mut made = made;
                 if made.is_agent_installed
                     && let Some(agent) = &spares.agent
@@ -910,7 +952,7 @@ impl Spares {
                     tracing::warn!(base = template, %err, "could not put the node's agent in a base disk");
                     made.is_agent_installed = false;
                 }
-                grow_filled(&temp, made.mib, true)
+                grow_filled(&temp, made.mib, true, false)
                     .await
                     .map_err(|err| std::io::Error::other(err.message().to_string()))?;
                 tokio::fs::rename(&temp, &path).await?;
@@ -1630,7 +1672,7 @@ mod tests {
         file.write_all_at(b"end", 4 * MIB + 14).unwrap();
         drop(file);
         let copy = dir.join("copy");
-        sparse_copy(&image, &copy, 0o600).unwrap();
+        sparse_copy(&image, &copy, 0o600, true).unwrap();
         assert_eq!(
             std::fs::read(&copy).unwrap(),
             std::fs::read(&image).unwrap()
