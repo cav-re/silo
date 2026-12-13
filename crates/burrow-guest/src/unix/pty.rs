@@ -37,12 +37,25 @@ pub struct Pty {
 pub fn open(rows: u32, cols: u32) -> io::Result<Pty> {
     let OpenptyResult { master, slave } = openpty(&winsize(rows, cols), None)
         .map_err(|err| io::Error::from_raw_os_error(err as i32))?;
+    // `openpty` leaves both ends inheritable, so every command spawned while
+    // this session runs would hold its terminal.
+    close_on_exec(&master)?;
+    close_on_exec(&slave)?;
     let duplicate = master.try_clone()?;
     Ok(Pty {
         reader: AsyncPipe::new(master)?,
         writer: AsyncPipe::new(duplicate)?,
         slave,
     })
+}
+
+fn close_on_exec(fd: &OwnedFd) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `fd` is open for the duration of the call.
+    if unsafe { nix::libc::fcntl(fd.as_raw_fd(), nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Hands the slave side to `uid`, as a login would.
@@ -71,4 +84,26 @@ pub fn resize(fd: RawFd, rows: u32, cols: u32) -> io::Result<()> {
     unsafe { set_winsize(fd, &size) }
         .map(|_| ())
         .map_err(|err| io::Error::from_raw_os_error(err as i32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn is_cloexec(fd: RawFd) -> bool {
+        // SAFETY: F_GETFD only reads the flags of an fd the caller holds open.
+        let flags = unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFD) };
+        flags >= 0 && flags & nix::libc::FD_CLOEXEC != 0
+    }
+
+    /// No command inherits another session's terminal: every end the agent
+    /// holds closes on exec.
+    #[tokio::test]
+    async fn every_end_of_a_pty_closes_on_exec() {
+        let pty = open(24, 80).unwrap();
+        assert!(is_cloexec(pty.reader.raw_fd()));
+        assert!(is_cloexec(pty.writer.raw_fd()));
+        assert!(is_cloexec(pty.slave.as_raw_fd()));
+    }
 }
