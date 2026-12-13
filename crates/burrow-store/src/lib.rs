@@ -592,6 +592,13 @@ type EventRaw = (
     String,
 );
 
+/// A node's events past a point, and the last of them. Each repeats the
+/// condition of the partial index `events_by_origin`, without which SQLite
+/// scans the whole journal for every node's tail.
+const NODE_EVENTS_AFTER: &str = "WHERE node_id=$1 AND node_id != '' AND node_seq > $2
+     ORDER BY node_seq LIMIT $3";
+const LAST_NODE_EVENT: &str = "SELECT MAX(node_seq) FROM events WHERE node_id=$1 AND node_id != ''";
+
 const EVENT_COLUMNS: &str = "seq, node_id, node_seq, at, sandbox_id, kind, state, detail,
     template, metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib, lessee";
 
@@ -984,10 +991,7 @@ impl Store {
         after_node_seq: u64,
         limit: usize,
     ) -> Result<Vec<EventRow>> {
-        let sql = format!(
-            "SELECT {EVENT_COLUMNS} FROM events WHERE node_id=$1 AND node_seq > $2
-             ORDER BY node_seq LIMIT $3"
-        );
+        let sql = format!("SELECT {EVENT_COLUMNS} FROM events {NODE_EVENTS_AFTER}");
         let rows: Vec<EventRaw> = on_pool!(self, pool => sqlx::query_as(AssertSqlSafe(&*sql))
             .bind(node_id)
             .bind(after_node_seq as i64)
@@ -1012,9 +1016,7 @@ impl Store {
     /// The highest `node_seq` copied from a node, so a tail resumes where the
     /// last one stopped.
     pub async fn last_event_seq_for_node(&self, node_id: &str) -> Result<u64> {
-        let last: (Option<i64>,) = on_pool!(self, pool => sqlx::query_as(
-            "SELECT MAX(node_seq) FROM events WHERE node_id=$1",
-        )
+        let last: (Option<i64>,) = on_pool!(self, pool => sqlx::query_as(LAST_NODE_EVENT)
         .bind(node_id)
         .fetch_one(pool)
         .await)?;
@@ -4661,6 +4663,30 @@ mod tests {
         );
         assert!(store.revoke_node_credential("n1").await.unwrap());
         assert!(!store.revoke_node_credential("n1").await.unwrap());
+    }
+
+    /// A node's events are found through their index, not by a scan.
+    #[tokio::test]
+    async fn node_events_are_read_through_their_index() {
+        let store = Store::open_in_memory().await.unwrap();
+        let Db::Sqlite(pool) = &store.db else {
+            unreachable!()
+        };
+        for sql in [
+            format!("SELECT seq FROM events {NODE_EVENTS_AFTER}"),
+            LAST_NODE_EVENT.to_string(),
+        ] {
+            let explain = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut query = sqlx::query_as(AssertSqlSafe(explain)).bind("n1");
+            if sql.contains("$2") {
+                query = query.bind(0_i64).bind(10_i64);
+            }
+            let plan: Vec<(i64, i64, i64, String)> = query.fetch_all(pool).await.unwrap();
+            assert!(
+                plan.iter().any(|row| row.3.contains("events_by_origin")),
+                "{sql}: {plan:?}"
+            );
+        }
     }
 
     /// A credential with no call key is deleted, and every other kept.
