@@ -11,6 +11,7 @@ from burrow.errors import BurrowError
 
 class Recorder:
     made = []
+    route_mode = "orchestrator"
 
     def __init__(self, *, timeout, **_):
         self.timeout = timeout

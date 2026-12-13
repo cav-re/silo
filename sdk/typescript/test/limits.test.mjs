@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 
+import { Burrow } from "../dist/client.js";
 import { MAX_FILE_CHUNK, MAX_MESSAGE_BYTES, Transport } from "../dist/transport.js";
 
 const proto = resolve(dirname(fileURLToPath(import.meta.url)), "../proto");
@@ -29,14 +30,24 @@ async function serve() {
     "grpc.max_send_message_length": MAX_MESSAGE_BYTES,
   });
   let endpoint;
+  const counts = { issued: 0 };
+  const grant = (sandboxId) => ({
+    endpoint,
+    token: "t",
+    sandboxId,
+    expiresAtUnixMs: Date.now() + 600_000,
+  });
   server.addService(pkg.Burrow.service, {
     Fs: fs,
-    IssueAccess: (call, callback) =>
+    IssueAccess: (call, callback) => {
+      counts.issued += 1;
+      callback(null, grant(call.request.sandboxId));
+    },
+    CreateSandbox: (call, callback) =>
       callback(null, {
-        endpoint,
-        token: "t",
-        sandboxId: call.request.sandboxId,
-        expiresAtUnixMs: Date.now() + 600_000,
+        id: "sbx_new",
+        state: "SANDBOX_STATE_RUNNING",
+        access: call.request.isAccessIssued ? grant("sbx_new") : null,
       }),
   });
   server.addService(pkg.Access.service, { Fs: fs });
@@ -46,8 +57,25 @@ async function serve() {
     ),
   );
   endpoint = `http://127.0.0.1:${port}`;
-  return { server, endpoint };
+  return { server, endpoint, counts };
 }
+
+test("a create brings the token its first call uses", async () => {
+  const { server, endpoint, counts } = await serve();
+  const burrow = new Burrow({ endpoint, route: "direct" });
+  try {
+    const sandbox = await burrow.sandboxes.create({ template: "t" });
+    const read = await burrow.transport.route(sandbox.id).unary("Fs", {
+      sandboxId: sandbox.id,
+      read: { handle: 1, position: 0, length: 4 },
+    });
+    assert.equal(read.data.length, 4);
+    assert.equal(counts.issued, 0);
+  } finally {
+    burrow.close();
+    server.forceShutdown();
+  }
+});
 
 for (const route of ["orchestrator", "direct"]) {
   test(`a full chunk is written and read in one call, ${route}`, async () => {

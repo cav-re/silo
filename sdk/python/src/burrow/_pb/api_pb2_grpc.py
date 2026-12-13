@@ -430,7 +430,7 @@ class BurrowStub:
         self.IssueAccess = channel.unary_unary(
                 '/burrow.api.v1.Burrow/IssueAccess',
                 request_serializer=api__pb2.IssueAccessRequest.SerializeToString,
-                response_deserializer=api__pb2.AccessGrant.FromString,
+                response_deserializer=common__pb2.AccessGrant.FromString,
                 _registered_method=True)
         self.RevokeAccess = channel.unary_unary(
                 '/burrow.api.v1.Burrow/RevokeAccess',
@@ -1475,7 +1475,7 @@ def add_BurrowServicer_to_server(servicer, server):
             'IssueAccess': grpc.unary_unary_rpc_method_handler(
                     servicer.IssueAccess,
                     request_deserializer=api__pb2.IssueAccessRequest.FromString,
-                    response_serializer=api__pb2.AccessGrant.SerializeToString,
+                    response_serializer=common__pb2.AccessGrant.SerializeToString,
             ),
             'RevokeAccess': grpc.unary_unary_rpc_method_handler(
                     servicer.RevokeAccess,
@@ -3642,7 +3642,7 @@ class Burrow:
             target,
             '/burrow.api.v1.Burrow/IssueAccess',
             api__pb2.IssueAccessRequest.SerializeToString,
-            api__pb2.AccessGrant.FromString,
+            common__pb2.AccessGrant.FromString,
             options,
             channel_credentials,
             insecure,

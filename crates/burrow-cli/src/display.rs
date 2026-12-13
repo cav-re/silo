@@ -76,11 +76,11 @@ struct Grants {
     client: Client,
     sandbox: String,
     op: &'static str,
-    current: Option<api::AccessGrant>,
+    current: Option<burrow_proto::common::v1::AccessGrant>,
 }
 
 impl Grants {
-    async fn get(&mut self) -> anyhow::Result<api::AccessGrant> {
+    async fn get(&mut self) -> anyhow::Result<burrow_proto::common::v1::AccessGrant> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -119,7 +119,11 @@ enum Wanted {
     H264,
 }
 
-async fn relay(socket: TcpStream, grant: api::AccessGrant, insecure: bool) -> anyhow::Result<()> {
+async fn relay(
+    socket: TcpStream,
+    grant: burrow_proto::common::v1::AccessGrant,
+    insecure: bool,
+) -> anyhow::Result<()> {
     socket.set_nodelay(true)?;
     let mut peek = [0u8; 4];
     let is_http = matches!(

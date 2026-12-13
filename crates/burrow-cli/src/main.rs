@@ -73,17 +73,37 @@ static INSECURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static RELAYED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 async fn route(client: &Client, sandbox: &str) -> anyhow::Result<Route> {
+    route_granted(client, sandbox, None).await
+}
+
+/// [`route`], on `grant` when a create returned one rather than on a token
+/// asked for now.
+async fn route_granted(
+    client: &Client,
+    sandbox: &str,
+    grant: Option<common::AccessGrant>,
+) -> anyhow::Result<Route> {
     if *RELAYED.get().unwrap_or(&false) {
         return Ok(Route {
             client: Passage::Relay(client.clone()),
             sandbox_id: sandbox.to_string(),
         });
     }
-    let (access, sandbox_id) = direct(client, sandbox, &[]).await?;
+    let (access, sandbox_id) = match grant {
+        Some(grant) => granted(grant).await?,
+        None => direct(client, sandbox, &[]).await?,
+    };
     Ok(Route {
         client: Passage::Direct(access),
         sandbox_id,
     })
+}
+
+/// A create that will exec asks for its sandbox's first token with it, one
+/// round trip fewer before the command runs.
+fn issuing_access(mut request: api::CreateSandboxRequest) -> api::CreateSandboxRequest {
+    request.is_access_issued = !*RELAYED.get().unwrap_or(&false);
+    request
 }
 
 /// A client of the node that holds `sandbox`, on a token for `ops`, and the
@@ -102,6 +122,12 @@ async fn direct(
         })
         .await?
         .into_inner();
+    granted(grant).await
+}
+
+/// A client of the node `grant` names, on its token, and the sandbox's id
+/// there.
+async fn granted(grant: common::AccessGrant) -> anyhow::Result<(AccessClient, String)> {
     let channel = connect(&grant.endpoint, *INSECURE.get().unwrap_or(&false)).await?;
     let access =
         api::access_client::AccessClient::with_interceptor(channel, BearerAuth(Some(grant.token)))
@@ -3034,10 +3060,12 @@ async fn main() -> anyhow::Result<()> {
             is_connecting: connect,
         } => {
             let publish = create.publish.clone();
-            let sandbox = client
-                .create_sandbox(create_request(create)?)
-                .await?
-                .into_inner();
+            let request = create_request(create)?;
+            let request = match connect {
+                true => issuing_access(request),
+                false => request,
+            };
+            let mut sandbox = client.create_sandbox(request).await?.into_inner();
             if sandbox.name.is_empty() {
                 println!("{}", sandbox.id);
             } else {
@@ -3052,7 +3080,8 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
             if connect {
-                let code = connect_shell(&client, &sandbox.id, None, Vec::new()).await?;
+                let grant = sandbox.access.take();
+                let code = connect_shell(&client, &sandbox.id, None, Vec::new(), grant).await?;
                 if code != 0 {
                     std::process::exit(exit_status(code));
                 }
@@ -3216,7 +3245,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Connect { id, user, cmd } => {
-            let code = connect_shell(&client, &id, user, cmd).await?;
+            let code = connect_shell(&client, &id, user, cmd, None).await?;
             if code != 0 {
                 std::process::exit(exit_status(code));
             }
@@ -4811,6 +4840,7 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
         template,
         snapshot: snapshot.unwrap_or_default(),
         is_memory_required,
+        is_access_issued: false,
         policy: Some(common::Policy {
             resources: Some(common::ResourcePolicy {
                 // 0 means "the server's default", which is what lets a create
@@ -4994,6 +5024,7 @@ async fn run_in_sandbox(
     cmd: Vec<String>,
 ) -> anyhow::Result<i32> {
     let publish = create.publish.clone();
+    let mut grant = None;
     let id = match create.name.clone() {
         // A name makes this get-or-create: the same command is both the first
         // run and every run after it. Ids cannot serve here, because nothing
@@ -5028,10 +5059,11 @@ async fn run_in_sandbox(
                     sandbox.id
                 }
                 Err(status) if status.code() == tonic::Code::NotFound => {
-                    let sandbox = client
-                        .create_sandbox(create_request(create)?)
+                    let mut sandbox = client
+                        .create_sandbox(issuing_access(create_request(create)?))
                         .await?
                         .into_inner();
+                    grant = sandbox.access.take();
                     // stderr, so piping the command's output stays clean.
                     eprintln!("sandbox {}", sandbox.id);
                     warn_memory_discarded(&sandbox);
@@ -5042,10 +5074,11 @@ async fn run_in_sandbox(
             }
         }
         None => {
-            let sandbox = client
-                .create_sandbox(create_request(create)?)
+            let mut sandbox = client
+                .create_sandbox(issuing_access(create_request(create)?))
                 .await?
                 .into_inner();
+            grant = sandbox.access.take();
             // stderr, so piping the command's output stays clean.
             eprintln!("sandbox {}", sandbox.id);
             warn_memory_discarded(&sandbox);
@@ -5060,7 +5093,7 @@ async fn run_in_sandbox(
 
     // Detached: the command is started and left running, so there is no exit
     // status to wait for and nothing to clean up afterwards.
-    let mut node = route(client, &id).await?;
+    let mut node = route_granted(client, &id, grant).await?;
     if detach {
         let command_id = start_detached(&mut node.client, &node.sandbox_id, &exec, cmd).await?;
         eprintln!("command {command_id}");
@@ -5107,6 +5140,7 @@ async fn connect_shell(
     id: &str,
     user: Option<String>,
     cmd: Vec<String>,
+    grant: Option<common::AccessGrant>,
 ) -> anyhow::Result<i32> {
     // An interactive shell reading a pipe waits for input its own line editor
     // will never see the end of. Say so instead of hanging.
@@ -5126,7 +5160,7 @@ async fn connect_shell(
         log_max_size: None,
         log_max_files: 1,
     };
-    let mut node = route(client, id).await?;
+    let mut node = route_granted(client, id, grant).await?;
     run_exec(&mut node.client, &node.sandbox_id, &flags, cmd).await
 }
 

@@ -7,7 +7,7 @@ from concurrent import futures
 import grpc
 import pytest
 
-from burrow._pb import api_pb2, api_pb2_grpc
+from burrow._pb import api_pb2, api_pb2_grpc, common_pb2
 from burrow._transport import MAX_FILE_CHUNK, MAX_MESSAGE_BYTES, Transport
 from burrow.errors import BurrowError
 
@@ -22,17 +22,28 @@ def _fs(request, context):
 class _Orchestrator(api_pb2_grpc.BurrowServicer):
     def __init__(self, endpoint):
         self.endpoint = endpoint
+        self.issued = 0
 
     def Fs(self, request, context):
         return _fs(request, context)
 
-    def IssueAccess(self, request, context):
-        return api_pb2.AccessGrant(
+    def _grant(self, sandbox_id):
+        return common_pb2.AccessGrant(
             endpoint=self.endpoint,
             token="t",
-            sandbox_id=request.sandbox_id,
+            sandbox_id=sandbox_id,
             expires_at_unix_ms=int(time.time() * 1000) + 600_000,
         )
+
+    def IssueAccess(self, request, context):
+        self.issued += 1
+        return self._grant(request.sandbox_id)
+
+    def CreateSandbox(self, request, context):
+        sandbox = common_pb2.Sandbox(id="sbx_new", state=common_pb2.SANDBOX_STATE_RUNNING)
+        if request.is_access_issued:
+            sandbox.access.CopyFrom(self._grant(sandbox.id))
+        return sandbox
 
 
 class _Node(api_pb2_grpc.AccessServicer):
@@ -51,11 +62,16 @@ def endpoint():
     )
     port = server.add_insecure_port("127.0.0.1:0")
     endpoint = f"http://127.0.0.1:{port}"
-    api_pb2_grpc.add_BurrowServicer_to_server(_Orchestrator(endpoint), server)
+    orchestrator = _Orchestrator(endpoint)
+    api_pb2_grpc.add_BurrowServicer_to_server(orchestrator, server)
     api_pb2_grpc.add_AccessServicer_to_server(_Node(), server)
     server.start()
+    _ORCHESTRATORS[endpoint] = orchestrator
     yield endpoint
     server.stop(None)
+
+
+_ORCHESTRATORS = {}
 
 
 @pytest.mark.parametrize("route", ["orchestrator", "direct"])
@@ -97,3 +113,19 @@ def test_a_message_past_the_limit_is_refused(endpoint):
         assert err.value.code == "resource_exhausted"
     finally:
         transport.close()
+
+
+def test_a_create_brings_the_token_its_first_call_uses(endpoint):
+    from burrow import Burrow
+
+    burrow = Burrow(endpoint=endpoint, route="direct")
+    try:
+        sandbox = burrow.sandboxes.create(template="t")
+        read = burrow._transport.route(sandbox.id).unary(
+            "Fs",
+            api_pb2.FsRequest(sandbox_id=sandbox.id, read=api_pb2.FsRead(handle=1, length=4)),
+        )
+        assert read.data == b"\1" * 4
+        assert _ORCHESTRATORS[endpoint].issued == 0
+    finally:
+        burrow.close()

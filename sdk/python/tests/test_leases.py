@@ -8,6 +8,8 @@ from burrow._transport import _DEFAULT
 class _Recorded:
     """Answers every call with `responses[method]` and keeps the requests."""
 
+    route_mode = "orchestrator"
+
     def __init__(self, responses):
         self.responses = responses
         self.requests = {}

@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 import grpc
 
-from ._pb import api_pb2, api_pb2_grpc
+from ._pb import api_pb2, api_pb2_grpc, common_pb2
 from .errors import BurrowError
 
 # Sentinel distinguishing "use the transport default" from "no deadline at
@@ -234,9 +234,9 @@ class Direct:
         self.sandbox_id = sandbox_id
         self._ops = ops
         self._lock = threading.Lock()
-        self._grant: Optional[api_pb2.AccessGrant] = None
+        self._grant: Optional[common_pb2.AccessGrant] = None
 
-    def _current(self, renew: bool = False) -> api_pb2.AccessGrant:
+    def _current(self, renew: bool = False) -> common_pb2.AccessGrant:
         with self._lock:
             grant = self._grant
             if (
@@ -251,7 +251,12 @@ class Direct:
                 self._grant = grant
             return grant
 
-    def _stub(self, grant: api_pb2.AccessGrant) -> Any:
+    def seed(self, grant: common_pb2.AccessGrant) -> None:
+        """Takes a token issued with the sandbox's create, for the first calls."""
+        with self._lock:
+            self._grant = grant
+
+    def _stub(self, grant: common_pb2.AccessGrant) -> Any:
         return api_pb2_grpc.AccessStub(self._transport._node_channel(grant.endpoint))
 
     def _invoke(self, method: str, request: Any, timeout: Any) -> Any:

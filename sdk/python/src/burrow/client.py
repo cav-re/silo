@@ -184,7 +184,12 @@ class Sandboxes:
         if display_resolution:
             request.display_resolution.width, request.display_resolution.height = display_resolution
         request.policy.is_console_verbose = verbose_console
+        # The first token comes with the sandbox, so a first exec makes no
+        # call of its own for one.
+        request.is_access_issued = self._transport.route_mode == "direct"
         raw = self._transport.unary("CreateSandbox", request, timeout)
+        if raw.HasField("access"):
+            self._transport.direct(raw.id).seed(raw.access)
         sandbox = Sandbox(self._transport.retain(), _to_sandbox_info(raw), True, auto_resume, env)
         sandbox._on_resume = on_resume
         return sandbox

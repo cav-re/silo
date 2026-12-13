@@ -1490,6 +1490,81 @@ impl ApiService {
         Ok(node_id)
     }
 
+    /// A token for `id`'s Access service on `node_id`, for `ops` (the
+    /// default ones when empty), run as `user`, lasting `ttl_secs` (the
+    /// default when 0).
+    fn grant_access(
+        &self,
+        id: &str,
+        node_id: &str,
+        ops: Vec<String>,
+        user: String,
+        ttl_secs: u32,
+    ) -> Result<common::AccessGrant, Status> {
+        use burrow_common::access;
+
+        let signer = self.0.access.as_ref().ok_or_else(|| {
+            Status::failed_precondition("this orchestrator has no key to sign access tokens with")
+        })?;
+        let endpoint = self
+            .0
+            .nodes
+            .info(node_id)
+            .map(|info| info.access_endpoint)
+            .unwrap_or_default();
+        if endpoint.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "node {node_id} serves no Access endpoint; exec and files for {id} go \
+                 through the orchestrator"
+            )));
+        }
+        let mut ops = if ops.is_empty() {
+            access::DEFAULT_OPS.map(String::from).to_vec()
+        } else {
+            ops
+        };
+        ops.sort();
+        ops.dedup();
+        if let Some(unknown) = ops
+            .iter()
+            .find(|op| !access::ALL_OPS.contains(&op.as_str()))
+        {
+            return Err(Status::invalid_argument(format!(
+                "unknown access op {unknown:?}; expected one of {}",
+                access::ALL_OPS.join(", ")
+            )));
+        }
+        let ttl_secs = match ttl_secs {
+            0 => access::DEFAULT_TTL_SECS,
+            secs if secs > access::MAX_TTL_SECS => {
+                return Err(Status::invalid_argument(format!(
+                    "ttl_secs is at most {}",
+                    access::MAX_TTL_SECS
+                )));
+            }
+            secs => secs,
+        };
+        let claims = access::Claims::new(node_id, id, ops, user, ttl_secs);
+        let token = signer
+            .sign(&claims)
+            .map_err(|err| Status::internal(err.to_string()))?;
+        tracing::info!(
+            sandbox = id,
+            node = node_id,
+            ops = ?claims.ops,
+            ttl_secs,
+            jti = claims.jti,
+            "issued an access token"
+        );
+        Ok(common::AccessGrant {
+            endpoint,
+            token,
+            node_id: node_id.to_string(),
+            sandbox_id: claims.sub,
+            expires_at_unix_ms: claims.exp as i64 * 1000,
+        })
+    }
+
     /// The node holding `sandbox_id` now.
     async fn placed_on(&self, sandbox_id: &str) -> Result<String, Status> {
         let node_id = self.holder(sandbox_id).await?;
@@ -3011,6 +3086,7 @@ impl Burrow for ApiService {
         let metadata = req.metadata().clone();
         let req = req.into_inner();
         validate_request_id(&req.request_id)?;
+        let is_access_issued = req.is_access_issued;
         // On a task of its own, so a caller that gives up does not leave a
         // sandbox built on its node and missing from the registry.
         let api = self.clone();
@@ -3018,10 +3094,21 @@ impl Burrow for ApiService {
         tokio::spawn(
             async move { api.create_once(metadata, req, reply, phases).await }.in_current_span(),
         );
-        created
+        let mut sandbox = created
             .await
-            .map_err(|err| Status::internal(format!("the create did not finish: {err}")))?
-            .map(Response::new)
+            .map_err(|err| Status::internal(format!("the create did not finish: {err}")))??;
+        // A caller about to exec is spared asking for a token: one less
+        // round trip before its first command. A node with no Access
+        // endpoint leaves it to the orchestrator's relay instead.
+        if is_access_issued && !sandbox.node_id.is_empty() {
+            sandbox.access = self
+                .grant_access(&sandbox.id, &sandbox.node_id, Vec::new(), String::new(), 0)
+                .inspect_err(|err| {
+                    tracing::debug!(sandbox = sandbox.id, %err, "no access token with the create")
+                })
+                .ok();
+        }
+        Ok(Response::new(sandbox))
     }
 
     async fn get_sandbox(
@@ -4949,72 +5036,12 @@ impl Burrow for ApiService {
     async fn issue_access(
         &self,
         req: Request<api::IssueAccessRequest>,
-    ) -> Result<Response<api::AccessGrant>, Status> {
-        use burrow_common::access;
-
+    ) -> Result<Response<common::AccessGrant>, Status> {
         let req = req.into_inner();
-        let signer = self.0.access.as_ref().ok_or_else(|| {
-            Status::failed_precondition("this orchestrator has no key to sign access tokens with")
-        })?;
         let id = self.resolve(&req.sandbox_id).await;
         let node_id = self.placed_on(&id).await?;
-        let endpoint = self
-            .0
-            .nodes
-            .info(&node_id)
-            .map(|info| info.access_endpoint)
-            .unwrap_or_default();
-        if endpoint.is_empty() {
-            return Err(Status::failed_precondition(format!(
-                "node {node_id} serves no Access endpoint; exec and files for {id} go \
-                 through the orchestrator"
-            )));
-        }
-        let mut ops = if req.ops.is_empty() {
-            access::DEFAULT_OPS.map(String::from).to_vec()
-        } else {
-            req.ops
-        };
-        ops.sort();
-        ops.dedup();
-        if let Some(unknown) = ops
-            .iter()
-            .find(|op| !access::ALL_OPS.contains(&op.as_str()))
-        {
-            return Err(Status::invalid_argument(format!(
-                "unknown access op {unknown:?}; expected one of {}",
-                access::ALL_OPS.join(", ")
-            )));
-        }
-        let ttl_secs = match req.ttl_secs {
-            0 => access::DEFAULT_TTL_SECS,
-            secs if secs > access::MAX_TTL_SECS => {
-                return Err(Status::invalid_argument(format!(
-                    "ttl_secs is at most {}",
-                    access::MAX_TTL_SECS
-                )));
-            }
-            secs => secs,
-        };
-        let claims = access::Claims::new(&node_id, &id, ops, req.user, ttl_secs);
-        let token = signer
-            .sign(&claims)
-            .map_err(|err| Status::internal(err.to_string()))?;
-        tracing::info!(
-            sandbox = id,
-            node = node_id,
-            ops = ?claims.ops,
-            ttl_secs,
-            jti = claims.jti,
-            "issued an access token"
-        );
-        Ok(Response::new(api::AccessGrant {
-            endpoint,
-            token,
-            node_id,
-            sandbox_id: claims.sub,
-            expires_at_unix_ms: claims.exp as i64 * 1000,
-        }))
+        self.grant_access(&id, &node_id, req.ops, req.user, req.ttl_secs)
+            .map(Response::new)
     }
 
     async fn revoke_access(

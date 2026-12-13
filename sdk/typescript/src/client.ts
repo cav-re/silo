@@ -84,12 +84,17 @@ export class Sandboxes {
 
   /** Creates a sandbox and waits for it to be ready to accept commands. */
   async create(options: CreateOptions = {}): Promise<Sandbox> {
+    const request = Sandbox.createRequest(options);
+    // The first token comes with the sandbox, so a first exec makes no call
+    // of its own for one.
+    request.isAccessIssued = !this.transport.isRelayed;
     const raw = await this.transport.unary<any, any>(
       "CreateSandbox",
-      Sandbox.createRequest(options),
+      request,
       options.timeoutMs ?? 120_000,
       options.signal,
     );
+    if (raw.access?.token) this.transport.direct(raw.id).seed(raw.access);
     return new Sandbox(this.transport.retain(), toSandboxInfo(raw), options);
   }
 

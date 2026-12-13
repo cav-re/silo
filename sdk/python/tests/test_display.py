@@ -3,7 +3,7 @@
 import pytest
 
 from burrow import DisplayAccess
-from burrow._pb import api_pb2
+from burrow._pb import api_pb2, common_pb2
 
 
 def answering(transport, response):
@@ -20,7 +20,7 @@ def answering(transport, response):
 def test_a_display_token_names_its_one_op_and_comes_back_with_its_endpoint(transport, sandbox):
     calls = answering(
         transport,
-        api_pb2.AccessGrant(
+        common_pb2.AccessGrant(
             endpoint="https://node-a:7073",
             token="t",
             node_id="node_a",

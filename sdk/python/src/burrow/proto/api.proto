@@ -187,7 +187,7 @@ service Burrow {
   // A token for one sandbox's Access service on the node that holds it, so
   // exec, attach and file traffic can go there directly rather than through
   // this service.
-  rpc IssueAccess(IssueAccessRequest) returns (AccessGrant);
+  rpc IssueAccess(IssueAccessRequest) returns (burrow.common.v1.AccessGrant);
   // Invalidates every Access token issued for a sandbox so far and ends the
   // direct sessions they opened, killing the commands those started. Tokens
   // issued afterwards work as before.
@@ -458,19 +458,6 @@ message IssueAccessRequest {
   string user = 3;
   // 0 selects the default of 300; at most 3600.
   uint32 ttl_secs = 4;
-}
-
-message AccessGrant {
-  // Where the Access service is, e.g. "https://node-a.example.com:7073".
-  string endpoint = 1;
-  // Bearer token for that endpoint, a JWT signed by the orchestrator.
-  string token = 2;
-  string node_id = 4;
-  // The sandbox's id, which requests to the endpoint have to carry: the node
-  // matches it against the token and does not resolve names.
-  string sandbox_id = 5;
-  // Unix milliseconds after which the node refuses the token.
-  int64 expires_at_unix_ms = 6;
 }
 
 message RevokeAccessResponse {
@@ -1661,6 +1648,11 @@ message CreateSandboxRequest {
   // why, when the snapshot's memory cannot be restored, rather than booting
   // its disk cold. Placement then considers only nodes that can restore it.
   bool is_memory_required = 16;
+  // Returns a token for the new sandbox's Access service in the response's
+  // `access`, as IssueAccess issues one with no ops, user or ttl named, so a
+  // first exec need not ask for one. None is returned where the node serves
+  // no Access endpoint.
+  bool is_access_issued = 17;
 }
 
 message ActivationRequest {

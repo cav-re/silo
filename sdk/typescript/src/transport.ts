@@ -132,7 +132,8 @@ export class Transport {
    */
   readonly host: string;
   private readonly apiKey?: string;
-  private readonly isRelayed: boolean;
+  /** Whether exec, attach and file calls go through the orchestrator. */
+  readonly isRelayed: boolean;
   /** Handles sharing this connection; the channel outlives the first release. */
   private refs = 1;
 
@@ -434,6 +435,11 @@ export class Direct {
       });
     this.grant = issued;
     return issued;
+  }
+
+  /** @internal Takes a token issued with the sandbox's create, for the first calls. */
+  seed(grant: Grant): void {
+    this.grant = Promise.resolve(grant);
   }
 
   private target(grant: Grant): { client: AnyClient; metadata: grpc.Metadata } {

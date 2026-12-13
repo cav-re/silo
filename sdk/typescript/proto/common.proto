@@ -721,6 +721,10 @@ message Sandbox {
   bool is_memory_discarded = 58;
   // Why the memory could not be restored, when `is_memory_discarded`.
   string memory_discarded_reason = 59;
+  // A token for its Access service, issued with a create that set
+  // `is_access_issued`, in that create's response only: never stored,
+  // listed or sent again.
+  AccessGrant access = 60;
 }
 
 // A display's resolution in pixels, from 640x480 to 3840x2160.
@@ -746,6 +750,19 @@ message WindowsActivation {
   string status = 4;
   // Unix milliseconds of the last attempt, made at create and at every boot.
   int64 checked_at_unix_ms = 5;
+}
+
+message AccessGrant {
+  // Where the Access service is, e.g. "https://node-a.example.com:7073".
+  string endpoint = 1;
+  // Bearer token for that endpoint, a JWT signed by the orchestrator.
+  string token = 2;
+  string node_id = 4;
+  // The sandbox's id, which requests to the endpoint have to carry: the node
+  // matches it against the token and does not resolve names.
+  string sandbox_id = 5;
+  // Unix milliseconds after which the node refuses the token.
+  int64 expires_at_unix_ms = 6;
 }
 
 message RemoteDesktopCredential {
