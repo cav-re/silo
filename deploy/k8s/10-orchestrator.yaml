@@ -9,8 +9,9 @@
 # another replica within seconds of the holder dying. Nodes and clients use
 # the Service; a replica going away costs at most the calls in flight on it.
 #
-# Requires the burrow-tokens secret with a database-url key and the
-# burrow-keys secret; see 00-namespace.yaml. Postgres itself is yours to
+# Requires the burrow-tokens secret with a database-url key, the burrow-keys
+# secret and the burrow-orchestrator-tls secret; see 00-namespace.yaml and
+# README.md. Postgres itself is yours to
 # run: a managed instance, or 05-postgres.yaml with CloudNativePG.
 apiVersion: v1
 kind: Service
@@ -72,6 +73,17 @@ spec:
           args:
             - --listen
             - 0.0.0.0:7070
+            # TLS on the API and the node registry, which carry the api key
+            # and node credentials: the orchestrator refuses to serve them in
+            # plaintext on any address but loopback. The certificate is also
+            # the client certificate presented to nodes, and the fleet CA is
+            # what each node's certificate is checked against.
+            - --tls-cert
+            - /etc/burrow-tls/tls.crt
+            - --tls-key
+            - /etc/burrow-tls/tls.key
+            - --node-tls-ca
+            - /etc/burrow-tls/ca.crt
             # /livez and /readyz for the kubelet, on the pod's address. They
             # answer with check names and failure reasons only, no data.
             - --health-listen
@@ -189,6 +201,9 @@ spec:
             - name: keys
               mountPath: /etc/burrow
               readOnly: true
+            - name: tls
+              mountPath: /etc/burrow-tls
+              readOnly: true
             # --data-dir; with Postgres nothing durable is written here.
             - name: data
               mountPath: /var/lib/burrow
@@ -198,6 +213,12 @@ spec:
         - name: keys
           secret:
             secretName: burrow-keys
+            defaultMode: 0440
+        # tls.crt and tls.key, issued by the fleet CA, and ca.crt, the fleet
+        # CA itself; see README.md.
+        - name: tls
+          secret:
+            secretName: burrow-orchestrator-tls
             defaultMode: 0440
         - name: data
           emptyDir: {}

@@ -90,6 +90,42 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     difference == 0
 }
 
+/// Whether a host names this machine, where plaintext has no network to cross.
+pub fn is_loopback_host(host: &str) -> bool {
+    // A URL's v6 literal keeps its brackets; the address inside is what parses.
+    let host = host.strip_prefix('[').unwrap_or(host);
+    let host = host.strip_suffix(']').unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback())
+}
+
+/// Whether plaintext to `endpoint` stays on this machine: a Unix socket, or
+/// a URL or `host:port` whose host is loopback.
+pub fn stays_on_host(endpoint: &str) -> bool {
+    if endpoint.starts_with("unix:") {
+        return true;
+    }
+    endpoint
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| uri.host().map(is_loopback_host))
+        .unwrap_or(false)
+}
+
+/// Refuses plaintext to a peer off this machine unless `is_allowed`, the
+/// operator's `--insecure-plaintext`: that channel carries credentials.
+pub fn check_plaintext(what: &str, endpoint: &str, is_allowed: bool) -> Result<(), String> {
+    if is_allowed || endpoint.starts_with("https://") || stays_on_host(endpoint) {
+        return Ok(());
+    }
+    Err(format!(
+        "{what} {endpoint} is plaintext and off this machine, and it carries credentials: \
+         use TLS, or pass --insecure-plaintext if the network is trusted"
+    ))
+}
+
 /// Loads tokens from a value or a file.
 ///
 /// A path is preferred in production: a token on a command line is visible in
@@ -186,6 +222,30 @@ mod tests {
             load_tokens(None, Some(&file)).unwrap(),
             ["old".to_string(), "new".to_string()]
         );
+    }
+
+    #[test]
+    fn plaintext_is_refused_off_this_machine() {
+        for local in [
+            "http://127.0.0.1:7070",
+            "http://localhost:7070",
+            "http://[::1]:7070",
+            "127.0.0.1:7071",
+            "unix:/run/burrow.sock",
+        ] {
+            assert!(check_plaintext("x", local, false).is_ok(), "{local}");
+        }
+        for remote in [
+            "http://orchestrator:7070",
+            "http://10.0.0.5:7070",
+            "10.0.0.5:7071",
+            "0.0.0.0:7071",
+            "orchestrator:7070",
+        ] {
+            assert!(check_plaintext("x", remote, false).is_err(), "{remote}");
+            assert!(check_plaintext("x", remote, true).is_ok(), "{remote}");
+        }
+        assert!(check_plaintext("x", "https://orchestrator:7070", false).is_ok());
     }
 
     #[test]

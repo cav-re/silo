@@ -89,6 +89,11 @@ struct Args {
     /// orchestrator dials every node over TLS and checks it against this CA.
     #[arg(long, env = "BURROW_NODE_TLS_CA")]
     node_tls_ca: Option<std::path::PathBuf>,
+    /// Allow plaintext off this machine: a non-loopback --listen without
+    /// --tls-cert, and nodes dialled without --node-tls-ca. Both carry
+    /// credentials, so this is only for a network that is trusted end to end.
+    #[arg(long = "insecure-plaintext", env = "BURROW_INSECURE_PLAINTEXT")]
+    is_insecure_plaintext_allowed: bool,
     /// Refuse registrations that present the join token, so only nodes
     /// holding their own credential register. A revoked node then stays out.
     /// Every replica needs the same setting.
@@ -308,6 +313,8 @@ pub struct OrchestratorState {
     pub node_keys: Arc<nodeauth::NodeKeys>,
     /// Who may register with the join token rather than a node credential.
     pub node_join: nodeauth::Join,
+    /// Whether nodes off this machine may be dialled in plaintext.
+    pub is_node_plaintext_allowed: bool,
     /// How long a node may go unheard before it must stop resuming durable
     /// sandboxes on its own say. 0 when nodes are never written off.
     pub sandbox_lease_secs: u32,
@@ -394,6 +401,14 @@ impl NodeRegistry for NodeRegistryService {
             .ok_or_else(|| Status::invalid_argument("missing node info"))?;
         if info.address.is_empty() {
             return Err(Status::invalid_argument("node address is required"));
+        }
+        if api::NODE_TLS.get().is_none() {
+            burrow_common::auth::check_plaintext(
+                "node address",
+                &info.address,
+                self.0.is_node_plaintext_allowed,
+            )
+            .map_err(|err| Status::failed_precondition(format!("{err} (--node-tls-ca)")))?;
         }
         // Labels are rendered into operator output and into placement errors,
         // so they are bounded at the door like any other caller-supplied map.
@@ -1492,6 +1507,12 @@ fn configure_tls(args: &Args) -> anyhow::Result<Option<tonic::transport::ServerT
         let _ = api::NODE_TLS.set(tls);
     }
     let Some(identity) = identity else {
+        burrow_common::auth::check_plaintext(
+            "--listen",
+            &args.listen.to_string(),
+            args.is_insecure_plaintext_allowed,
+        )
+        .map_err(anyhow::Error::msg)?;
         tracing::warn!(
             "the API and node registry are PLAINTEXT: anyone on the path can read the api key, \
              node credentials and the traffic they carry. Set --tls-cert and --tls-key outside \
@@ -1778,6 +1799,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             token: node_auth,
             is_disabled: args.is_node_join_disabled,
         },
+        is_node_plaintext_allowed: args.is_insecure_plaintext_allowed,
         sandbox_lease_secs,
         ips: api::ips::IpConfig {
             operator_tokens,
@@ -2243,6 +2265,19 @@ mod tests {
         assert_eq!(
             registry.register(req).await.unwrap_err().code(),
             tonic::Code::PermissionDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_off_this_machine_is_not_dialled_in_plaintext() {
+        let mut state = crate::api::tests::state(sandboxes::SandboxRegistry::in_memory().await);
+        state.is_node_plaintext_allowed = false;
+        let store = Arc::clone(state.sandboxes.store());
+        let registry = NodeRegistryService(Arc::new(state));
+        let req = nodeauth::as_node(&store, "n1", info("n1")).await;
+        assert_eq!(
+            registry.register(req).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
         );
     }
 

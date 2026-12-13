@@ -46,6 +46,12 @@ pub struct ServeArgs {
     /// CA, PEM, that an https:// --orchestrator's certificate must chain to.
     #[arg(long, env = "BURROWD_ORCHESTRATOR_CA")]
     pub orchestrator_ca: Option<PathBuf>,
+    /// Allow plaintext off this machine: an http:// --orchestrator that is
+    /// not loopback, and a non-loopback --listen or --access-listen without
+    /// a certificate. All three carry credentials, so this is only for a
+    /// network that is trusted end to end.
+    #[arg(long = "insecure-plaintext", env = "BURROWD_INSECURE_PLAINTEXT")]
+    pub is_insecure_plaintext_allowed: bool,
     /// Stable node id; keep this fixed per machine so re-registration
     /// preserves identity. Empty = orchestrator assigns one.
     #[arg(long, default_value = "", env = "BURROWD_NODE_ID")]
@@ -613,8 +619,9 @@ pub struct ServeArgs {
     /// Where the Access service listens: exec, attach and files for this
     /// node's sandboxes, called by clients directly with a token from the
     /// orchestrator's IssueAccess. It is the only way that traffic reaches a
-    /// sandbox, so clients have to be able to reach it.
-    #[arg(long, default_value = "0.0.0.0:7073", env = "BURROWD_ACCESS_LISTEN")]
+    /// sandbox, so clients have to be able to reach it. Any address beyond
+    /// loopback needs --access-tls-cert, or --insecure-plaintext.
+    #[arg(long, default_value = "127.0.0.1:7073", env = "BURROWD_ACCESS_LISTEN")]
     pub access_listen: std::net::SocketAddr,
     /// The H.264 encoder helper that streams displays to browsers. Defaults
     /// to `burrow-h264` beside burrowd.
@@ -2061,6 +2068,23 @@ fn tls_identity(args: &ServeArgs) -> anyhow::Result<Option<tonic::transport::Ide
 }
 
 /// TLS for the node gRPC API, and for its calls to the orchestrator.
+/// Refuses a channel that would carry credentials in plaintext beyond this
+/// machine, unless --insecure-plaintext says the network is trusted.
+fn refuse_plaintext(args: &ServeArgs) -> anyhow::Result<()> {
+    let check = |what: &str, endpoint: &str| {
+        burrow_common::auth::check_plaintext(what, endpoint, args.is_insecure_plaintext_allowed)
+            .map_err(anyhow::Error::msg)
+    };
+    check("--orchestrator", &args.orchestrator)?;
+    if args.tls_cert.is_none() {
+        check("--listen", &args.listen.to_string())?;
+    }
+    if args.access_tls_cert.is_none() {
+        check("--access-listen", &args.access_listen.to_string())?;
+    }
+    Ok(())
+}
+
 fn configure_tls(args: &ServeArgs) -> anyhow::Result<Option<tonic::transport::ServerTlsConfig>> {
     let identity = tls_identity(args)?;
     let is_https = args.orchestrator.starts_with("https://");
@@ -2235,6 +2259,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     crate::guestconn::set_trim_interval(args.guest_trim_interval_secs);
     // Before anything is opened: a malformed label is a startup error, not a
     // node that comes up unplaceable.
+    refuse_plaintext(&args)?;
     let node_tls = configure_tls(&args)?;
     let mut node_info = local_node_info(&args)?;
     let credentials =
@@ -3388,6 +3413,50 @@ mod tests {
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "directory is {mode:o}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_off_this_machine_needs_the_insecure_flag() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["burrowd"];
+            argv.extend_from_slice(extra);
+            <Cli as clap::Parser>::parse_from(argv).serve
+        };
+        assert!(refuse_plaintext(&parse(&[])).is_ok());
+        for remote in [
+            &["--orchestrator", "http://orchestrator:7070"][..],
+            &["--listen", "0.0.0.0:7071"],
+            &["--access-listen", "0.0.0.0:7073"],
+        ] {
+            assert!(refuse_plaintext(&parse(remote)).is_err(), "{remote:?}");
+            let mut insecure = remote.to_vec();
+            insecure.push("--insecure-plaintext");
+            assert!(refuse_plaintext(&parse(&insecure)).is_ok(), "{remote:?}");
+        }
+        assert!(
+            refuse_plaintext(&parse(&[
+                "--orchestrator",
+                "https://orchestrator:7070",
+                "--listen",
+                "10.0.0.5:7071",
+                "--tls-cert",
+                "node.pem",
+                "--tls-key",
+                "node.key",
+                "--access-listen",
+                "10.0.0.5:7073",
+                "--access-tls-cert",
+                "node.pem",
+                "--access-tls-key",
+                "node.key",
+            ]))
+            .is_ok()
+        );
     }
 
     #[test]

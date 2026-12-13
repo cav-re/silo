@@ -111,6 +111,46 @@ direct exec and file calls. Every replica must share both, so they are made
 once rather than per pod; keep a copy of `secrets.key`, because losing it makes
 every stored secret unreadable.
 
+### TLS
+
+The API, the node registry, the node API and the Access service all carry
+credentials, so both workloads serve them over TLS. The orchestrator refuses a
+plaintext listener on any address but loopback, and a node refuses a plaintext
+`http://` orchestrator off its own machine and a plaintext node API or Access
+listener beyond loopback. `--insecure-plaintext` lifts the refusal, for a
+network that is trusted end to end.
+
+One fleet CA issues every certificate. The orchestrator's names its Service,
+and `localhost` for a port-forward; each machine's names the address the node
+advertises, its host IP. Every certificate is used both ways, as server and as
+client:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+  -subj /CN=burrow-fleet-ca -keyout ca.key -out ca.crt
+issue() { # name, subjectAltName
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" \
+    -keyout "$1.key" -out "$1.csr"
+  printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\n' "$2" > "$1.ext"
+  openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -days 825 \
+    -extfile "$1.ext" -out "$1.crt"
+}
+issue orchestrator DNS:orchestrator.burrow.svc.cluster.local,DNS:localhost
+issue <machine> IP:<machine address>   # once per machine
+kubectl -n burrow create secret generic burrow-orchestrator-tls \
+  --from-file=tls.crt=orchestrator.crt --from-file=tls.key=orchestrator.key \
+  --from-file=ca.crt
+kubectl -n burrow create secret generic burrow-node-tls --from-file=ca.crt \
+  --from-file=<machine>.crt --from-file=<machine>.key   # every machine
+```
+
+Keep `ca.key` off the cluster. Each node pod mounts only its own machine's
+entries of `burrow-node-tls`, selected by the machine's name with
+`subPathExpr`, so no node reads another node's TLS key. Those mounts do not follow later changes to the Secret: restart a machine's
+pod after rotating its entries. The CLI and SDKs check the orchestrator's and the
+Access service's certificates against the system trust store, so add `ca.crt` to
+it on every machine that runs them, or serve certificates from a public CA.
+
 Keep the two distinct: `api-key` is what tenants present, `node-token` is what
 a node presents to register, and registration decides where exec and logs get
 routed. A leaked tenant key must not be able to enrol a node.
@@ -173,7 +213,7 @@ Then point the CLI at the orchestrator:
 
 ```sh
 kubectl -n burrow port-forward svc/orchestrator 7070:7070
-export BURROW_ORCHESTRATOR=http://127.0.0.1:7070
+export BURROW_ORCHESTRATOR=https://localhost:7070
 export BURROW_API_KEY=<the api-key from the secret>
 burrow health
 burrow nodes ls

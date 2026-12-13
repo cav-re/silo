@@ -5775,6 +5775,7 @@ pub(crate) mod tests {
                 token: burrow_common::auth::TokenAuth::new(["join".to_string()]),
                 is_disabled: false,
             },
+            is_node_plaintext_allowed: true,
             sandbox_lease_secs: 0,
             ips: Default::default(),
             admission: Default::default(),

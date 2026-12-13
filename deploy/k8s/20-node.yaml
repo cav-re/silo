@@ -43,8 +43,24 @@ spec:
           image: ghcr.io/pixec/burrow-node:0.4.0
           args:
             - serve
+            # TLS both ways, from the burrow-node-tls secret below. The
+            # registry hop carries this node's credential, and a node refuses
+            # to send it in plaintext beyond its own machine.
             - --orchestrator
-            - http://orchestrator.burrow.svc.cluster.local:7070
+            - https://orchestrator.burrow.svc.cluster.local:7070
+            - --orchestrator-ca
+            - /etc/burrow/tls/ca.crt
+            # This machine's certificate, issued by the fleet CA for its
+            # address. It serves the node API, and is the client certificate
+            # presented to the orchestrator.
+            - --tls-cert
+            - /etc/burrow/tls/node.crt
+            - --tls-key
+            - /etc/burrow/tls/node.key
+            # Only the orchestrator, whose certificate the fleet CA issued,
+            # may call the node API.
+            - --tls-client-ca
+            - /etc/burrow/tls/ca.crt
             # The machine's address alone, not every interface hostNetwork
             # shares with it. Fence it to the orchestrator's pods as well.
             - --listen
@@ -58,6 +74,17 @@ spec:
             # failure reasons only, no data.
             - --health-listen
             - $(HOST_IP):7079
+            # Exec, attach and file traffic, called by clients directly with
+            # bearer tokens, so it is served over TLS too. Clients check the
+            # certificate against their system trust store: add the fleet CA
+            # there, or mount a publicly issued certificate for a name and set
+            # --access-advertise to https://<that name>:7073.
+            - --access-listen
+            - 0.0.0.0:7073
+            - --access-tls-cert
+            - /etc/burrow/tls/node.crt
+            - --access-tls-key
+            - /etc/burrow/tls/node.key
             - --mesh-endpoint
             - $(HOST_IP):51820
             # Stable per machine, so a restarted node re-registers as itself and
@@ -206,6 +233,22 @@ spec:
             - name: object-store
               mountPath: /etc/burrow/object-store
               readOnly: true
+            # Only this machine's entries, selected by its name, so a node
+            # never sees another node's TLS key. A subPath mount does not
+            # follow later changes to the secret: restart the pod after
+            # rotating its entries.
+            - name: node-tls
+              mountPath: /etc/burrow/tls/node.crt
+              subPathExpr: $(NODE_NAME).crt
+              readOnly: true
+            - name: node-tls
+              mountPath: /etc/burrow/tls/node.key
+              subPathExpr: $(NODE_NAME).key
+              readOnly: true
+            - name: node-tls
+              mountPath: /etc/burrow/tls/ca.crt
+              subPath: ca.crt
+              readOnly: true
             # - name: inspect
             #   mountPath: /etc/burrow/inspect
             #   readOnly: true
@@ -229,6 +272,12 @@ spec:
         - name: object-store
           secret:
             secretName: burrow-object-store
+            defaultMode: 0400
+        # ca.crt, the fleet CA, and <machine>.crt and <machine>.key for every
+        # machine; see README.md.
+        - name: node-tls
+          secret:
+            secretName: burrow-node-tls
             defaultMode: 0400
         # - name: inspect
         #   secret:

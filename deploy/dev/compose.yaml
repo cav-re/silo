@@ -116,7 +116,7 @@ services:
 
   orchestrator:
     image: debian:bookworm-slim
-    command: /burrow/bin/burrow-orchestrator --data-dir /var/lib/burrow --listen 0.0.0.0:7070 --health-listen 0.0.0.0:7078 --api-key dev-token --node-token dev-node-token --node-expiry-secs 120 --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000
+    command: /burrow/bin/burrow-orchestrator --insecure-plaintext --data-dir /var/lib/burrow --listen 0.0.0.0:7070 --health-listen 0.0.0.0:7078 --api-key dev-token --node-token dev-node-token --node-expiry-secs 120 --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000
     depends_on:
       postgres:
         condition: service_healthy
@@ -159,12 +159,12 @@ services:
         FC_ARCH: aarch64
     # --access-listen is where clients send exec, attach and file traffic,
     # with a token from IssueAccess; the orchestrator carries none of it, so a
-    # client has to reach this port. Plaintext here, which the node warns
-    # about; a real node serves it over TLS, the tokens being bearer
-    # credentials. A CLI on this machine reaches it through the published
+    # client has to reach this port. Plaintext here, which only
+    # --insecure-plaintext allows; a real node serves it over TLS, the tokens
+    # being bearer credentials. A CLI on this machine reaches it through the published
     # port once `node` and `node2` resolve here: add
     # `127.0.0.1 node node2` to /etc/hosts.
-    command: /burrow/bin/burrowd serve --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --health-listen 0.0.0.0:7079 --advertise node:7071 --access-listen 0.0.0.0:7073 --access-advertise http://node:7073 --node-id node_local_docker --label rack=a1 --label tier=general --mesh-endpoint node:51820 --node-token dev-node-token --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
+    command: /burrow/bin/burrowd serve --insecure-plaintext --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --health-listen 0.0.0.0:7079 --advertise node:7071 --access-listen 0.0.0.0:7073 --access-advertise http://node:7073 --node-id node_local_docker --label rack=a1 --label tier=general --mesh-endpoint node:51820 --node-token dev-node-token --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
     ports:
       # This node's edge: http://<port>-<sandbox-id>.node.sandbox.local:7081/
       # Opt-in, and off by default. A node without one has no hostname routing,
@@ -231,7 +231,7 @@ services:
       target: dev
       args:
         FC_ARCH: aarch64
-    command: /burrow/bin/burrowd serve --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --health-listen 0.0.0.0:7079 --advertise node2:7071 --access-listen 0.0.0.0:7074 --access-advertise http://node2:7074 --node-id node_local_docker_2 --label rack=b7 --label tier=dedicated --mesh-endpoint node2:51820 --node-token dev-node-token --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node2.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
+    command: /burrow/bin/burrowd serve --insecure-plaintext --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --health-listen 0.0.0.0:7079 --advertise node2:7071 --access-listen 0.0.0.0:7074 --access-advertise http://node2:7074 --node-id node_local_docker_2 --label rack=b7 --label tier=dedicated --mesh-endpoint node2:51820 --node-token dev-node-token --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node2.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
     ports:
       # node2's edge, on its own domain: an edge serves only the sandboxes its
       # node holds, so each node needs a wildcard of its own. Loopback only,
