@@ -4,6 +4,7 @@ and does not mirror the RPC shapes."""
 from __future__ import annotations
 
 import os
+import queue
 import re
 import threading
 import time
@@ -21,6 +22,17 @@ _DEFAULT = object()
 # A token is replaced this long before it expires, so a call made with it
 # does not reach the node a moment too late.
 _GRANT_MARGIN_SECS = 30
+
+# How often a renewal the orchestrator refused is asked for again.
+_RENEW_RETRY_SECS = 5
+
+# The message each streaming Access call takes a renewal in.
+_RENEWS = {
+    "Exec": api_pb2.ExecInput,
+    "Attach": api_pb2.AttachInput,
+    "Display": api_pb2.DisplayInput,
+    "Watch": api_pb2.WatchInput,
+}
 
 # What a node says about a token that no longer works there: expired, revoked,
 # or for a sandbox that has moved to another node.
@@ -227,6 +239,10 @@ class Direct:
     does once it has expired, been revoked, or the sandbox has moved. A call
     that sends one message is then made once more; a stream is not, since what
     it already sent cannot be taken back, and the next one gets a fresh token.
+
+    The node ends a stream when the token it was opened with expires, so an
+    open stream is sent a fresh token before then, for as long as its request
+    side is open. A revoke still ends it at once.
     """
 
     def __init__(self, transport: Transport, sandbox_id: str, ops: Tuple[str, ...] = ()):
@@ -290,6 +306,11 @@ class Direct:
     def open_server_stream(
         self, method: str, request: Any, timeout: Any = _DEFAULT
     ) -> Any:
+        if method == "Watch":
+            # On the node a watch is a stream both ways, so its token is renewed.
+            return self.duplex(
+                method, iter([api_pb2.WatchInput(start=request)]), timeout, hold_open=True
+            )
         return self._invoke(method, request, timeout)
 
     def client_stream(
@@ -299,8 +320,91 @@ class Direct:
         `requests` is called afresh for a second attempt."""
         return self._once_more(lambda: self._invoke(method, requests(), timeout))
 
-    def duplex(self, method: str, requests: Iterator[Any], timeout: Any = _DEFAULT) -> Any:
-        return self._invoke(method, requests, timeout)
+    def duplex(
+        self,
+        method: str,
+        requests: Iterator[Any],
+        timeout: Any = _DEFAULT,
+        *,
+        hold_open: bool = False,
+    ) -> Any:
+        """Bidirectional call, renewed while `requests` lasts, or until the
+        call ends with `hold_open`."""
+        grant = self._current()
+        renewing = _Renewing(self, _RENEWS[method], requests, grant, hold_open)
+        call = getattr(self._stub(grant), method)(
+            iter(renewing),
+            timeout=self._transport._timeout(timeout),
+            metadata=(("authorization", f"Bearer {grant.token}"),),
+        )
+        call.add_done_callback(lambda _: renewing.stop())
+        return call
+
+
+def _renew_in(expires_at_unix_ms: int, now: float) -> float:
+    """Seconds to wait before renewing a token that expires at
+    `expires_at_unix_ms`: until `_GRANT_MARGIN_SECS` before, or halfway through
+    a shorter life."""
+    left = max(0.0, expires_at_unix_ms / 1000 - now)
+    return left - min(left / 2, _GRANT_MARGIN_SECS)
+
+
+_END = object()
+
+
+class _Renewing:
+    """A stream's requests, with a fresh token sent among them before the one
+    in force expires."""
+
+    def __init__(
+        self,
+        direct: Direct,
+        message: Any,
+        requests: Iterator[Any],
+        grant: common_pb2.AccessGrant,
+        hold_open: bool,
+    ):
+        self._queue: "queue.Queue[Any]" = queue.Queue()
+        self._stopped = threading.Event()
+        threading.Thread(target=self._pump, args=(requests, hold_open), daemon=True).start()
+        threading.Thread(
+            target=self._renew, args=(direct, message, grant.expires_at_unix_ms), daemon=True
+        ).start()
+
+    def _pump(self, requests: Iterator[Any], hold_open: bool) -> None:
+        try:
+            for request in requests:
+                self._queue.put(request)
+        finally:
+            if not hold_open:
+                self.stop()
+
+    def _renew(self, direct: Direct, message: Any, expires_at_unix_ms: int) -> None:
+        wait = _renew_in(expires_at_unix_ms, time.time())
+        while not self._stopped.wait(wait):
+            try:
+                grant = direct._current(renew=True)
+            except BurrowError:
+                if time.time() * 1000 >= expires_at_unix_ms:
+                    return
+                wait = _RENEW_RETRY_SECS
+                continue
+            if self._stopped.is_set():
+                return
+            self._queue.put(message(renew=api_pb2.AccessRenew(token=grant.token)))
+            expires_at_unix_ms = grant.expires_at_unix_ms
+            wait = _renew_in(expires_at_unix_ms, time.time())
+
+    def stop(self) -> None:
+        self._stopped.set()
+        self._queue.put(_END)
+
+    def __iter__(self) -> Iterator[Any]:
+        while True:
+            request = self._queue.get()
+            if request is _END:
+                return
+            yield request
 
 
 def _iterate(call: Any) -> Iterator[Any]:

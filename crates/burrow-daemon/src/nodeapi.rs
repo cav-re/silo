@@ -185,7 +185,7 @@ impl NodeApi {
                     }),
                     Some(ApiInput::Signal(signal)) => AgentInput::Signal(signal),
                     Some(ApiInput::IsStdinEof(eof)) => AgentInput::IsStdinEof(eof),
-                    Some(ApiInput::Start(_)) | None => continue,
+                    Some(ApiInput::Start(_) | ApiInput::Renew(_)) | None => continue,
                 };
                 yield guestpb::AttachInput { input: Some(input) };
             }
@@ -3320,7 +3320,7 @@ fn translate_exec_input(msg: api::ExecInput) -> Option<guestpb::ExecInput> {
             cols: size.cols,
         }),
         ApiInput::IsStdinEof(eof) => AgentInput::IsStdinEof(eof),
-        ApiInput::Start(_) => return None,
+        ApiInput::Start(_) | ApiInput::Renew(_) => return None,
     };
     Some(guestpb::ExecInput { input: Some(input) })
 }

@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::{BearerAuth, Client};
+use crate::{BearerAuth, Client, Renewal, now_ms};
 
 /// How long a fresh connection may stay silent and still be taken for RFB.
 const SNIFF: Duration = Duration::from_millis(300);
@@ -64,8 +64,13 @@ pub async fn serve(
                 continue;
             }
         };
+        let renewal = Renewal {
+            client: grants.client.clone(),
+            request: grants.request(),
+            expires_at_ms: grant.expires_at_unix_ms,
+        };
         tokio::spawn(async move {
-            if let Err(err) = relay(socket, grant, insecure).await {
+            if let Err(err) = relay(socket, grant, renewal, insecure).await {
                 eprintln!("{peer}: {err}");
             }
         });
@@ -80,25 +85,21 @@ struct Grants {
 }
 
 impl Grants {
+    fn request(&self) -> api::IssueAccessRequest {
+        api::IssueAccessRequest {
+            sandbox_id: self.sandbox.clone(),
+            ops: vec![self.op.to_string()],
+            ..Default::default()
+        }
+    }
+
     async fn get(&mut self) -> anyhow::Result<burrow_proto::common::v1::AccessGrant> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
         if let Some(grant) = &self.current
-            && grant.expires_at_unix_ms - now > GRANT_MARGIN_MS
+            && grant.expires_at_unix_ms - now_ms() > GRANT_MARGIN_MS
         {
             return Ok(grant.clone());
         }
-        let grant = self
-            .client
-            .issue_access(api::IssueAccessRequest {
-                sandbox_id: self.sandbox.clone(),
-                ops: vec![self.op.to_string()],
-                ..Default::default()
-            })
-            .await?
-            .into_inner();
+        let grant = self.client.issue_access(self.request()).await?.into_inner();
         self.current = Some(grant.clone());
         Ok(grant)
     }
@@ -122,6 +123,7 @@ enum Wanted {
 async fn relay(
     socket: TcpStream,
     grant: burrow_proto::common::v1::AccessGrant,
+    renewal: Renewal,
     insecure: bool,
 ) -> anyhow::Result<()> {
     socket.set_nodelay(true)?;
@@ -181,7 +183,11 @@ async fn relay(
         })),
     })
     .await?;
-    let mut output = match access.display(ReceiverStream::new(rx)).await {
+    let renewals = renewal.stream(|renew| api::DisplayInput {
+        input: Some(api::display_input::Input::Renew(renew)),
+    });
+    let input = ReceiverStream::new(rx).merge(renewals);
+    let mut output = match access.display(input).await {
         Ok(output) => output.into_inner(),
         Err(status) => {
             if is_websocket {

@@ -1,8 +1,8 @@
 use std::io::{IsTerminal, Write};
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
-use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt};
 
 use burrow_proto::api::v1 as api;
 use burrow_proto::api::v1::burrow_client::BurrowClient;
@@ -26,27 +26,37 @@ type AccessClient = api::access_client::AccessClient<
 /// called with a token the orchestrator issues, or the orchestrator, which
 /// relays them. Both serve the same calls.
 enum Passage {
-    Direct(AccessClient),
+    Direct(AccessClient, Box<Renewal>),
     Relay(Client),
 }
 
 impl Passage {
     async fn exec(
         &mut self,
-        input: impl tonic::IntoStreamingRequest<Message = api::ExecInput>,
+        input: impl Stream<Item = api::ExecInput> + Send + 'static,
     ) -> Result<tonic::Response<tonic::Streaming<api::ExecOutput>>, tonic::Status> {
         match self {
-            Self::Direct(client) => client.exec(input).await,
+            Self::Direct(client, renewal) => {
+                let renewals = renewal.as_ref().clone().stream(|renew| api::ExecInput {
+                    input: Some(api::exec_input::Input::Renew(renew)),
+                });
+                client.exec(input.merge(renewals)).await
+            }
             Self::Relay(client) => client.exec(input).await,
         }
     }
 
     async fn attach(
         &mut self,
-        input: impl tonic::IntoStreamingRequest<Message = api::AttachInput>,
+        input: impl Stream<Item = api::AttachInput> + Send + 'static,
     ) -> Result<tonic::Response<tonic::Streaming<api::ExecOutput>>, tonic::Status> {
         match self {
-            Self::Direct(client) => client.attach(input).await,
+            Self::Direct(client, renewal) => {
+                let renewals = renewal.as_ref().clone().stream(|renew| api::AttachInput {
+                    input: Some(api::attach_input::Input::Renew(renew)),
+                });
+                client.attach(input.merge(renewals)).await
+            }
             Self::Relay(client) => client.attach(input).await,
         }
     }
@@ -56,9 +66,75 @@ impl Passage {
         req: api::FsRequest,
     ) -> Result<tonic::Response<api::FsResponse>, tonic::Status> {
         match self {
-            Self::Direct(client) => client.fs(req).await,
+            Self::Direct(client, _) => client.fs(req).await,
             Self::Relay(client) => client.fs(req).await,
         }
+    }
+}
+
+/// A token is renewed this long before it expires, or halfway through its
+/// life if that is sooner.
+const RENEW_AHEAD_MS: i64 = 30_000;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// How long to wait before renewing a token that expires at `expires_at_ms`.
+fn renew_in(expires_at_ms: i64, now_ms: i64) -> std::time::Duration {
+    let left = expires_at_ms.saturating_sub(now_ms).max(0);
+    let wait = left - (left / 2).min(RENEW_AHEAD_MS);
+    std::time::Duration::from_millis(wait as u64)
+}
+
+/// What keeps a direct stream open past its first token: the orchestrator,
+/// asked for the same grant again, and when the token in force expires. The
+/// node ends a stream whose token expires, so a long exec, attach or display
+/// session sends it a fresh one first.
+#[derive(Clone)]
+struct Renewal {
+    client: Client,
+    request: api::IssueAccessRequest,
+    expires_at_ms: i64,
+}
+
+impl Renewal {
+    /// Fresh tokens, each made a message by `wrap` before the token in force
+    /// expires, for as long as the stream they are merged into is open.
+    fn stream<T: Send + 'static>(self, wrap: fn(api::AccessRenew) -> T) -> ReceiverStream<T> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let Renewal {
+                mut client,
+                request,
+                mut expires_at_ms,
+            } = self;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(renew_in(expires_at_ms, now_ms())) => {}
+                }
+                match client.issue_access(request.clone()).await {
+                    Ok(grant) => {
+                        let grant = grant.into_inner();
+                        expires_at_ms = grant.expires_at_unix_ms;
+                        let renew = api::AccessRenew { token: grant.token };
+                        if tx.send(wrap(renew)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) if now_ms() < expires_at_ms => tokio::select! {
+                        _ = tx.closed() => return,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    },
+                    Err(_) => return,
+                }
+            }
+        });
+        ReceiverStream::new(rx)
     }
 }
 
@@ -93,13 +169,19 @@ async fn route_granted(
             sandbox_id: sandbox.to_string(),
         });
     }
-    let (access, sandbox_id) = match grant {
-        Some(grant) => granted(grant).await?,
+    let direct = match grant {
+        Some(grant) => {
+            let request = api::IssueAccessRequest {
+                sandbox_id: grant.sandbox_id.clone(),
+                ..Default::default()
+            };
+            granted(client, request, grant).await?
+        }
         None => direct(client, sandbox, &[]).await?,
     };
     Ok(Route {
-        client: Passage::Direct(access),
-        sandbox_id,
+        client: Passage::Direct(direct.access, Box::new(direct.renewal)),
+        sandbox_id: direct.sandbox_id,
     })
 }
 
@@ -110,34 +192,50 @@ fn issuing_access(mut request: api::CreateSandboxRequest) -> api::CreateSandboxR
     request
 }
 
-/// A client of the node that holds `sandbox`, on a token for `ops`, and the
-/// sandbox's id there.
-async fn direct(
-    client: &Client,
-    sandbox: &str,
-    ops: &[&str],
-) -> anyhow::Result<(AccessClient, String)> {
-    let grant = client
-        .clone()
-        .issue_access(api::IssueAccessRequest {
-            sandbox_id: sandbox.to_string(),
-            ops: ops.iter().map(|op| op.to_string()).collect(),
-            ..Default::default()
-        })
-        .await?
-        .into_inner();
-    granted(grant).await
+/// A client of the node that holds a sandbox, the sandbox's id there, and
+/// what renews the client's token.
+struct Direct {
+    access: AccessClient,
+    sandbox_id: String,
+    renewal: Renewal,
 }
 
-/// A client of the node `grant` names, on its token, and the sandbox's id
-/// there.
-async fn granted(grant: common::AccessGrant) -> anyhow::Result<(AccessClient, String)> {
+/// A client of the node that holds `sandbox`, on a token for `ops`.
+async fn direct(client: &Client, sandbox: &str, ops: &[&str]) -> anyhow::Result<Direct> {
+    let request = api::IssueAccessRequest {
+        sandbox_id: sandbox.to_string(),
+        ops: ops.iter().map(|op| op.to_string()).collect(),
+        ..Default::default()
+    };
+    let grant = client
+        .clone()
+        .issue_access(request.clone())
+        .await?
+        .into_inner();
+    granted(client, request, grant).await
+}
+
+/// A client of the node `grant` names, on its token, renewed by asking
+/// `client` for `request` again.
+async fn granted(
+    client: &Client,
+    request: api::IssueAccessRequest,
+    grant: common::AccessGrant,
+) -> anyhow::Result<Direct> {
     let channel = connect(&grant.endpoint, *INSECURE.get().unwrap_or(&false)).await?;
     let access =
         api::access_client::AccessClient::with_interceptor(channel, BearerAuth(Some(grant.token)))
             .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)
             .max_encoding_message_size(burrow_proto::MAX_MESSAGE_BYTES);
-    Ok((access, grant.sandbox_id))
+    Ok(Direct {
+        access,
+        sandbox_id: grant.sandbox_id,
+        renewal: Renewal {
+            client: client.clone(),
+            request,
+            expires_at_ms: grant.expires_at_unix_ms,
+        },
+    })
 }
 
 /// One W3C trace context for every call this invocation makes, so the
@@ -3620,7 +3718,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .await?
         }
         Command::Screenshot { id, out, region } => {
-            let (mut access, sandbox_id) = direct(&client, &id, &["display:view"]).await?;
+            let Direct {
+                mut access,
+                sandbox_id,
+                ..
+            } = direct(&client, &id, &["display:view"]).await?;
             let shot = access
                 .screenshot(api::ScreenshotRequest { sandbox_id, region })
                 .await?
@@ -3635,7 +3737,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
             out,
             region,
         } => {
-            let (mut access, sandbox_id) = direct(&client, &id, &["display:view"]).await?;
+            let Direct {
+                mut access,
+                sandbox_id,
+                ..
+            } = direct(&client, &id, &["display:view"]).await?;
             let settled = access
                 .wait_for_settle(api::WaitForSettleRequest {
                     sandbox_id,
@@ -3661,7 +3767,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
             }
         }
         Command::Input { id, action } => {
-            let (mut access, sandbox_id) = direct(&client, &id, &["display:control"]).await?;
+            let Direct {
+                mut access,
+                sandbox_id,
+                ..
+            } = direct(&client, &id, &["display:control"]).await?;
             access
                 .input(api::InputRequest {
                     sandbox_id,
@@ -3675,8 +3785,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
             max_fps,
             bitrate_kbps,
         }) => {
-            let (mut access, sandbox_id) =
-                direct(&client, &id, &["display:view", "files:write"]).await?;
+            let Direct {
+                mut access,
+                sandbox_id,
+                ..
+            } = direct(&client, &id, &["display:view", "files:write"]).await?;
             let started = access
                 .start_recording(api::StartRecordingRequest {
                     sandbox_id,
@@ -3689,7 +3802,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
             println!("{} {}", started.recording_id, started.path);
         }
         Command::Record(RecordCommand::Stop { id, recording_id }) => {
-            let (mut access, sandbox_id) = direct(&client, &id, &["display:view"]).await?;
+            let Direct {
+                mut access,
+                sandbox_id,
+                ..
+            } = direct(&client, &id, &["display:view"]).await?;
             let stopped = access
                 .stop_recording(api::StopRecordingRequest {
                     sandbox_id,
@@ -7841,7 +7958,7 @@ async fn attach_command(client: &Client, id: &str, command_id: &str) -> anyhow::
     };
     let mut stream = node
         .client
-        .attach(tokio_stream::iter(vec![start]))
+        .attach(tokio_stream::iter([start]))
         .await?
         .into_inner();
 
@@ -8555,6 +8672,16 @@ fn rfc3339_from_unix_ms(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A token is renewed 30 s before it expires, or halfway through a
+    /// shorter life, and at once when it is already due.
+    #[test]
+    fn a_token_is_renewed_before_it_expires() {
+        use std::time::Duration;
+        assert_eq!(super::renew_in(300_000, 0), Duration::from_secs(270));
+        assert_eq!(super::renew_in(20_000, 0), Duration::from_secs(10));
+        assert_eq!(super::renew_in(1_000, 2_000), Duration::ZERO);
+    }
+
     #[test]
     fn every_call_carries_one_sampled_w3c_traceparent() {
         use tonic::service::Interceptor as _;

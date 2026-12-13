@@ -1271,6 +1271,10 @@ export interface Share {
  * WebSocket as one binary message, for the H.264 page `burrow display`
  * serves. Keep the relay on a server: the token is a bearer credential;
  * treat it as a secret.
+ *
+ * The node ends the session when the token expires. To keep it open, ask for
+ * a fresh grant before `expiresAt` and send `{ renew: { token } }` down the
+ * open call.
  */
 export interface DisplayAccess {
   /** Where the Access service is, e.g. `https://node-a.example.com:7073`. */

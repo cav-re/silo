@@ -5,7 +5,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { Transport } from "../dist/transport.js";
+import { EventEmitter } from "node:events";
+
+import { Direct, Transport, renewIn } from "../dist/transport.js";
 
 /** Constructs a transport and closes the channel it opened. */
 function transport(options) {
@@ -76,4 +78,53 @@ test("the route decides where exec and files go", () => {
 
 test("an unknown route is refused", () => {
   assert.throws(() => new Transport({ endpoint: "localhost:7070", route: "sideways" }));
+});
+
+test("a token is renewed 30 s before it expires, or halfway through a shorter life", () => {
+  assert.equal(renewIn(300_000, 0), 270_000);
+  assert.equal(renewIn(20_000, 0), 10_000);
+  assert.equal(renewIn(1_000, 2_000), 0);
+});
+
+/** A Direct over a fake orchestrator that issues short tokens, and what its stream is sent. */
+function renewing() {
+  let issued = 0;
+  const writes = [];
+  const call = Object.assign(new EventEmitter(), {
+    write: (message) => writes.push(message),
+    end: () => writes.push("end"),
+    cancel: () => {},
+  });
+  const transport = {
+    timeoutMs: 1_000,
+    unary: async () => ({
+      endpoint: "http://node:7073",
+      token: `token-${issued++}`,
+      expiresAtUnixMs: Date.now() + 200,
+      sandboxId: "sbx_a",
+    }),
+    nodeClient: () => ({ Exec: () => call }),
+  };
+  return { direct: new Direct(transport, "sbx_a"), call, writes };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("an open direct stream is sent a fresh token before the one in force expires", async () => {
+  const { direct, call, writes } = renewing();
+  const stream = direct.duplex("Exec");
+  stream.write({ start: { sandboxId: "sbx_a" } });
+  await sleep(350);
+  const renewals = writes.filter((message) => message.renew).map((message) => message.renew.token);
+  assert.deepEqual(renewals.slice(0, 2), ["token-1", "token-2"]);
+  call.emit("status", {});
+});
+
+test("a stream whose request side is ended is not renewed", async () => {
+  const { direct, writes } = renewing();
+  const stream = direct.duplex("Exec");
+  stream.write({ start: { sandboxId: "sbx_a" } });
+  stream.end();
+  await sleep(250);
+  assert.equal(writes.filter((message) => message.renew).length, 0);
 });

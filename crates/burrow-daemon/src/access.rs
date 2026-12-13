@@ -15,6 +15,11 @@
 //! stamp, within the same second included, is untouched. A node that has
 //! stopped hearing from the orchestrator cannot know whether a revoke is
 //! waiting for it, so it refuses every token until it hears again.
+//!
+//! A stream lasts as long as the token in force. A client keeps a long one
+//! open by sending a fresh token down it before the last expires; one that
+//! does not has its stream ended then. A revoke ends a stream however often
+//! it was renewed, since it judges the session by the token that opened it.
 
 #![allow(clippy::result_large_err)]
 
@@ -78,14 +83,29 @@ pub struct Sessions {
 pub struct Session {
     /// Cancelled by a revoke.
     ended: CancellationToken,
-    /// Cancelled by a revoke, by the token expiring, or by the call finishing:
-    /// what every stream, wait and recording the session holds stops on.
+    /// Cancelled by a revoke, by the token in force expiring, or by the call
+    /// finishing: what every stream, wait and recording the session holds
+    /// stops on.
     closed: CancellationToken,
     /// When the token that opened it was issued, in unix milliseconds.
     issued_ms: i64,
+    /// When the token in force expires, in unix milliseconds.
+    expires_ms: tokio::sync::watch::Sender<i64>,
 }
 
 impl Session {
+    /// Keeps the session open until `expires_ms`, if that is later than it
+    /// would have closed.
+    fn extend(&self, expires_ms: i64) {
+        self.expires_ms.send_if_modified(|at| {
+            let later = expires_ms > *at;
+            if later {
+                *at = expires_ms;
+            }
+            later
+        });
+    }
+
     /// Why a closed session closed.
     fn closing(&self) -> Status {
         match self.ended.is_cancelled() {
@@ -117,24 +137,34 @@ impl Drop for Held {
 
 impl Sessions {
     /// Opens a session for a token issued at `issued_ms` that expires at
-    /// `expires_ms`, which closes it then.
+    /// `expires_ms`, which closes it then unless a renewal extends it.
     fn open(self: &Arc<Self>, sandbox: &str, issued_ms: i64, expires_ms: i64) -> Held {
         let ended = CancellationToken::new();
         let closed = ended.child_token();
-        let left = expires_ms
-            .saturating_sub(burrow_common::unix_now_ms())
-            .max(0) as u64;
+        let (expires, mut deadline) = tokio::sync::watch::channel(expires_ms);
         let expiry = closed.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(left)) => expiry.cancel(),
-                _ = expiry.cancelled() => {}
+            loop {
+                let left = deadline
+                    .borrow_and_update()
+                    .saturating_sub(burrow_common::unix_now_ms());
+                if left <= 0 {
+                    expiry.cancel();
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = expiry.cancelled() => return,
+                    _ = deadline.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(left as u64)) => {}
+                }
             }
         });
         let session = Arc::new(Session {
             ended,
             closed,
             issued_ms,
+            expires_ms: expires,
         });
         self.open
             .lock()
@@ -255,22 +285,19 @@ impl AccessApi {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or_else(|| Status::unauthenticated("expected a Bearer access token"))?;
-        let keys = self.keys.read().unwrap();
-        if keys.verifier.is_empty() {
-            return Err(Status::unavailable(
-                "this node has not been given the orchestrator's access keys yet",
-            ));
+        verify(&self.keys, token, &self.api.node_id())
+    }
+
+    /// What takes renewals for the stream `held` opened with `claims` for `op`.
+    fn renewer(&self, claims: &Claims, sandbox_id: &str, op: &'static str, held: &Held) -> Renewer {
+        Renewer {
+            keys: Arc::clone(&self.keys),
+            api: Arc::clone(&self.api),
+            session: Arc::clone(&held.session),
+            sandbox_id: sandbox_id.to_string(),
+            op,
+            user: claims.user.clone(),
         }
-        if keys.heard.is_none_or(|at| at.elapsed() > STALE_AFTER) {
-            return Err(Status::unavailable(format!(
-                "this node has not heard from the orchestrator in {}s, so it cannot tell \
-                 which access tokens are revoked",
-                STALE_AFTER.as_secs()
-            )));
-        }
-        keys.verifier
-            .verify(token, &self.api.node_id())
-            .map_err(|err| Status::unauthenticated(err.to_string()))
     }
 
     /// Checks a call against its token and opens a session for it.
@@ -297,6 +324,100 @@ impl AccessApi {
             "direct access"
         );
         Ok(held)
+    }
+}
+
+/// Checks `token` against the orchestrator's keys, for this node.
+fn verify(keys: &RwLock<Keys>, token: &str, node_id: &str) -> Result<Claims, Status> {
+    let keys = keys.read().unwrap();
+    if keys.verifier.is_empty() {
+        return Err(Status::unavailable(
+            "this node has not been given the orchestrator's access keys yet",
+        ));
+    }
+    if keys.heard.is_none_or(|at| at.elapsed() > STALE_AFTER) {
+        return Err(Status::unavailable(format!(
+            "this node has not heard from the orchestrator in {}s, so it cannot tell \
+             which access tokens are revoked",
+            STALE_AFTER.as_secs()
+        )));
+    }
+    keys.verifier
+        .verify(token, node_id)
+        .map_err(|err| Status::unauthenticated(err.to_string()))
+}
+
+/// Takes the fresh tokens a client sends down an open stream, and keeps the
+/// stream's session open for as long as each allows.
+struct Renewer {
+    keys: SharedKeys,
+    api: Arc<NodeApi>,
+    session: Arc<Session>,
+    sandbox_id: String,
+    op: &'static str,
+    user: String,
+}
+
+impl Renewer {
+    async fn renew(&self, token: &str) {
+        match self.check(token).await {
+            Ok(claims) => {
+                self.session
+                    .extend((claims.exp as i64).saturating_mul(1000));
+                tracing::debug!(
+                    sandbox = self.sandbox_id,
+                    op = self.op,
+                    jti = claims.jti,
+                    "access renewed"
+                );
+            }
+            Err(status) => tracing::info!(
+                sandbox = self.sandbox_id,
+                op = self.op,
+                err = status.message(),
+                "refused an access renewal"
+            ),
+        }
+    }
+
+    async fn check(&self, token: &str) -> Result<Claims, Status> {
+        let claims = verify(&self.keys, token, &self.api.node_id())?;
+        renews(&claims, &self.sandbox_id, self.op, &self.user)?;
+        let record = self.api.sandboxes.get(&self.sandbox_id).await?.record();
+        if claims.issued_ms() <= record.access_revoked_at_ms {
+            return Err(revoked());
+        }
+        Ok(claims)
+    }
+}
+
+/// Whether `claims` may carry on a stream opened for `op` on `sandbox_id` as
+/// `user`: the same grant, freshly issued.
+fn renews(claims: &Claims, sandbox_id: &str, op: &str, user: &str) -> Result<(), Status> {
+    permit(claims, sandbox_id, op)?;
+    if claims.user != user {
+        return Err(Status::permission_denied(
+            "this access token is for another user",
+        ));
+    }
+    Ok(())
+}
+
+/// Passes `inbound` on with the renewals taken out and applied.
+fn renewing<T: Send + 'static>(
+    inbound: impl Stream<Item = Result<T, Status>> + Send + 'static,
+    renewer: Renewer,
+    token_of: fn(&T) -> Option<&str>,
+) -> impl Stream<Item = Result<T, Status>> + Send + 'static {
+    async_stream::stream! {
+        tokio::pin!(inbound);
+        while let Some(item) = inbound.next().await {
+            if let Some(token) = item.as_ref().ok().and_then(token_of) {
+                renewer.renew(token).await;
+                continue;
+            }
+            yield item;
+        }
     }
 }
 
@@ -484,7 +605,15 @@ impl Access for AccessApi {
         }
         let sandbox_id = start.sandbox_id.clone();
         let held = self.admit(&claims, &sandbox_id, OP_EXEC).await?;
-        let inbound = tokio_stream::once(Ok(first)).chain(inbound);
+        let inbound = renewing(
+            inbound,
+            self.renewer(&claims, &sandbox_id, OP_EXEC, &held),
+            |msg: &api::ExecInput| match &msg.input {
+                Some(api::exec_input::Input::Renew(renew)) => Some(&renew.token),
+                _ => None,
+            },
+        );
+        let inbound = tokio_stream::once(Ok(first)).chain(Box::pin(inbound));
         let mut output = self.api.exec_stream(Box::pin(inbound)).await?;
 
         // A command outlives the stream that started it, so ending the
@@ -523,6 +652,14 @@ impl Access for AccessApi {
         };
         let (sandbox_id, command_id) = (start.sandbox_id.clone(), start.command_id.clone());
         let held = self.admit(&claims, &sandbox_id, OP_EXEC).await?;
+        let inbound = renewing(
+            inbound,
+            self.renewer(&claims, &sandbox_id, OP_EXEC, &held),
+            |msg: &api::AttachInput| match &msg.input {
+                Some(api::attach_input::Input::Renew(renew)) => Some(&renew.token),
+                _ => None,
+            },
+        );
         // Typing into a command is as good as starting one: a shell runs what
         // it is told, so what the token typed is the token's to answer for.
         let typer = Typer {
@@ -540,7 +677,7 @@ impl Access for AccessApi {
             }
             msg
         });
-        let inbound = tokio_stream::once(Ok(first)).chain(inbound);
+        let inbound = tokio_stream::once(Ok(first)).chain(Box::pin(inbound));
         let output = self
             .api
             .attach_stream(Box::pin(inbound), claims.user)
@@ -566,11 +703,42 @@ impl Access for AccessApi {
     #[tracing::instrument(skip_all)]
     async fn watch(
         &self,
-        req: Request<api::WatchRequest>,
+        req: Request<tonic::Streaming<api::WatchInput>>,
     ) -> Result<Response<Self::WatchStream>, Status> {
         let claims = self.claims(&req)?;
-        let req = req.into_inner();
+        let mut inbound = req.into_inner();
+        let first = inbound
+            .next()
+            .await
+            .transpose()?
+            .ok_or_else(|| Status::invalid_argument("Watch stream closed before Start"))?;
+        let Some(api::watch_input::Input::Start(req)) = first.input else {
+            return Err(Status::invalid_argument(
+                "first Watch message must be Start",
+            ));
+        };
         let held = self.admit(&claims, &req.sandbox_id, OP_FILES_READ).await?;
+        // Nothing else reads the request side, so the renewals are taken here.
+        let renewals = renewing(
+            inbound,
+            self.renewer(&claims, &req.sandbox_id, OP_FILES_READ, &held),
+            |msg: &api::WatchInput| match &msg.input {
+                Some(api::watch_input::Input::Renew(renew)) => Some(&renew.token),
+                _ => None,
+            },
+        );
+        let closed = held.session.closed.clone();
+        tokio::spawn(async move {
+            tokio::pin!(renewals);
+            loop {
+                tokio::select! {
+                    _ = closed.cancelled() => return,
+                    item = renewals.next() => if item.is_none() {
+                        return;
+                    },
+                }
+            }
+        });
         let stream = self.api.watch_as(req, claims.user).await?;
         Ok(Response::new(Box::pin(until_ended(stream, held))))
     }
@@ -600,6 +768,14 @@ impl Access for AccessApi {
             _ => crate::rfb::Access::View,
         };
         let held = self.admit(&claims, &start.sandbox_id, op).await?;
+        let inbound: BoxStream<api::DisplayInput> = Box::pin(renewing(
+            inbound,
+            self.renewer(&claims, &start.sandbox_id, op, &held),
+            |msg: &api::DisplayInput| match &msg.input {
+                Some(api::display_input::Input::Renew(renew)) => Some(&renew.token),
+                _ => None,
+            },
+        ));
         let helper = match start.protocol() {
             api::DisplayProtocol::H264 => Some(self.encoders.start().await?),
             api::DisplayProtocol::Unspecified | api::DisplayProtocol::Rfb => None,
@@ -801,7 +977,7 @@ impl Access for AccessApi {
 /// Serves `viewer` as H.264 over a Display call, a message each way per
 /// stream message.
 fn relay_h264(
-    mut inbound: tonic::Streaming<api::DisplayInput>,
+    mut inbound: BoxStream<api::DisplayInput>,
     viewer: crate::display::Viewer,
     access: crate::rfb::Access,
     helper: crate::h264::Helper,
@@ -829,7 +1005,7 @@ fn relay_h264(
 
 /// Runs an RFB server for `viewer` over a Display call's byte stream.
 fn relay_rfb(
-    mut inbound: tonic::Streaming<api::DisplayInput>,
+    mut inbound: BoxStream<api::DisplayInput>,
     viewer: crate::display::Viewer,
     access: crate::rfb::Access,
     name: String,
@@ -887,7 +1063,7 @@ mod tests {
         type WatchStream = BoxStream<api::WatchEvent>;
         async fn watch(
             &self,
-            _: Request<api::WatchRequest>,
+            _: Request<tonic::Streaming<api::WatchInput>>,
         ) -> Result<Response<Self::WatchStream>, Status> {
             Err(Status::unimplemented("watch"))
         }
@@ -1110,5 +1286,90 @@ mod tests {
         sessions.end_revoked("sbx_a", 500);
         assert!(sessions.take_revoked("sbx_a", 500).is_empty());
         assert!(sessions.own("sbx_a", "cmd_1", &held.session));
+    }
+
+    /// A renewed stream carries on past the token it was opened with.
+    #[tokio::test]
+    async fn a_renewed_stream_outlives_its_first_token() {
+        let sessions = Arc::new(Sessions::default());
+        let held = sessions.open("sbx_a", 1_000, burrow_common::unix_now_ms() + 200);
+        held.session.extend(burrow_common::unix_now_ms() + 60_000);
+        let pending = tokio_stream::pending::<Result<u32, Status>>();
+        let mut stream = Box::pin(until_ended(pending, held));
+        let outlived = tokio::time::timeout(Duration::from_millis(600), stream.next()).await;
+        assert!(outlived.is_err(), "the stream ended with its first token");
+    }
+
+    /// A renewal does not shield a stream from a revoke of the token that
+    /// opened it.
+    #[tokio::test]
+    async fn a_revoke_ends_a_renewed_stream() {
+        let sessions = Arc::new(Sessions::default());
+        let held = sessions.open("sbx_a", 1_000, burrow_common::unix_now_ms() + 60_000);
+        held.session.extend(burrow_common::unix_now_ms() + 120_000);
+        let pending = tokio_stream::pending::<Result<u32, Status>>();
+        let mut stream = Box::pin(until_ended(pending, held));
+        assert_eq!(sessions.end_revoked("sbx_a", 1_000), 1);
+        let status = stream.next().await.unwrap().unwrap_err();
+        assert!(status.message().contains("revoked"), "{status}");
+        assert!(stream.next().await.is_none());
+    }
+
+    /// A renewal for an earlier expiry than the one in force changes nothing.
+    #[tokio::test]
+    async fn a_renewal_never_shortens_a_stream() {
+        let sessions = Arc::new(Sessions::default());
+        let held = sessions.open("sbx_a", 1_000, burrow_common::unix_now_ms() + 60_000);
+        held.session.extend(burrow_common::unix_now_ms() + 100);
+        let pending = tokio_stream::pending::<Result<u32, Status>>();
+        let mut stream = Box::pin(until_ended(pending, held));
+        let outlived = tokio::time::timeout(Duration::from_millis(500), stream.next()).await;
+        assert!(outlived.is_err(), "the renewal cut the stream short");
+    }
+
+    /// Only a fresh token for the same sandbox, op and user, signed by the
+    /// orchestrator for this node, renews a stream.
+    #[test]
+    fn a_renewal_is_the_same_grant_freshly_issued() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = burrow_common::access::Signer::open(&dir.path().join("key")).unwrap();
+        let keys = RwLock::new(Keys::default());
+        apply_keys(
+            &keys,
+            &[burrow_proto::node::v1::AccessKey {
+                kid: signer.kid().to_string(),
+                public_key: signer.public_key().to_vec(),
+            }],
+        );
+        let token = |sandbox: &str, ops: &[&str], user: &str| {
+            let claims = Claims::new(
+                "node_a",
+                sandbox,
+                ops.iter().map(|op| op.to_string()).collect(),
+                user.to_string(),
+                300,
+            );
+            signer.sign(&claims).unwrap()
+        };
+        let renewal = |token: &str| -> Result<(), Status> {
+            let claims = verify(&keys, token, "node_a")?;
+            renews(&claims, "sbx_a", OP_EXEC, "dev")
+        };
+        assert!(renewal(&token("sbx_a", &[OP_EXEC], "dev")).is_ok());
+        assert!(renewal(&token("sbx_b", &[OP_EXEC], "dev")).is_err());
+        assert!(renewal(&token("sbx_a", &[OP_FILES_READ], "dev")).is_err());
+        assert!(renewal(&token("sbx_a", &[OP_EXEC], "")).is_err());
+        assert!(renewal(&token("sbx_a", &[OP_EXEC], "root")).is_err());
+        let elsewhere = signer
+            .sign(&Claims::new(
+                "node_b",
+                "sbx_a",
+                vec![OP_EXEC.into()],
+                "dev".into(),
+                300,
+            ))
+            .unwrap();
+        assert!(renewal(&elsewhere).is_err());
+        assert!(renewal("not a token").is_err());
     }
 }

@@ -213,6 +213,11 @@ service Burrow {
 // it rather than by the orchestrator. Authenticated by a token from IssueAccess, which
 // names the sandbox and the node: a token is refused for any other sandbox,
 // and by any other node, including after the sandbox moves.
+//
+// A stream ends when the token it was opened with expires, unless the client
+// renews it first: Exec, Attach, Watch and Display each take an AccessRenew
+// message at any point after their first, carrying a fresh token from
+// IssueAccess. A revoke ends a stream at once, renewed or not.
 service Access {
   // Bidirectional and PTY-capable. A command outlives its stream: one whose
   // stream breaks without sending stdin EOF keeps its stdin open for Attach.
@@ -220,7 +225,8 @@ service Access {
   // Follows a running or finished command from any stream, resuming from an
   // output offset, and feeds its stdin, terminal size and signals.
   rpc Attach(stream AttachInput) returns (stream ExecOutput);
-  rpc Watch(WatchRequest) returns (stream WatchEvent);
+  // The first message is the watch; any later one renews the token.
+  rpc Watch(stream WatchInput) returns (stream WatchEvent);
   rpc Fs(FsRequest) returns (FsResponse);
   // A sandbox's display. The first message names the sandbox and the
   // protocol; every later one, either way, carries that protocol's data.
@@ -425,6 +431,7 @@ message DisplayInput {
   oneof input {
     DisplayStart start = 1;
     bytes data = 2;
+    AccessRenew renew = 3;
   }
 }
 
@@ -458,6 +465,15 @@ message IssueAccessRequest {
   string user = 3;
   // 0 selects the default of 300; at most 3600.
   uint32 ttl_secs = 4;
+}
+
+// A fresh token for an Access stream that is already open, sent before the
+// one in force expires. The node takes it when it is valid, names the same
+// sandbox and user, and allows the op the stream was opened for, and keeps
+// the stream open until it expires in turn; it ignores any other. Calls
+// through the orchestrator need none and drop it.
+message AccessRenew {
+  string token = 1;
 }
 
 message RevokeAccessResponse {
@@ -609,6 +625,13 @@ message WatchRequest {
   string path = 2;
   bool is_recursive = 3;
   uint32 interval_ms = 4;
+}
+
+message WatchInput {
+  oneof input {
+    WatchRequest start = 1;
+    AccessRenew renew = 2;
+  }
 }
 
 message WatchEvent {
@@ -1752,6 +1775,7 @@ message ExecInput {
     int32 signal = 4;
     // Close the command's stdin (EOF).
     bool is_stdin_eof = 5;
+    AccessRenew renew = 6;
   }
 }
 
@@ -1823,6 +1847,7 @@ message AttachInput {
     ExecResize resize = 3;
     int32 signal = 4;
     bool is_stdin_eof = 5;
+    AccessRenew renew = 6;
   }
 }
 

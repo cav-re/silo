@@ -3821,6 +3821,11 @@ class AccessStub:
     it rather than by the orchestrator. Authenticated by a token from IssueAccess, which
     names the sandbox and the node: a token is refused for any other sandbox,
     and by any other node, including after the sandbox moves.
+
+    A stream ends when the token it was opened with expires, unless the client
+    renews it first: Exec, Attach, Watch and Display each take an AccessRenew
+    message at any point after their first, carrying a fresh token from
+    IssueAccess. A revoke ends a stream at once, renewed or not.
     """
 
     def __init__(self, channel):
@@ -3839,9 +3844,9 @@ class AccessStub:
                 request_serializer=api__pb2.AttachInput.SerializeToString,
                 response_deserializer=api__pb2.ExecOutput.FromString,
                 _registered_method=True)
-        self.Watch = channel.unary_stream(
+        self.Watch = channel.stream_stream(
                 '/burrow.api.v1.Access/Watch',
-                request_serializer=api__pb2.WatchRequest.SerializeToString,
+                request_serializer=api__pb2.WatchInput.SerializeToString,
                 response_deserializer=api__pb2.WatchEvent.FromString,
                 _registered_method=True)
         self.Fs = channel.unary_unary(
@@ -3886,6 +3891,11 @@ class AccessServicer:
     it rather than by the orchestrator. Authenticated by a token from IssueAccess, which
     names the sandbox and the node: a token is refused for any other sandbox,
     and by any other node, including after the sandbox moves.
+
+    A stream ends when the token it was opened with expires, unless the client
+    renews it first: Exec, Attach, Watch and Display each take an AccessRenew
+    message at any point after their first, carrying a fresh token from
+    IssueAccess. A revoke ends a stream at once, renewed or not.
     """
 
     def Exec(self, request_iterator, context):
@@ -3904,8 +3914,9 @@ class AccessServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def Watch(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+    def Watch(self, request_iterator, context):
+        """The first message is the watch; any later one renews the token.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -3999,9 +4010,9 @@ def add_AccessServicer_to_server(servicer, server):
                     request_deserializer=api__pb2.AttachInput.FromString,
                     response_serializer=api__pb2.ExecOutput.SerializeToString,
             ),
-            'Watch': grpc.unary_stream_rpc_method_handler(
+            'Watch': grpc.stream_stream_rpc_method_handler(
                     servicer.Watch,
-                    request_deserializer=api__pb2.WatchRequest.FromString,
+                    request_deserializer=api__pb2.WatchInput.FromString,
                     response_serializer=api__pb2.WatchEvent.SerializeToString,
             ),
             'Fs': grpc.unary_unary_rpc_method_handler(
@@ -4052,6 +4063,11 @@ class Access:
     it rather than by the orchestrator. Authenticated by a token from IssueAccess, which
     names the sandbox and the node: a token is refused for any other sandbox,
     and by any other node, including after the sandbox moves.
+
+    A stream ends when the token it was opened with expires, unless the client
+    renews it first: Exec, Attach, Watch and Display each take an AccessRenew
+    message at any point after their first, carrying a fresh token from
+    IssueAccess. A revoke ends a stream at once, renewed or not.
     """
 
     @staticmethod
@@ -4109,7 +4125,7 @@ class Access:
             _registered_method=True)
 
     @staticmethod
-    def Watch(request,
+    def Watch(request_iterator,
             target,
             options=(),
             channel_credentials=None,
@@ -4119,11 +4135,11 @@ class Access:
             wait_for_ready=None,
             timeout=None,
             metadata=None):
-        return grpc.experimental.unary_stream(
-            request,
+        return grpc.experimental.stream_stream(
+            request_iterator,
             target,
             '/burrow.api.v1.Access/Watch',
-            api__pb2.WatchRequest.SerializeToString,
+            api__pb2.WatchInput.SerializeToString,
             api__pb2.WatchEvent.FromString,
             options,
             channel_credentials,

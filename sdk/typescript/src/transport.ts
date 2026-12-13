@@ -99,6 +99,19 @@ function bindSignal(call: any, signal: AbortSignal | undefined): () => void {
 /** A token is replaced this long before it expires. */
 const GRANT_MARGIN_MS = 30_000;
 
+/** How often a renewal the orchestrator refused is asked for again. */
+const RENEW_RETRY_MS = 5_000;
+
+/**
+ * @internal How long to wait before renewing a token that expires at
+ * `expiresAtMs`: until {@link GRANT_MARGIN_MS} before, or halfway through a
+ * shorter life.
+ */
+export function renewIn(expiresAtMs: number, nowMs: number): number {
+  const left = Math.max(0, expiresAtMs - nowMs);
+  return left - Math.min(left / 2, GRANT_MARGIN_MS);
+}
+
 /**
  * What a node says about a token that no longer works there: expired,
  * revoked, or for a sandbox that has moved to another node.
@@ -408,6 +421,10 @@ interface Grant {
  * it has expired, been revoked, or the sandbox has moved. A call that sends one
  * message is then made once more; a stream is not, since what it already sent
  * cannot be taken back, and the next one gets a fresh token.
+ *
+ * The node ends a stream when the token it was opened with expires, so an
+ * open stream is sent a fresh token before then, for as long as its request
+ * side is open. A revoke still ends it at once.
  */
 export class Direct {
   private grant?: Promise<Grant>;
@@ -497,6 +514,13 @@ export class Direct {
     timeoutMs?: number,
     signal?: AbortSignal,
   ): AsyncGenerator<Res> {
+    if (method === "Watch") {
+      // On the node a watch is a stream both ways, so its token is renewed.
+      const call = this.duplex(method, timeoutMs, signal);
+      call.write({ start: request });
+      yield* iterate<Res>(call);
+      return;
+    }
     const { client, metadata } = this.target(await this.current());
     const call = client[method]!(request, metadata, this.deadline(timeoutMs));
     const release = bindSignal(call, signal);
@@ -548,10 +572,43 @@ export class Direct {
         const opened = client[method]!(metadata, this.deadline(timeoutMs));
         bindSignal(opened, signal);
         call.open(opened);
+        this.renew(call, grant.expiresAtUnixMs);
       },
       (err) => call.fail(err),
     );
     return call;
+  }
+
+  /**
+   * Sends `call` a fresh token before the one in force, which expires at
+   * `expiresAtMs`, runs out, until the call finishes or its request side is
+   * ended.
+   */
+  private renew(call: LazyCall, expiresAtMs: number): void {
+    let timer: NodeJS.Timeout | undefined;
+    let isDone = false;
+    const stop = () => {
+      isDone = true;
+      clearTimeout(timer);
+    };
+    for (const event of ["error", "end", "status"]) call.once(event, stop);
+    const wait = (ms: number) => {
+      timer = setTimeout(tick, ms);
+      timer.unref();
+    };
+    const tick = async () => {
+      if (isDone || call.isEnded) return;
+      try {
+        const grant = await this.current(true);
+        if (isDone || call.isEnded) return;
+        call.write({ renew: { token: grant.token } });
+        expiresAtMs = grant.expiresAtUnixMs;
+        wait(renewIn(expiresAtMs, Date.now()));
+      } catch {
+        if (Date.now() < expiresAtMs) wait(RENEW_RETRY_MS);
+      }
+    };
+    wait(renewIn(expiresAtMs, Date.now()));
   }
 
   /**
@@ -576,6 +633,8 @@ class LazyCall extends EventEmitter {
   private real?: any;
   private pending: Array<(call: any) => void> = [];
   private cancelled = false;
+  /** Whether the request side has been ended. */
+  isEnded = false;
 
   /** @internal */
   open(call: any): void {
@@ -611,6 +670,7 @@ class LazyCall extends EventEmitter {
   }
 
   end(): void {
+    this.isEnded = true;
     this.apply((call) => call.end());
   }
 
