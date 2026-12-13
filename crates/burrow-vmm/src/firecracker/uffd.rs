@@ -997,6 +997,11 @@ fn serve(
 ) -> io::Result<()> {
     let stream = accept(listener, stop)?;
     let Some(stream) = stream else { return Ok(()) };
+    // Only this VM's VMM may hand over guest memory to be served.
+    let vmm_uid = plan
+        .owner
+        .map_or_else(crate::beneath::own_uid, |(uid, _)| uid);
+    crate::beneath::expect_peer(std::os::fd::AsFd::as_fd(&stream), vmm_uid)?;
     // As soon as Firecracker connects, while the peer is the process that
     // did: its pid could be reused while the layout is waited for.
     let mut blocks = if plan.is_huge_page_fill_enabled {

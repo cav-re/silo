@@ -298,13 +298,17 @@ impl Dir {
     /// Connects to the socket `rel`, served by the directory's owner.
     pub fn connect(&self, rel: impl AsRef<Path>) -> io::Result<std::os::unix::net::UnixStream> {
         let socket = self.socket(rel.as_ref())?;
-        std::os::unix::net::UnixStream::connect(&socket)
+        let stream = std::os::unix::net::UnixStream::connect(&socket)?;
+        expect_peer(stream.as_fd(), self.owner()?)?;
+        Ok(stream)
     }
 
     /// [`Dir::connect`], without blocking.
     pub async fn connect_async(&self, rel: impl AsRef<Path>) -> io::Result<tokio::net::UnixStream> {
         let socket = self.socket(rel.as_ref())?;
-        tokio::net::UnixStream::connect(&socket).await
+        let stream = tokio::net::UnixStream::connect(&socket).await?;
+        expect_peer(stream.as_fd(), self.owner()?)?;
+        Ok(stream)
     }
 
     /// The socket `rel`, to connect to: through its descriptor on Linux.
@@ -451,6 +455,42 @@ fn own_fd(fd: BorrowedFd<'_>, owner: Option<(u32, u32)>, mode: Option<u32>) -> i
     #[cfg(not(target_os = "linux"))]
     nix::sys::stat::fchmod(fd, Mode::from_bits_truncate(mode as _))?;
     Ok(())
+}
+
+/// The uid of the process on the other end of a Unix socket, as it was when
+/// it bound or connected.
+pub fn peer_uid(socket: BorrowedFd<'_>) -> io::Result<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let cred =
+            nix::sys::socket::getsockopt(&socket, nix::sys::socket::sockopt::PeerCredentials)?;
+        Ok(cred.uid())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: socket is a live descriptor and both out-pointers are valid.
+        if unsafe { libc::getpeereid(socket.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(uid)
+    }
+}
+
+/// Refuses a connection whose peer is not `uid`.
+pub fn expect_peer(socket: BorrowedFd<'_>, uid: u32) -> io::Result<()> {
+    match peer_uid(socket)? {
+        peer if peer == uid => Ok(()),
+        peer => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("the socket's peer is uid {peer}, not {uid}"),
+        )),
+    }
+}
+
+/// The uid burrowd runs as, which an unjailed VMM runs as too.
+pub fn own_uid() -> u32 {
+    nix::unistd::geteuid().as_raw()
 }
 
 /// `path` split into its directory, held open and trusted, and its last
@@ -672,10 +712,23 @@ mod tests {
     fn a_socket_is_connected_to_beneath_its_directory() {
         let root = scratch("socket");
         let listener = std::os::unix::net::UnixListener::bind(root.join("api.sock")).unwrap();
-        connect(&root.join("api.sock")).unwrap();
+        let stream = connect(&root.join("api.sock")).unwrap();
+        assert_eq!(peer_uid(stream.as_fd()).unwrap(), own_uid());
+        Dir::open(&root)
+            .unwrap()
+            .own("api.sock", None, 0o600)
+            .unwrap();
         drop(listener);
         std::fs::write(root.join("file"), b"x").unwrap();
         assert!(connect(&root.join("file")).is_err(), "not a socket");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_peer_that_is_not_the_expected_uid_is_refused() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        expect_peer(a.as_fd(), own_uid()).unwrap();
+        let err = expect_peer(a.as_fd(), own_uid() + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
