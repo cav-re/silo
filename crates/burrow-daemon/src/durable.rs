@@ -275,7 +275,7 @@ pub struct Stamp {
 impl Stamp {
     pub fn of(path: &Path) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::metadata(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
         Ok(Self {
             ino: meta.ino(),
             size: meta.len(),
@@ -353,7 +353,7 @@ impl LocalState {
 /// What this node last stored of a sandbox, when it is of this build's
 /// format.
 pub async fn load_local(workdir: &Path) -> Option<LocalState> {
-    let bytes = tokio::fs::read(workdir.join(LOCAL)).await.ok()?;
+    let bytes = burrow_vmm::beneath::read(&workdir.join(LOCAL)).ok()?;
     let mut local: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     is_current(local.get_mut("manifest")?)
         .then(|| serde_json::from_value(local).ok())
@@ -1400,8 +1400,7 @@ async fn stage_logs(
 /// A plan file's offsets: little-endian `u64`s, the page-fault handler's
 /// format. One that cannot be read is empty, since a plan only saves faults.
 async fn read_offsets(path: &Path) -> Vec<u64> {
-    tokio::fs::read(path)
-        .await
+    burrow_vmm::beneath::read(path)
         .unwrap_or_default()
         .as_chunks::<8>()
         .0
@@ -1423,7 +1422,8 @@ pub async fn merge_working_set(workdir: &Path, plan: &str) -> std::io::Result<bo
     offsets.dedup();
     let bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
     let temp = workdir.join(format!(".{plan}.merging"));
-    tokio::fs::write(&temp, bytes).await?;
+    let _ = tokio::fs::remove_file(&temp).await;
+    burrow_vmm::beneath::write(&temp, &bytes)?;
     tokio::fs::rename(&temp, workdir.join(plan)).await?;
     Ok(true)
 }

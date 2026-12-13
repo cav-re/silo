@@ -63,7 +63,7 @@ impl VmmProcess {
             let is_listening = tokio::task::spawn_blocking(move || {
                 let slice = Instant::now() + SOCKET_SLICE;
                 while Instant::now() < slice {
-                    if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                    if crate::beneath::connect(&path).is_ok() {
                         return true;
                     }
                     std::thread::sleep(SOCKET_POLL);
@@ -148,9 +148,16 @@ impl VmmProcess {
 
 /// The last `n` lines of a log.
 pub(crate) async fn tail(path: &Path, n: usize) -> String {
-    let Ok(text) = tokio::fs::read_to_string(path).await else {
+    let mut text = String::new();
+    let Ok(mut file) = crate::console::open_log(path) else {
         return String::new();
     };
+    if tokio::io::AsyncReadExt::read_to_string(&mut file, &mut text)
+        .await
+        .is_err()
+    {
+        return String::new();
+    }
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }

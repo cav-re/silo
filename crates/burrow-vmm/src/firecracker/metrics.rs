@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -55,13 +54,13 @@ impl MetricsPipe {
             nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         )
         .map_err(std::io::Error::from)?;
-        if let Some((uid, gid)) = owner {
-            std::os::unix::fs::chown(&path, Some(uid), Some(gid))?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&path)?;
+        let dir = crate::beneath::Dir::open(workdir)?;
+        dir.own(METRICS_FIFO, owner, 0o600)?;
+        let file = dir.open_with(
+            METRICS_FIFO,
+            nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK,
+            0,
+        )?;
         Ok(Self {
             state: Mutex::new(State {
                 file,

@@ -7,7 +7,7 @@
 //! page cache, where a copy of its own would be read from disk.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 const XATTR: &str = "system.posix_acl_access";
@@ -34,13 +34,22 @@ struct Entry {
 /// `uid`'s read access to a file, taken away when dropped.
 #[derive(Debug)]
 pub(crate) struct Grant {
-    path: PathBuf,
+    /// The file, held from the grant to its end, so neither reaches another.
+    file: crate::beneath::Pinned,
     uid: u32,
 }
 
 impl Grant {
     pub(crate) fn read(path: &Path, uid: u32) -> io::Result<Self> {
-        edit(path, |entries| {
+        let (dir, name) = crate::beneath::split(path)?;
+        let file = dir.pin(name)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(format!(
+                "{} is not a file",
+                path.display()
+            )));
+        }
+        edit(file.path(), |entries| {
             entries.retain(|e| !(e.tag == USER && e.id == uid));
             entries.push(Entry {
                 tag: USER,
@@ -48,20 +57,17 @@ impl Grant {
                 perm: READ,
             });
         })?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            uid,
-        })
+        Ok(Self { file, uid })
     }
 }
 
 impl Drop for Grant {
     fn drop(&mut self) {
         let uid = self.uid;
-        if let Err(err) = edit(&self.path, |entries| {
+        if let Err(err) = edit(self.file.path(), |entries| {
             entries.retain(|e| !(e.tag == USER && e.id == uid))
         }) {
-            tracing::warn!(path = %self.path.display(), uid, %err, "could not take back read access");
+            tracing::warn!(uid, %err, "could not take back read access");
         }
     }
 }

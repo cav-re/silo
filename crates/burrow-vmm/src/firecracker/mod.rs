@@ -373,8 +373,8 @@ impl MicroVm {
         let start = Instant::now();
         let deadline = start + timeout;
         loop {
-            if let Ok(text) = tokio::fs::read_to_string(&console_log).await
-                && text.contains(marker)
+            if let Ok(text) = crate::beneath::read(&console_log)
+                && String::from_utf8_lossy(&text).contains(marker)
             {
                 return Ok(start.elapsed());
             }
@@ -462,7 +462,9 @@ impl MicroVm {
         below: &[String],
     ) -> Result<crate::Sealing> {
         let relative = format!("{}/{mem_file}", crate::scratch::DIR);
-        let plain = self.spec.workdir.join(&relative);
+        // The tmpfs is the VMM's, so it is held open and named through.
+        let at = crate::beneath::Dir::open(&self.spec.workdir)?.at(&relative)?;
+        let plain = at.path().to_path_buf();
         crate::snapfile::replace_target(&plain).await?;
         let guest_mib = self.spec.memory.mib + self.spec.memory.hotplug_mib;
         let raised = self
@@ -521,7 +523,7 @@ impl MicroVm {
             phases.mark("seal");
             tracing::debug!(vm_id, ?kind, pages, %phases, "sealed snapshot written");
             let _ = tokio::fs::remove_file(&plain).await;
-            drop(raised);
+            drop((raised, at));
             sealed.map_err(Error::from)
         }))
     }
@@ -554,7 +556,7 @@ impl MicroVm {
         if let Some(memory) = &self.memory {
             return Ok(memory.served_pages());
         }
-        let file = std::fs::File::open(path)?;
+        let file = crate::beneath::open(path)?;
         let mut map = crate::memfile::PageMap::new(file.metadata()?.len() / crate::memfile::PAGE);
         for (start, end) in crate::memfile::Extents::extents(&crate::memfile::Seek, &file)? {
             map.insert_bytes(start, end);
@@ -665,7 +667,8 @@ impl MicroVm {
         }
         // The snapshot brings its own devices, and a display binds its
         // socket while it loads.
-        let has_display = self.spec.workdir.join(crate::DISPLAY_UDS).exists();
+        let has_display = std::fs::symlink_metadata(self.spec.workdir.join(crate::DISPLAY_UDS))
+            .is_ok_and(|meta| std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()));
         if has_display != self.spec.devices.display.is_some() {
             let _ = self.process.kill().await;
             return Err(Error::Snapshot(format!(
@@ -821,10 +824,9 @@ impl MicroVm {
             Some(name) => self.spec.workdir.join(name),
             None => self.spec.workdir.join(SNAPSHOT_MEM_FILE),
         };
-        let is_foreign =
-            self.config.jail.as_ref().is_some_and(|jail| {
-                std::fs::metadata(&base).is_ok_and(|meta| meta.uid() != jail.uid)
-            });
+        let is_foreign = self.config.jail.as_ref().is_some_and(|jail| {
+            std::fs::symlink_metadata(&base).is_ok_and(|meta| meta.uid() != jail.uid)
+        });
         is_foreign || crate::sealed::is_sealed(&base).unwrap_or(false)
     }
 

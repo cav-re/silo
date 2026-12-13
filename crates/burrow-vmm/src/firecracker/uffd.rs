@@ -232,8 +232,7 @@ impl Backing {
         })
     }
 
-    fn map(path: &Path) -> io::Result<Self> {
-        let file = std::fs::File::open(path)?;
+    fn map(file: &std::fs::File) -> io::Result<Self> {
         let len = file.metadata()?.len() as usize;
         if len == 0 {
             return Err(io::Error::other("snapshot memory file is empty"));
@@ -298,13 +297,13 @@ impl Layer {
                 source: None,
             });
         }
-        let file = std::fs::File::open(path)?;
+        let file = crate::beneath::open(path)?;
         let pages = match &source {
             Some(source) => memfile::Layer::full(file.metadata()?.len(), source.extents()),
             None => memfile::open_layer(path, &file, index)?,
         };
         Ok(Self {
-            backing: Some(Backing::map(path)?),
+            backing: Some(Backing::map(&file)?),
             sealed: None,
             pages,
             source,
@@ -713,7 +712,7 @@ impl std::fmt::Debug for MemoryPlan {
 /// A plan that cannot be read is not an error. It is an optimisation, and a
 /// guest that faults its own pages in is merely slower.
 fn read_plan(path: &Path) -> Vec<u64> {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = crate::beneath::read(path) else {
         return Vec::new();
     };
     bytes
@@ -732,7 +731,7 @@ fn write_plan(path: &Path, offsets: &[u64]) -> io::Result<()> {
     // Written via a temporary: a truncated plan would populate the wrong
     // pages, which is worse than having none.
     let temp = path.with_extension("recording");
-    std::fs::write(&temp, bytes)?;
+    crate::beneath::write(&temp, &bytes)?;
     std::fs::rename(&temp, path)
 }
 
@@ -897,12 +896,8 @@ impl UffdBackend {
         // to this socket, which burrowd created as root. Ownership is handed
         // over rather than the mode widened, so nothing else on the host gains
         // a path into a sandbox's guest memory.
-        if let Some((uid, gid)) = owner {
-            std::os::unix::fs::chown(&socket_path, Some(uid), Some(gid))?;
-            std::fs::set_permissions(
-                &socket_path,
-                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
-            )?;
+        if owner.is_some() {
+            crate::beneath::own(&socket_path, owner, 0o600)?;
         }
 
         let layers: Vec<Layer> = chain
@@ -1729,7 +1724,7 @@ mod tests {
         ) -> Layer {
             let mem = self.dir.join("snapshot.mem");
             Layer {
-                backing: Some(Backing::map(&mem).unwrap()),
+                backing: Some(Backing::map(&std::fs::File::open(&mem).unwrap()).unwrap()),
                 sealed: None,
                 pages: memfile::Layer::full(PAGES * memfile::PAGE, defined),
                 source,

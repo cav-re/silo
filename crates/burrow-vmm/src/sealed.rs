@@ -109,7 +109,7 @@ impl Header {
 
 /// The owner of the sealed file at `path`, or `None` for a plain one.
 pub fn owner(path: &Path) -> io::Result<Option<String>> {
-    Ok(Header::read(&File::open(path)?)?.map(|header| header.owner))
+    Ok(Header::read(&crate::beneath::open(path)?)?.map(|header| header.owner))
 }
 
 /// Whether the file at `path` is sealed.
@@ -128,7 +128,7 @@ pub struct SealedFile {
 impl SealedFile {
     /// Opens the sealed file at `path` with its owner's key from `keys`.
     pub fn open(path: &Path, keys: &Keys) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let file = crate::beneath::open(path)?;
         let header = Header::read(&file)?
             .ok_or_else(|| io::Error::other(format!("{} is not sealed", path.display())))?;
         let key = keys.get(&header.owner).ok_or_else(|| {
@@ -295,7 +295,7 @@ pub fn seal(
     sealer: &Sealer,
     zeroes: &Zeroes<'_>,
 ) -> io::Result<()> {
-    let source = File::open(plain)?;
+    let source = crate::beneath::open(plain)?;
     seal_from(
         &|buf: &mut [u8], offset: u64| read_or_zero(&source, buf, offset),
         map,
@@ -378,7 +378,7 @@ pub fn seal_from(
 /// Seals the plain memory file at `path`, layer `index` of its chain, in
 /// place: the sealed file replaces it by rename.
 pub fn seal_in_place(path: &Path, index: usize, sealer: &Sealer) -> io::Result<()> {
-    let file = File::open(path)?;
+    let file = crate::beneath::open(path)?;
     let layer = crate::memfile::open_layer(path, &file, index)?;
     let mut map = PageMap::new(layer.len.div_ceil(PAGE));
     for &(start, end) in &layer.defined {
@@ -429,7 +429,7 @@ pub fn unseal(path: &Path, keys: &Keys, out: &Path) -> io::Result<()> {
 
 /// The pages a full memory image holds data in, by its extents.
 pub fn full_map(path: &Path) -> io::Result<PageMap> {
-    let file = File::open(path)?;
+    let file = crate::beneath::open(path)?;
     let mut map = PageMap::new(file.metadata()?.len().div_ceil(PAGE));
     for (start, end) in crate::memfile::data_extents(&file)? {
         map.insert_bytes(start, end);
@@ -543,7 +543,7 @@ impl LayerFile {
         keys: &Keys,
         extents: &dyn crate::memfile::Extents,
     ) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let file = crate::beneath::open(path)?;
         if Header::read(&file)?.is_some() {
             return SealedFile::open(path, keys).map(|sealed| Self::Sealed(Box::new(sealed)));
         }

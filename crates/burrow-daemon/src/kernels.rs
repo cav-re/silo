@@ -352,9 +352,8 @@ async fn inspect_with(path: &Path, config: Option<&Path>) -> Result<Inspected, S
             detected: Arc::clone(detected),
         });
     }
-    let image = tokio::fs::read(path)
-        .await
-        .map_err(|err| format!("{}: {err}", path.display()))?;
+    let image =
+        burrow_vmm::beneath::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
     let config = match config {
         Some(config) => tokio::fs::read_to_string(config).await.ok(),
         None => None,

@@ -231,7 +231,8 @@ impl ChVm {
         // Memory, config and state were all read in at startup, so nothing
         // here is needed any longer.
         drop(grant);
-        let _ = tokio::fs::remove_dir_all(spec.workdir.join(&restore_dir)).await;
+        let _ = crate::beneath::Dir::open(&spec.workdir)
+            .and_then(|workdir| workdir.remove_dir_all(&restore_dir));
         if let Err(err) = loaded {
             vm.stop().await;
             return Err(vm.explain(err).await);
@@ -468,7 +469,7 @@ impl ChVm {
         let path = self.workdir.join(CONSOLE_SOCK);
         let deadline = Instant::now() + SOCKET_TIMEOUT;
         let stream = loop {
-            match tokio::net::UnixStream::connect(&path).await {
+            match crate::beneath::connect_async(&path).await {
                 Ok(stream) => break stream,
                 Err(_) if Instant::now() < deadline => tokio::time::sleep(POLL).await,
                 Err(err) => return Err(err.into()),
@@ -536,12 +537,14 @@ impl Machine for ChVm {
             Some(_) => format!("{}/{SNAPSHOT_DIR}", crate::scratch::DIR),
             None => SNAPSHOT_DIR.to_string(),
         };
-        let dir = self.workdir.join(&relative);
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await?;
-        if let Some(jail) = &self.jail {
-            std::os::unix::fs::chown(&dir, Some(jail.uid), Some(jail.gid))?;
-        }
+        let workdir = crate::beneath::Dir::open(&self.workdir)?;
+        workdir.remove_dir_all(&relative)?;
+        workdir.create_dir(&relative, 0o700)?;
+        workdir.own(
+            &relative,
+            self.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
+            0o700,
+        )?;
         let raised = self
             .seal
             .as_ref()
@@ -555,23 +558,26 @@ impl Machine for ChVm {
                     &json!({ "destination_url": format!("file://{}", destination.display()) }),
                 )
                 .await?;
+            // What the VMM wrote is read beneath the directory it wrote it to.
+            let dumped = workdir.dir(&relative)?;
             let packed = Packed {
-                config: serde_json::from_slice(&tokio::fs::read(dir.join("config.json")).await?)?,
-                state: serde_json::from_slice(&tokio::fs::read(dir.join("state.json")).await?)?,
+                config: serde_json::from_slice(&dumped.read("config.json")?)?,
+                state: serde_json::from_slice(&dumped.read("state.json")?)?,
                 last_host_port: crate::vsock::highest_port(&self.workdir.join(VSOCK_UDS)),
             };
-            let state = self.workdir.join(format!("{STATE_FILE}.next"));
-            tokio::fs::write(&state, serde_json::to_vec(&packed)?).await?;
-            tokio::fs::rename(&state, self.workdir.join(STATE_FILE)).await?;
-            let ranges = dir.join("memory-ranges");
+            let state = format!("{STATE_FILE}.next");
+            workdir.remove_file(&state)?;
+            workdir.write(&state, &serde_json::to_vec(&packed)?)?;
+            workdir.rename(&state, STATE_FILE)?;
+            let ranges = dumped.at("memory-ranges")?;
             let memory = self.workdir.join(MEMORY_FILE);
             match &self.seal {
                 Some(sealer) => {
                     let sealer = sealer.clone();
                     tokio::task::spawn_blocking(move || {
-                        let map = crate::sealed::full_map(&ranges)?;
+                        let map = crate::sealed::full_map(ranges.path())?;
                         crate::sealed::seal(
-                            &ranges,
+                            ranges.path(),
                             &map,
                             &memory,
                             &sealer,
@@ -581,7 +587,7 @@ impl Machine for ChVm {
                     .await
                     .map_err(std::io::Error::other)??;
                 }
-                None => tokio::fs::rename(&ranges, &memory).await?,
+                None => tokio::fs::rename(ranges.path(), &memory).await?,
             }
             for name in [STATE_FILE, MEMORY_FILE] {
                 crate::snapfile::restrict(&self.workdir.join(name)).await?;
@@ -589,7 +595,7 @@ impl Machine for ChVm {
             Ok::<_, Error>(())
         }
         .await;
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let _ = workdir.remove_dir_all(&relative);
         drop(raised);
         written
     }
@@ -770,8 +776,8 @@ async fn unpack(
     spec: &MachineSpec,
     jail: Option<&ChJail>,
 ) -> Result<(String, Value, u32, Option<crate::acl::Grant>)> {
-    let packed: Packed =
-        serde_json::from_slice(&tokio::fs::read(spec.workdir.join(STATE_FILE)).await?)?;
+    let workdir = crate::beneath::Dir::open(&spec.workdir)?;
+    let packed: Packed = serde_json::from_slice(&workdir.read(STATE_FILE)?)?;
     let last_host_port = last_host_port(&packed);
     let mut state = packed.state;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -792,32 +798,38 @@ async fn unpack(
         true => format!("{}/{RESTORE_DIR}", crate::scratch::DIR),
         false => RESTORE_DIR.to_string(),
     };
-    let dir = spec.workdir.join(&relative);
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    tokio::fs::create_dir_all(&dir).await?;
-    tokio::fs::write(dir.join("config.json"), serde_json::to_vec(&written)?).await?;
-    tokio::fs::write(dir.join("state.json"), serde_json::to_vec(&state)?).await?;
-    let ranges = dir.join("memory-ranges");
+    workdir.remove_dir_all(&relative)?;
+    workdir.create_dir(&relative, 0o700)?;
+    let dir = workdir.dir(&relative)?;
+    dir.write("config.json", &serde_json::to_vec(&written)?)?;
+    dir.write("state.json", &serde_json::to_vec(&state)?)?;
+    let ranges = dir.at("memory-ranges")?;
     // A warm snapshot's memory is shared by every sandbox restored from it,
     // and only burrowd may open it.
+    let memory_file = workdir.pin(MEMORY_FILE)?;
     let shared = match jail {
-        Some(jail) if !is_sealed && !is_owned_by(&memory, jail).await? => Some(jail),
+        Some(jail)
+            if !is_sealed
+                && std::os::unix::fs::MetadataExt::uid(&memory_file.metadata()?) != jail.uid =>
+        {
+            Some(jail)
+        }
         _ => None,
     };
     if is_sealed {
-        let (memory, ranges) = (memory.clone(), ranges.clone());
+        let (memory, ranges) = (memory.clone(), ranges.path().to_path_buf());
         let keys = spec.restore.memory.keys.clone();
         tokio::task::spawn_blocking(move || crate::sealed::unseal(&memory, &keys, &ranges))
             .await
             .map_err(std::io::Error::other)??;
     } else if shared.is_none() {
-        tokio::fs::hard_link(&memory, &ranges).await?;
+        memory_file.link_to(ranges.path())?;
     }
     if let Some(jail) = jail {
-        own(&dir, jail).await?;
+        own(&dir, jail)?;
     }
     let grant = match shared {
-        Some(jail) => share(&memory, &ranges, jail).await?,
+        Some(jail) => share(memory, memory_file, ranges, jail).await?,
         None => None,
     };
     Ok((relative, vm_config, last_host_port, grant))
@@ -827,25 +839,26 @@ async fn unpack(
 /// until the restore has, so every restore reads the one page cache. On a
 /// filesystem without ACLs the VMM is given a copy of its own, which shares
 /// the file's blocks where the filesystem can.
-async fn share(memory: &Path, ranges: &Path, jail: &ChJail) -> Result<Option<crate::acl::Grant>> {
-    let (memory, ranges, uid, gid) = (
-        memory.to_path_buf(),
-        ranges.to_path_buf(),
-        jail.uid,
-        jail.gid,
-    );
+async fn share(
+    memory: PathBuf,
+    file: crate::beneath::Pinned,
+    ranges: crate::beneath::At,
+    jail: &ChJail,
+) -> Result<Option<crate::acl::Grant>> {
+    let (uid, gid) = (jail.uid, jail.gid);
     let grant = tokio::task::spawn_blocking(move || {
-        std::fs::hard_link(&memory, &ranges)?;
+        let ranges = ranges.path();
+        file.link_to(ranges)?;
         match crate::acl::Grant::read(&memory, uid) {
             Ok(grant) => Ok(Some(grant)),
             Err(err) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => {
-                std::fs::remove_file(&ranges)?;
-                crate::memfile::copy_preserving_holes(&memory, &ranges)?;
-                std::os::unix::fs::chown(&ranges, Some(uid), Some(gid))?;
+                std::fs::remove_file(ranges)?;
+                crate::memfile::copy_preserving_holes(&memory, ranges)?;
+                crate::beneath::own(ranges, Some((uid, gid)), 0o600)?;
                 Ok(None)
             }
             Err(err) => {
-                let _ = std::fs::remove_file(&ranges);
+                let _ = std::fs::remove_file(ranges);
                 Err(err)
             }
         }
@@ -853,11 +866,6 @@ async fn share(memory: &Path, ranges: &Path, jail: &ChJail) -> Result<Option<cra
     .await
     .map_err(std::io::Error::other)??;
     Ok(grant)
-}
-
-async fn is_owned_by(path: &Path, jail: &ChJail) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt as _;
-    Ok(tokio::fs::metadata(path).await?.uid() == jail.uid)
 }
 
 /// Mounts the tmpfs a VM sealing its memory snapshots into and restores
@@ -875,21 +883,12 @@ fn mount_scratch(spec: &MachineSpec, config: &CloudHypervisorConfig) -> Result<(
 
 /// Hands a directory the daemon wrote, and everything in it, to the jailed
 /// VMM: it alone may enter it, and read and write what is in it.
-async fn own(dir: &Path, jail: &ChJail) -> Result<()> {
-    let (dir, uid, gid) = (dir.to_path_buf(), jail.uid, jail.gid);
-    tokio::task::spawn_blocking(move || {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            std::os::unix::fs::chown(&path, Some(uid), Some(gid))?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok::<_, std::io::Error>(())
-    })
-    .await
-    .map_err(std::io::Error::other)??;
+fn own(dir: &crate::beneath::Dir, jail: &ChJail) -> Result<()> {
+    let owner = Some((jail.uid, jail.gid));
+    dir.own_self(owner, 0o700)?;
+    for name in dir.names()? {
+        dir.own(&name, owner, 0o600)?;
+    }
     Ok(())
 }
 
@@ -1055,12 +1054,14 @@ async fn capture_console(
     if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    if let Some(jail) = jail {
-        std::os::unix::fs::chown(&path, Some(jail.uid), Some(jail.gid))?;
-    }
-    let pipe = tokio::net::unix::pipe::OpenOptions::new()
-        .read_write(true)
-        .open_receiver(&path)?;
+    let dir = crate::beneath::Dir::open(workdir)?;
+    dir.own(CONSOLE_PIPE, jail.map(|jail| (jail.uid, jail.gid)), 0o600)?;
+    let fifo = dir.open_with(
+        CONSOLE_PIPE,
+        nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_NONBLOCK,
+        0,
+    )?;
+    let pipe = tokio::net::unix::pipe::Receiver::from_file(fifo)?;
     Ok(Some(crate::console::capture(workdir, vec![pipe])?))
 }
 

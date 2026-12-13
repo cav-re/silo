@@ -139,8 +139,15 @@ pub async fn tail(workdir: &Path, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
+/// Opens a log in a VM's working directory, which its VMM could have
+/// replaced with a link anywhere.
+pub(crate) fn open_log(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let (dir, name) = crate::beneath::split(path)?;
+    Ok(tokio::fs::File::from_std(dir.file(name)?))
+}
+
 async fn read_tail(path: &Path, max_bytes: u64) -> (Vec<u8>, bool) {
-    let Ok(mut file) = tokio::fs::File::open(path).await else {
+    let Ok(mut file) = open_log(path) else {
         return (Vec::new(), false);
     };
     let len = file.metadata().await.map_or(0, |meta| meta.len());
@@ -186,7 +193,7 @@ pub async fn wait_for_kernel_crash(workdir: &Path) -> String {
     let path = workdir.join(LOG);
     let (mut read, mut pending) = (0u64, Vec::new());
     loop {
-        if let Ok(mut file) = tokio::fs::File::open(&path).await {
+        if let Ok(mut file) = open_log(&path) {
             let len = file.metadata().await.map_or(0, |meta| meta.len());
             if len < read {
                 (read, pending) = (0, Vec::new());

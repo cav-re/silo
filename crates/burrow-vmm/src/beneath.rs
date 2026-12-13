@@ -45,6 +45,21 @@ impl Pinned {
     pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
         File::from(self.fd.try_clone()?).metadata()
     }
+
+    /// Links what is pinned at `to`, a path that names nothing yet.
+    pub fn link_to(&self, to: &Path) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        nix::unistd::linkat(
+            nix::fcntl::AT_FDCWD,
+            &self.path,
+            nix::fcntl::AT_FDCWD,
+            to,
+            nix::fcntl::AtFlags::AT_SYMLINK_FOLLOW,
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        std::fs::hard_link(&self.path, to)?;
+        Ok(())
+    }
 }
 
 impl AsRef<Path> for Pinned {
@@ -92,6 +107,24 @@ impl Dir {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The directory's path through its descriptor on Linux, for paths
+    /// beneath it that [`split`] then takes: valid while it is held.
+    pub fn through(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        return proc_fd(&self.fd);
+        #[cfg(not(target_os = "linux"))]
+        return self.path.clone();
+    }
+
+    /// The names in the directory.
+    pub fn names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        #[cfg(target_os = "linux")]
+        let listed = std::fs::read_dir(proc_fd(&self.fd))?;
+        #[cfg(not(target_os = "linux"))]
+        let listed = std::fs::read_dir(&self.path)?;
+        listed.map(|entry| Ok(entry?.file_name())).collect()
     }
 
     /// The uid the directory belongs to, which is who its VMM runs as.
@@ -186,9 +219,13 @@ impl Dir {
         &self,
         rel: impl AsRef<Path>,
         owner: Option<(u32, u32)>,
-        mode: u32,
+        mode: impl Into<Option<u32>>,
     ) -> io::Result<()> {
-        own_fd(self.resolve(rel.as_ref(), PIN, 0)?.as_fd(), owner, mode)
+        own_fd(
+            self.resolve(rel.as_ref(), PIN, 0)?.as_fd(),
+            owner,
+            mode.into(),
+        )
     }
 
     /// Hands `rel` to `owner` with `mode`, refusing a symlink. macOS opens no
@@ -199,7 +236,7 @@ impl Dir {
         &self,
         rel: impl AsRef<Path>,
         owner: Option<(u32, u32)>,
-        mode: u32,
+        mode: impl Into<Option<u32>>,
     ) -> io::Result<()> {
         let at = self.at(rel)?;
         if std::fs::symlink_metadata(at.path())?.is_symlink() {
@@ -207,18 +244,24 @@ impl Dir {
         }
         let (uid, gid) = owner.unzip();
         std::os::unix::fs::lchown(at.path(), uid, gid)?;
-        nix::sys::stat::fchmodat(
-            nix::fcntl::AT_FDCWD,
-            at.path(),
-            Mode::from_bits_truncate(mode as _),
-            nix::sys::stat::FchmodatFlags::NoFollowSymlink,
-        )?;
+        if let Some(mode) = mode.into() {
+            nix::sys::stat::fchmodat(
+                nix::fcntl::AT_FDCWD,
+                at.path(),
+                Mode::from_bits_truncate(mode as _),
+                nix::sys::stat::FchmodatFlags::NoFollowSymlink,
+            )?;
+        }
         Ok(())
     }
 
     /// Hands the directory itself to `owner` with `mode`.
-    pub fn own_self(&self, owner: Option<(u32, u32)>, mode: u32) -> io::Result<()> {
-        own_fd(self.fd.as_fd(), owner, mode)
+    pub fn own_self(
+        &self,
+        owner: Option<(u32, u32)>,
+        mode: impl Into<Option<u32>>,
+    ) -> io::Result<()> {
+        own_fd(self.fd.as_fd(), owner, mode.into())
     }
 
     /// Makes the directory `rel` with `mode`, beneath this one.
@@ -337,8 +380,8 @@ fn open_beneath(dir: &OwnedFd, rel: &Path, flags: OFlag, mode: u32) -> io::Resul
 }
 
 #[cfg(target_os = "linux")]
-fn proc_fd(fd: &OwnedFd) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+fn proc_fd(fd: impl AsFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd()))
 }
 
 fn not_a_socket(path: &Path) -> io::Error {
@@ -367,7 +410,7 @@ fn regular(file: File) -> io::Result<File> {
 
 /// Sets the owner and mode of what `fd` is open on, which may be open with
 /// `O_PATH`.
-fn own_fd(fd: BorrowedFd<'_>, owner: Option<(u32, u32)>, mode: u32) -> io::Result<()> {
+fn own_fd(fd: BorrowedFd<'_>, owner: Option<(u32, u32)>, mode: Option<u32>) -> io::Result<()> {
     let (uid, gid) = owner.unzip();
     // SAFETY: fd is a live descriptor and the empty path is NUL-terminated;
     // AT_EMPTY_PATH makes the call act on fd itself.
@@ -393,18 +436,18 @@ fn own_fd(fd: BorrowedFd<'_>, owner: Option<(u32, u32)>, mode: u32) -> io::Resul
     if owned != 0 {
         return Err(io::Error::last_os_error());
     }
+    let Some(mode) = mode else {
+        return Ok(());
+    };
     // An O_PATH descriptor takes no fchmod, but its /proc link reaches
     // exactly its inode.
     #[cfg(target_os = "linux")]
-    {
-        let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
-        nix::sys::stat::fchmodat(
-            nix::fcntl::AT_FDCWD,
-            path.as_str(),
-            Mode::from_bits_truncate(mode),
-            nix::sys::stat::FchmodatFlags::FollowSymlink,
-        )?;
-    }
+    nix::sys::stat::fchmodat(
+        nix::fcntl::AT_FDCWD,
+        proc_fd(fd).as_path(),
+        Mode::from_bits_truncate(mode),
+        nix::sys::stat::FchmodatFlags::FollowSymlink,
+    )?;
     #[cfg(not(target_os = "linux"))]
     nix::sys::stat::fchmod(fd, Mode::from_bits_truncate(mode as _))?;
     Ok(())
@@ -460,8 +503,31 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     dir.write(name, bytes)
 }
 
+/// Links the regular file at `from` at `to`, a path that names nothing yet.
+/// A plain `link` would link a symlink at `from` itself, for whatever later
+/// opens `to` to follow.
+pub fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
+    let (dir, name) = split(from)?;
+    let file = dir.pin(name)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", from.display()),
+        ));
+    }
+    file.link_to(to)
+}
+
+/// Copies the regular file at `from` over the one at `to`, creating it
+/// readable by its owner alone.
+pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+    let mut source = open(from)?;
+    let (dir, name) = split(to)?;
+    io::copy(&mut source, &mut dir.create(name, 0o600)?)
+}
+
 /// Hands what is at `path` to `owner` with `mode`.
-pub fn own(path: &Path, owner: Option<(u32, u32)>, mode: u32) -> io::Result<()> {
+pub fn own(path: &Path, owner: Option<(u32, u32)>, mode: impl Into<Option<u32>>) -> io::Result<()> {
     let (dir, name) = split(path)?;
     dir.own(name, owner, mode)
 }

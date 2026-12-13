@@ -44,9 +44,11 @@ impl SocketSource {
     /// Connects to the display at `socket`.
     pub async fn connect(socket: &Path) -> std::io::Result<Self> {
         let socket = socket.to_path_buf();
-        let mut client = tokio::task::spawn_blocking(move || Client::connect(&socket))
-            .await
-            .map_err(std::io::Error::other)??;
+        let mut client = tokio::task::spawn_blocking(move || {
+            Client::from_stream(burrow_vmm::beneath::connect(&socket)?)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
         let sender = client.sender()?;
         let preferred = client.preferred_mode();
         let (tx, received) = mpsc::unbounded_channel();

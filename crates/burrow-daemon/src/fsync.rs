@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// mode, and a VMM may still hold the file open for writing. On macOS
 /// `sync_all` is `F_FULLFSYNC`, which also empties the drive's own cache.
 fn sync_file_blocking(path: &Path) -> io::Result<()> {
-    std::fs::File::open(path)?.sync_all()?;
+    burrow_vmm::beneath::open(path)?.sync_all()?;
     #[cfg(test)]
     record::note(Synced::File(path.to_path_buf()));
     Ok(())
@@ -105,7 +105,8 @@ pub async fn file(path: &Path) -> io::Result<()> {
 /// survive a power cut, never a truncated file: written to a temporary beside
 /// it, synced, renamed over it, and the directory synced.
 pub async fn replace(path: &Path, temp: &Path, bytes: Vec<u8>) -> io::Result<()> {
-    tokio::fs::write(temp, bytes).await?;
+    let _ = tokio::fs::remove_file(temp).await;
+    burrow_vmm::beneath::write(temp, &bytes)?;
     if let Err(err) = file(temp).await {
         let _ = tokio::fs::remove_file(temp).await;
         return Err(err);

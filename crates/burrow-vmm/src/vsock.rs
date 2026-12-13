@@ -88,7 +88,7 @@ pub async fn connect_within(uds_path: &Path, port: u32, timeout: Duration) -> Re
 }
 
 async fn handshake(uds_path: &Path, port: u32) -> Result<UnixStream> {
-    let mut stream = UnixStream::connect(uds_path).await?;
+    let mut stream = crate::beneath::connect_async(uds_path).await?;
     stream
         .write_all(format!("CONNECT {port}\n").as_bytes())
         .await?;

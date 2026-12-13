@@ -179,8 +179,7 @@ fn learned_files(dir: &Path, lessee: &str) -> (PathBuf, PathBuf) {
 }
 
 async fn read_offsets(path: &Path) -> Vec<u64> {
-    tokio::fs::read(path)
-        .await
+    burrow_vmm::beneath::read(path)
         .unwrap_or_default()
         .as_chunks::<8>()
         .0
@@ -702,7 +701,7 @@ impl Restored {
     pub fn of(path: &Path) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt as _;
 
-        let meta = std::fs::metadata(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
         let name = path
             .file_name()
             .ok_or_else(|| std::io::Error::other("a restored file has a name"))?;
@@ -859,13 +858,13 @@ pub async fn link_warm(
     // what is its own: the shared files are root's alone.
     let state = workdir.join(layout.state);
     let _ = tokio::fs::remove_file(&state).await;
-    tokio::fs::copy(warm.join(layout.state), &state).await?;
+    burrow_vmm::beneath::copy(&warm.join(layout.state), &state)?;
 
     // Copied, being the TPM's secrets: a link would be one inode shared
     // with every sandbox of the template.
     let tpm = warm.join(crate::tpm::FILE);
     if tokio::fs::try_exists(&tpm).await? {
-        tokio::fs::copy(&tpm, workdir.join(crate::tpm::FILE)).await?;
+        burrow_vmm::beneath::copy(&tpm, &workdir.join(crate::tpm::FILE))?;
     }
 
     // Optional: profiling is best effort, and a warm snapshot whose profiling
@@ -882,7 +881,7 @@ pub async fn link_warm(
             .chain(learned)
             .flat_map(|offset| offset.to_le_bytes())
             .collect();
-        let _ = tokio::fs::write(&dest, bytes).await;
+        let _ = burrow_vmm::beneath::write(&dest, &bytes);
     } else if tokio::fs::try_exists(&plan).await.unwrap_or(false) {
         let _ = crate::rootdisk::link_or_clone(&plan, &dest).await;
     }
@@ -924,7 +923,7 @@ pub async fn learn(
         return Ok(0);
     };
     let (ours, theirs) = tokio::join!(
-        tokio::fs::metadata(workdir.join(memory)),
+        tokio::fs::symlink_metadata(workdir.join(memory)),
         tokio::fs::metadata(dir.join(memory))
     );
     if ours?.ino() != theirs?.ino() {
@@ -1360,13 +1359,13 @@ async fn collect_products(
 
     let collected = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        use std::os::unix::fs::PermissionsExt as _;
-        for entry in std::fs::read_dir(&collected)?.flatten() {
-            std::os::unix::fs::chown(entry.path(), Some(uid), Some(gid))?;
+        // What came from the build's working directory is the VMM's doing,
+        // so a link among it is refused rather than followed.
+        let collected = burrow_vmm::beneath::Dir::open(&collected)?;
+        for name in collected.names()? {
             // The firmware a VMM boots from has to be readable by it.
-            if entry.file_name() != crate::boot::FIRMWARE {
-                std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600))?;
-            }
+            let mode = (name != crate::boot::FIRMWARE).then_some(0o600);
+            collected.own(&name, Some((uid, gid)), mode)?;
         }
         Ok::<(), std::io::Error>(())
     })

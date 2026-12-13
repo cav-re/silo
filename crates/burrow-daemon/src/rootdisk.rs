@@ -147,7 +147,7 @@ pub async fn clone(source: &Path, dest: &Path) -> std::io::Result<Made> {
 /// on different mounts a clone owned and permissioned as `source` is, less
 /// any ACL grant, so it reaches no one the link would not.
 fn link_or_clone_blocking(source: &Path, dest: &Path) -> std::io::Result<()> {
-    match std::fs::hard_link(source, dest) {
+    match burrow_vmm::beneath::hard_link(source, dest) {
         Err(err) if err.raw_os_error() == Some(libc::EXDEV) => clone_as(source, dest),
         linked => linked,
     }
@@ -182,12 +182,11 @@ fn clone_as(source: &Path, dest: &Path) -> std::io::Result<()> {
 /// [`clone_blocking`], owned and permissioned as `source` is, less any ACL
 /// grant.
 fn clone_owned(source: &Path, dest: &Path) -> std::io::Result<Made> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let meta = std::fs::metadata(source)?;
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(source)?;
     let mode = burrow_vmm::plain_mode(source)?;
     let made = clone_created(source, dest, 0o600)?;
-    std::os::unix::fs::chown(dest, Some(meta.uid()), Some(meta.gid()))?;
-    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))?;
+    burrow_vmm::beneath::own(dest, Some((meta.uid(), meta.gid())), mode)?;
     Ok(made)
 }
 
@@ -244,7 +243,7 @@ fn reflink(source: &Path, dest: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     /// `_IOW(0x94, 9, int)`.
     const FICLONE: libc::c_ulong = 0x4004_9409;
-    let from = std::fs::File::open(source)?;
+    let from = burrow_vmm::beneath::open(source)?;
     let to = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -280,7 +279,7 @@ fn reflink(_source: &Path, _dest: &Path, _mode: u32) -> std::io::Result<()> {
 /// Copies `source`'s data to a new `dest` of the same size, leaving holes.
 fn sparse_copy(source: &Path, dest: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    let from = std::fs::File::open(source)?;
+    let from = burrow_vmm::beneath::open(source)?;
     let to = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -312,7 +311,7 @@ const ASIF_SECTORS_AT: u64 = 0x30;
 /// since its length is only the space it has allocated, and any other disk's
 /// its length.
 pub fn provisioned_bytes(path: &Path) -> u64 {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = burrow_vmm::beneath::open(path) else {
         return 0;
     };
     let len = file.metadata().map_or(0, |meta| meta.len());
@@ -331,8 +330,10 @@ pub fn provisioned_bytes(path: &Path) -> u64 {
 /// since the filesystem on it already reaches past it.
 pub async fn grow(path: &Path, mib: u32) -> Result<bool, Status> {
     let wanted = u64::from(mib) * MIB;
-    let len = tokio::fs::metadata(path)
-        .await
+    let file = burrow_vmm::beneath::open_rw(path)
+        .map_err(|err| Status::internal(format!("opening {}: {err}", path.display())))?;
+    let len = file
+        .metadata()
         .map_err(|err| Status::internal(format!("reading {}: {err}", path.display())))?
         .len();
     if wanted < len {
@@ -344,10 +345,6 @@ pub async fn grow(path: &Path, mib: u32) -> Result<bool, Status> {
     if wanted == len {
         return Ok(false);
     }
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|err| Status::internal(format!("opening {}: {err}", path.display())))?;
     file.set_len(wanted)
         .and_then(|()| file.sync_all())
         .map_err(|err| Status::internal(format!("growing {}: {err}", path.display())))?;
@@ -361,8 +358,25 @@ pub async fn grow(path: &Path, mib: u32) -> Result<bool, Status> {
 /// or a node without it, leaves the guest to grow it on its first boot as
 /// before.
 pub async fn fill(path: &Path) {
+    // Named for resize2fs through this process's descriptor, so it resizes
+    // the disk opened and nothing a link in its place points at.
+    let disk = match burrow_vmm::beneath::open(path) {
+        Ok(disk) => disk,
+        Err(err) => {
+            tracing::debug!(disk = %path.display(), %err, "could not open the disk to grow");
+            return;
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let named = PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        std::os::fd::AsRawFd::as_raw_fd(&disk)
+    ));
+    #[cfg(not(target_os = "linux"))]
+    let named = path.to_path_buf();
     let resized = tokio::process::Command::new("resize2fs")
-        .arg(path)
+        .arg(&named)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .output()
@@ -376,6 +390,7 @@ pub async fn fill(path: &Path) {
         ),
         Err(err) => tracing::debug!(%err, "no resize2fs; the guest grows its disk"),
     }
+    drop(disk);
 }
 
 /// Grows a disk no guest has booted yet to `mib` and, for an ext4 one,
@@ -390,9 +405,7 @@ pub async fn grow_filled(path: &Path, mib: u32, is_ext4: bool) -> Result<(), Sta
 /// Cuts a disk to `mib`, once its guest has shrunk the filesystem on it to
 /// fit.
 pub async fn cut(path: &Path, mib: u32) -> Result<(), Status> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
+    let file = burrow_vmm::beneath::open_rw(path)
         .map_err(|err| Status::internal(format!("opening {}: {err}", path.display())))?;
     file.set_len(u64::from(mib) * MIB)
         .and_then(|()| file.sync_all())
@@ -684,7 +697,7 @@ fn mapping_within(extents: &[Mapped], start: u64, end: u64) -> Vec<Mapped> {
 /// blocks where the filesystem cannot say.
 pub fn unshared_bytes(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt as _;
-    let file = std::fs::File::open(path)?;
+    let file = burrow_vmm::beneath::open(path)?;
     match fiemap(&file) {
         Ok(extents) => Ok(extents
             .iter()
@@ -732,8 +745,8 @@ const SUPERBLOCK: std::ops::Range<usize> = 1024..2048;
 /// where the filesystem cannot say without reading both whole.
 pub fn changed_since(disk: &Path, base: &Path) -> Option<bool> {
     let (disk, base) = (
-        std::fs::File::open(disk).ok()?,
-        std::fs::File::open(base).ok()?,
+        burrow_vmm::beneath::open(disk).ok()?,
+        burrow_vmm::beneath::open(base).ok()?,
     );
     let size = disk.metadata().ok()?.len();
     if size != base.metadata().ok()?.len() {
@@ -1137,7 +1150,7 @@ pub async fn remembered(blobs: &crate::blobs::BlobStore, digest: &str) -> Option
 
 /// A file's SHA-256 and its chunk index, from one sequential read.
 fn index_file(path: &Path) -> std::io::Result<(String, ImageIndex)> {
-    let file = std::fs::File::open(path)?;
+    let file = burrow_vmm::beneath::open(path)?;
     let size = file.metadata()?.len();
     let mut whole = Sha256::new();
     let mut chunks = BTreeMap::new();

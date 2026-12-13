@@ -165,7 +165,7 @@ fn open_layers(
         .iter()
         .enumerate()
         .map(|(index, path)| {
-            let file = std::fs::File::open(path)?;
+            let file = burrow_vmm::beneath::open(path)?;
             if burrow_vmm::sealed::is_sealed(path)? {
                 let sealed = burrow_vmm::sealed::SealedFile::open(path, keys)?;
                 return Ok(OpenLayer {
@@ -379,10 +379,12 @@ pub async fn put_disk_since(
         let path = path.to_path_buf();
         let base_path = base.map(|(path, _)| path.to_path_buf());
         tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(&path)?;
+            let file = burrow_vmm::beneath::open(&path)?;
             let size = file.metadata()?.len();
             let unchanged = match base_path {
-                Some(base) => crate::rootdisk::unchanged_chunks(&file, &std::fs::File::open(base)?),
+                Some(base) => {
+                    crate::rootdisk::unchanged_chunks(&file, &burrow_vmm::beneath::open(&base)?)
+                }
                 None => None,
             };
             let layer = burrow_vmm::memfile::Layer::full(size, burrow_vmm::data_extents(&file)?);
@@ -718,7 +720,7 @@ pub async fn assemble(
 async fn read_local(path: Arc<PathBuf>, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         let mut bytes = vec![0u8; len as usize];
-        std::fs::File::open(path.as_path())?.read_exact_at(&mut bytes, offset)?;
+        burrow_vmm::beneath::open(path.as_path())?.read_exact_at(&mut bytes, offset)?;
         Ok(bytes)
     })
     .await
@@ -802,7 +804,7 @@ impl Hydrator {
         path: &Path,
         key: &str,
     ) -> Option<std::io::Result<Arc<Self>>> {
-        let bytes = std::fs::read(marker_path(path)).ok()?;
+        let bytes = burrow_vmm::beneath::read(&marker_path(path)).ok()?;
         Some((|| {
             let index: ImageIndex =
                 serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;

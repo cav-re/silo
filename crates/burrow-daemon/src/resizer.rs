@@ -65,8 +65,7 @@ impl Resizer {
         let linked = spec.workdir.join(HELPER_IMAGE);
         let _ = tokio::fs::remove_file(&linked).await;
         if tokio::fs::hard_link(&image, &linked).await.is_err() {
-            tokio::fs::copy(&image, &linked)
-                .await
+            burrow_vmm::beneath::copy(&image, &linked)
                 .map_err(|err| Status::internal(format!("staging the resize helper: {err}")))?;
         }
         let burrow_vmm::Boot::Kernel { kernel, .. } = spec.boot.clone() else {

@@ -233,20 +233,24 @@ pub enum Vm {
 /// grown moments before would otherwise be committed then, with the guest
 /// waiting.
 fn commit_drives(spec: &MachineSpec) {
-    let paths: Vec<std::path::PathBuf> = spec
+    let paths: Vec<String> = spec
         .devices
         .drives
         .iter()
         .filter(|drive| !drive.is_read_only)
-        .map(|drive| spec.workdir.join(&drive.path))
+        .map(|drive| drive.path.clone())
         .collect();
     if paths.is_empty() {
         return;
     }
+    let workdir = spec.workdir.clone();
     std::thread::spawn(move || {
         for path in paths {
-            if let Err(err) = std::fs::File::open(&path).and_then(|file| file.sync_all()) {
-                tracing::debug!(drive = %path.display(), %err, "could not commit a drive");
+            if let Err(err) = beneath::Dir::open(&workdir)
+                .and_then(|dir| dir.file(&path))
+                .and_then(|file| file.sync_all())
+            {
+                tracing::debug!(drive = path, %err, "could not commit a drive");
             }
         }
     });

@@ -13,7 +13,6 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::net::UnixStream;
 
 use crate::error::{Error, Result};
 
@@ -71,7 +70,7 @@ impl UnixHttp {
         path: &str,
         body: Bytes,
     ) -> Result<(StatusCode, Bytes)> {
-        let stream = UnixStream::connect(&self.socket).await?;
+        let stream = crate::beneath::connect_async(&self.socket).await?;
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         // The connection task ends when the response is fully read.
@@ -162,7 +161,7 @@ impl UnixHttp {
         )
         .into_bytes();
         request.extend_from_slice(&body);
-        let mut stream = UnixStream::connect(&self.socket).await?;
+        let mut stream = crate::beneath::connect_async(&self.socket).await?;
         let sent = loop {
             stream.writable().await?;
             match stream.try_io(tokio::io::Interest::WRITABLE, || {

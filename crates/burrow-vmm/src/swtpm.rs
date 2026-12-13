@@ -200,7 +200,7 @@ pub async fn pack(dir: &Path, dest: &Path) -> Result<()> {
     use tokio::io::AsyncWriteExt as _;
     let mut packed = MAGIC.to_vec();
     for name in [PERMANENT, VOLATILE] {
-        let bytes = match tokio::fs::read(dir.join(name)).await {
+        let bytes = match crate::beneath::read(&dir.join(name)) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && name == VOLATILE => continue,
             Err(err) => {
@@ -216,13 +216,8 @@ pub async fn pack(dir: &Path, dest: &Path) -> Result<()> {
         packed.extend_from_slice(&bytes);
     }
     let next = dest.with_extension("next");
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&next)
-        .await?;
+    let (into, name) = crate::beneath::split(&next)?;
+    let mut file = tokio::fs::File::from_std(into.create(name, 0o600)?);
     file.write_all(&packed).await?;
     file.sync_all().await?;
     tokio::fs::rename(&next, dest).await?;
@@ -232,7 +227,7 @@ pub async fn pack(dir: &Path, dest: &Path) -> Result<()> {
 /// Unpacks state [`pack`] wrote into `dir`, replacing whatever was there. The
 /// emulator's start gives the files to its uid.
 pub async fn unpack(src: &Path, dir: &Path) -> Result<()> {
-    let packed = tokio::fs::read(src).await?;
+    let packed = crate::beneath::read(src)?;
     let files = parse(&packed)?;
     if !files.iter().any(|(name, _)| *name == PERMANENT) {
         return Err(Error::Tpm(format!(
@@ -243,7 +238,7 @@ pub async fn unpack(src: &Path, dir: &Path) -> Result<()> {
     let _ = tokio::fs::remove_dir_all(dir).await;
     tokio::fs::create_dir_all(dir).await?;
     for (name, bytes) in files {
-        tokio::fs::write(dir.join(name), bytes).await?;
+        crate::beneath::write(&dir.join(name), bytes)?;
     }
     Ok(())
 }

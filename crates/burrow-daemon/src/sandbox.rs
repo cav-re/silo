@@ -3773,8 +3773,7 @@ impl RunningSandbox {
         }
         // Small, and the child writes its own over it on its first suspend.
         let state = self.layout().state;
-        tokio::fs::copy(self.workdir.join(state), dest.join(state))
-            .await
+        burrow_vmm::beneath::copy(&self.workdir.join(state), &dest.join(state))
             .map_err(|err| io(state, err))?;
 
         // The chain is linked, not copied. A layer is never written again
@@ -10899,11 +10898,9 @@ impl SandboxManager {
             let disk = async {
                 let mut timed = burrow_vmm::Phases::start();
                 crate::warm::clone_warm_disk(snapshot, &workdir, &mut timed).await?;
-                if let Some((uid, gid)) = owner {
-                    use std::os::unix::fs::PermissionsExt as _;
+                if owner.is_some() {
                     let disk = workdir.join(crate::rootdisk::ROOT_DISK);
-                    std::os::unix::fs::chown(&disk, Some(uid), Some(gid))?;
-                    std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))?;
+                    burrow_vmm::beneath::own(&disk, owner, 0o600)?;
                 }
                 timed.mark("chown");
                 Ok::<_, std::io::Error>(timed)
@@ -11575,12 +11572,9 @@ impl SandboxManager {
                 .await
                 .map_err(io)?;
             let owner = self.config.jail_owner(hypervisor, lease.block);
-            if let Some((uid, gid)) = owner {
-                use std::os::unix::fs::PermissionsExt as _;
+            if owner.is_some() {
                 let disk = workdir.join(crate::rootdisk::ROOT_DISK);
-                std::os::unix::fs::chown(&disk, Some(uid), Some(gid)).map_err(io)?;
-                std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))
-                    .map_err(io)?;
+                burrow_vmm::beneath::own(&disk, owner, 0o600).map_err(io)?;
             }
             tap::create(&lease, hypervisor.capabilities().is_tap_multi_queue, owner)
                 .await
@@ -12691,7 +12685,7 @@ impl SandboxManager {
         };
         let plan = warm.dir.join(crate::warm::PREFETCH_PLAN);
         tokio::fs::hard_link(&plan, &dest).await.is_ok()
-            || tokio::fs::copy(&plan, &dest).await.is_ok()
+            || burrow_vmm::beneath::copy(&plan, &dest).is_ok()
     }
 
     /// Flattens a sandbox's chain behind the call when it is longer than
@@ -13485,7 +13479,7 @@ impl SandboxManager {
                 continue;
             }
             let image = sandbox.workdir.join(volume_image(index));
-            if let Err(err) = std::os::unix::fs::chown(&image, Some(uid), Some(gid)) {
+            if let Err(err) = burrow_vmm::beneath::own(&image, Some((uid, gid)), None) {
                 self.volumes.release_all(sandbox.id());
                 return Err(Status::internal(format!("preparing the jail: {err}")));
             }
@@ -15753,11 +15747,16 @@ impl SandboxManager {
                 let blobs = crate::blobs::BlobStore::new(&self.config.data_dir);
                 match is_memory {
                     true => {
-                        let staged = sandbox.workdir.join(".checkpoint");
-                        let _ = tokio::fs::remove_dir_all(&staged).await;
-                        tokio::fs::create_dir_all(&staged)
-                            .await
+                        // Inside the working directory, which the VMM owns,
+                        // so held open and reached through its descriptor.
+                        let held = burrow_vmm::beneath::Dir::open(&sandbox.workdir)
+                            .and_then(|workdir| {
+                                workdir.remove_dir_all(".checkpoint")?;
+                                workdir.create_dir(".checkpoint", 0o700)?;
+                                workdir.dir(".checkpoint")
+                            })
                             .map_err(|err| Status::internal(format!("staging: {err}")))?;
+                        let staged = held.through();
                         draft.checkpoint = crate::durable::CHECKPOINT_MEMORY.to_string();
                         let chain = sandbox.stage_fork(&staged, None, Some(&capture)).await?;
                         let packed = staged.join(crate::tpm::FILE);
@@ -15777,7 +15776,9 @@ impl SandboxManager {
                         if let Ok(local) = &mut uploaded {
                             local.disk = stamp;
                         }
-                        let _ = tokio::fs::remove_dir_all(&staged).await;
+                        drop(held);
+                        let _ = burrow_vmm::beneath::Dir::open(&sandbox.workdir)
+                            .and_then(|workdir| workdir.remove_dir_all(".checkpoint"));
                         uploaded
                     }
                     false => {
@@ -16046,39 +16047,36 @@ pub(crate) fn own_tree(
     (uid, gid): (u32, u32),
     shared: &std::collections::HashSet<String>,
 ) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let own = |path: &Path, mode: u32| {
-        std::os::unix::fs::lchown(path, Some(uid), Some(gid))?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-    };
-    own(workdir, 0o700)?;
+    // Through descriptors: a VMM that has run here owns the directory and
+    // can have put a link to anything in place of any name.
+    let dir = burrow_vmm::beneath::Dir::open(workdir)?;
+    dir.own_self(Some((uid, gid)), 0o700)?;
     // What Firecracker's jailer makes in the chroot, its copy of the binary
     // and the device and mount points, is the jailer's to own.
     const JAILER_MADE: [&str; 5] = ["firecracker", "firecracker.pid", "dev", "run", "sys"];
-    for entry in std::fs::read_dir(workdir)?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for entry in dir.names()? {
+        let name = entry.to_string_lossy().into_owned();
         if shared.contains(&name) || JAILER_MADE.contains(&name.as_str()) {
             continue;
         }
-        let Ok(kind) = entry.file_type() else {
+        let Ok(meta) = std::fs::symlink_metadata(workdir.join(&entry)) else {
             continue;
         };
-        if kind.is_symlink() {
+        if meta.is_symlink() {
             continue;
         }
         if name == crate::tpm::FILE
             || name == burrow_vmm::console::LOG
             || name == burrow_vmm::console::ROTATED
         {
-            std::os::unix::fs::lchown(entry.path(), Some(0), Some(0))?;
-            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600))?;
+            dir.own(&entry, Some((0, 0)), 0o600)?;
             continue;
         }
-        let mode = match kind.is_dir() {
+        let mode = match meta.is_dir() {
             true => 0o700,
             false => 0o600,
         };
-        own(&entry.path(), mode)?;
+        dir.own(&entry, Some((uid, gid)), mode)?;
     }
     Ok(())
 }

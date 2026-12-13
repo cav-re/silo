@@ -29,10 +29,10 @@ pub(crate) async fn replace_target(path: &Path) -> Result<()> {
     }
 }
 
-/// Makes a file a VMM wrote readable by its owner alone, whatever umask the
-/// VMM ran with.
+/// Makes a file a VMM wrote in its working directory readable by its owner
+/// alone, whatever umask the VMM ran with.
 pub(crate) async fn restrict(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+    let (dir, name) = crate::beneath::split(path)?;
+    dir.own(name, None, 0o600)?;
     Ok(())
 }

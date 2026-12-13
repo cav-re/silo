@@ -23,14 +23,26 @@ pub fn path(workdir: &Path) -> PathBuf {
 #[cfg(target_os = "linux")]
 pub fn mount(workdir: &Path, owner: Option<(u32, u32)>, size_mib: u64) -> io::Result<()> {
     use nix::mount::{MsFlags, mount};
-    let dir = path(workdir);
     unmount(workdir);
-    std::fs::create_dir_all(&dir)?;
+    let workdir = crate::beneath::Dir::open(workdir)?;
+    match workdir.create_dir(DIR, 0o700) {
+        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
+        _ => {}
+    }
+    // Mounted through a descriptor for the directory, which nothing the VMM
+    // has put in its place can redirect.
+    let point = workdir.pin(DIR)?;
+    if !point.metadata()?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a directory",
+            workdir.path().join(DIR).display()
+        )));
+    }
     let (uid, gid) = owner.unwrap_or((0, 0));
     let options = format!("mode=0700,uid={uid},gid={gid},size={size_mib}m");
     mount(
         Some("tmpfs"),
-        &dir,
+        point.path(),
         Some("tmpfs"),
         MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
         Some(options.as_str()),
@@ -48,7 +60,12 @@ pub fn unmount(workdir: &Path) {
     let dir = path(workdir);
     #[cfg(target_os = "linux")]
     while is_mounted(&dir) {
-        if nix::mount::umount2(&dir, nix::mount::MntFlags::MNT_DETACH).is_err() {
+        if nix::mount::umount2(
+            &dir,
+            nix::mount::MntFlags::MNT_DETACH | nix::mount::MntFlags::UMOUNT_NOFOLLOW,
+        )
+        .is_err()
+        {
             break;
         }
     }
@@ -59,9 +76,14 @@ pub fn unmount(workdir: &Path) {
 /// bind in beside the working directory.
 #[cfg(target_os = "linux")]
 pub(crate) fn open_mounted(workdir: &Path) -> io::Result<Option<std::fs::File>> {
-    let dir = path(workdir);
-    match is_mounted(&dir) {
-        true => std::fs::File::open(dir).map(Some),
+    match is_mounted(&path(workdir)) {
+        true => crate::beneath::Dir::open(workdir)?
+            .open_with(
+                DIR,
+                nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY,
+                0,
+            )
+            .map(Some),
         false => Ok(None),
     }
 }

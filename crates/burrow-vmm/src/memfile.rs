@@ -129,7 +129,7 @@ impl PageMap {
 /// guest's memory. Not synced here: the diff is synced with the rest of the
 /// snapshot, and the map is part of the same file.
 pub fn append_map(path: &Path, map: &PageMap) -> io::Result<()> {
-    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let file = crate::beneath::open_rw(path)?;
     let len = file.metadata()?.len();
     if len != map.pages * PAGE {
         return Err(io::Error::other(format!(
@@ -342,7 +342,7 @@ pub fn open_chain(paths: &[PathBuf]) -> io::Result<Vec<(File, Layer)>> {
         .iter()
         .enumerate()
         .map(|(index, path)| {
-            let file = File::open(path)?;
+            let file = crate::beneath::open(path)?;
             let layer = open_layer(path, &file, index)?;
             Ok((file, layer))
         })
@@ -372,7 +372,7 @@ pub fn map_from_extents(path: &Path) -> io::Result<PageMap> {
              can only come from the page-fault handler",
         ));
     }
-    let file = File::open(path)?;
+    let file = crate::beneath::open(path)?;
     let len = file.metadata()?.len();
     let mut map = PageMap::new(len / PAGE);
     for (start, end) in Seek.extents(&file)? {
@@ -381,24 +381,49 @@ pub fn map_from_extents(path: &Path) -> io::Result<PageMap> {
     Ok(map)
 }
 
-/// Copies a full image without filling in its holes.
+/// Copies a full image to `dest`, which it creates, without filling in its
+/// holes.
 ///
 /// `std::fs::copy` expands every hole into real zeroes, which turns merging a
 /// mostly-untouched 512 MiB guest into 512 MiB of writes, and leaves the
-/// merged base dense, so the next merge is expensive too. `--reflink=auto`
-/// makes it metadata-only on filesystems that support it.
+/// merged base dense, so the next merge is expensive too. A reflink makes it
+/// metadata-only on filesystems that support it; elsewhere only the data
+/// extents are copied.
 pub(crate) fn copy_preserving_holes(source: &Path, dest: &Path) -> io::Result<()> {
-    let status = std::process::Command::new("cp")
-        .args(["--sparse=always", "--reflink=auto"])
-        .arg(source)
-        .arg(dest)
-        .stderr(std::process::Stdio::null())
-        .status();
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        // A slow merge beats a failed one.
-        _ => std::fs::copy(source, dest).map(|_| ()),
+    let from = crate::beneath::open(source)?;
+    let to = crate::beneath::create_new(dest, 0o600)?;
+    if reflink(&from, &to).is_ok() {
+        return Ok(());
     }
+    to.set_len(from.metadata()?.len())?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    for (start, end) in data_extents(&from)? {
+        let mut at = start;
+        while at < end {
+            let len = ((end - at) as usize).min(buffer.len());
+            from.read_exact_at(&mut buffer[..len], at)?;
+            to.write_all_at(&buffer[..len], at)?;
+            at += len as u64;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn reflink(from: &File, to: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    // SAFETY: both descriptors are open, and FICLONE takes the source's as
+    // its one argument.
+    match unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as _, from.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reflink(_from: &File, _to: &File) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Flattens a snapshot chain into a single memory file.
@@ -425,7 +450,7 @@ fn merge_layers(base: &Path, layers: &[(File, Layer)], out: &Path) -> io::Result
     let _ = std::fs::remove_file(&temp);
     copy_preserving_holes(base, &temp)?;
 
-    let merged = std::fs::OpenOptions::new().write(true).open(&temp)?;
+    let merged = crate::beneath::open_rw(&temp)?;
     let mut buffer = vec![0u8; 1024 * 1024];
     for (file, layer) in &layers[1..] {
         // Every page the diff defines, zeroes included: a zero page the guest
@@ -529,15 +554,18 @@ fn judge(extents: &[(u64, u64)]) -> (bool, bool) {
 /// another file's.
 pub fn shred(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.len() > 0 => {
-            if let Err(err) = punch(path, meta.len()) {
+    match crate::beneath::open_rw(path) {
+        Ok(file) => {
+            if let Ok(meta) = file.metadata()
+                && meta.nlink() == 1
+                && meta.len() > 0
+                && let Err(err) = punch_file(&file, meta.len())
+            {
                 tracing::debug!(path = %path.display(), %err, "could not punch a memory file");
             }
         }
-        Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
+        Err(_) => {}
     }
     match std::fs::remove_file(path) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
@@ -550,9 +578,7 @@ pub fn shred(path: &Path) -> io::Result<()> {
 /// in place before anything of the old one is gone.
 pub fn replace_shredding(new: &Path, path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
-    let old = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
+    let old = crate::beneath::open_rw(path)
         .ok()
         .filter(|file| file.metadata().is_ok_and(|meta| meta.nlink() == 1));
     std::fs::rename(new, path)?;
@@ -564,11 +590,6 @@ pub fn replace_shredding(new: &Path, path: &Path) -> io::Result<()> {
         tracing::debug!(path = %path.display(), %err, "could not punch a replaced memory file");
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn punch(path: &Path, len: u64) -> io::Result<()> {
-    punch_file(&std::fs::OpenOptions::new().write(true).open(path)?, len)
 }
 
 #[cfg(target_os = "linux")]
@@ -586,11 +607,6 @@ fn punch_file(file: &std::fs::File, len: u64) -> io::Result<()> {
     if punched != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn punch(_path: &Path, _len: u64) -> io::Result<()> {
     Ok(())
 }
 
@@ -614,22 +630,29 @@ pub fn is_memory_file(name: &str) -> bool {
 /// Shreds every memory file in `dir` and the directories under it, before
 /// the tree goes.
 pub fn shred_memory(dir: &Path) {
-    shred_under(dir, 0);
+    if let Ok(dir) = crate::beneath::Dir::open(dir) {
+        shred_under(&dir, 0);
+    }
 }
 
-fn shred_under(dir: &Path, depth: u32) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// Walked through descriptors, so a directory swapped for a link while it
+/// is walked leads nowhere else.
+fn shred_under(dir: &crate::beneath::Dir, depth: u32) {
+    let Ok(names) = dir.names() else {
         return;
     };
-    for entry in entries.flatten() {
-        if depth < 4 && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            shred_under(&entry.path(), depth + 1);
+    for name in names {
+        if depth < 4
+            && let Ok(sub) = dir.dir(&name)
+        {
+            shred_under(&sub, depth + 1);
             continue;
         }
-        if is_memory_file(&entry.file_name().to_string_lossy())
-            && let Err(err) = shred(&entry.path())
+        if is_memory_file(&name.to_string_lossy())
+            && let Err(err) = dir.at(&name).and_then(|at| shred(at.path()))
         {
-            tracing::warn!(path = %entry.path().display(), %err, "could not shred a memory file");
+            let path = dir.path().join(&name);
+            tracing::warn!(path = %path.display(), %err, "could not shred a memory file");
         }
     }
 }

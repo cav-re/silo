@@ -789,7 +789,7 @@ impl ObjectStore {
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<(), Status> {
         self.writable(key)?;
         if self.seal.is_some() {
-            let bytes = tokio::fs::read(path).await.map_err(|err| {
+            let bytes = burrow_vmm::beneath::read(path).map_err(|err| {
                 Status::internal(format!("reading {} to upload: {err}", path.display()))
             })?;
             let sealed = self.seal_bytes(key, bytes)?;
@@ -797,7 +797,7 @@ impl ObjectStore {
         }
         let reading =
             |err| Status::internal(format!("reading {} to upload: {err}", path.display()));
-        let mut file = tokio::fs::File::open(path).await.map_err(reading)?;
+        let mut file = tokio::fs::File::from_std(burrow_vmm::beneath::open(path).map_err(reading)?);
         let mut writer = self
             .bounded(self.bulk.writer(key))
             .await

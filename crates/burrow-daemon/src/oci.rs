@@ -501,7 +501,7 @@ pub async fn sandbox_environment(
     workdir: &Path,
     template: &str,
 ) -> ImageEnvironment {
-    match tokio::fs::read(workdir.join(SANDBOX_ENVIRONMENT)).await {
+    match burrow_vmm::beneath::read(&workdir.join(SANDBOX_ENVIRONMENT)) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(_) => image_environment(data_dir, template).await,
     }
@@ -513,7 +513,7 @@ pub async fn keep_environment(
     environment: &ImageEnvironment,
 ) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(environment).map_err(std::io::Error::other)?;
-    tokio::fs::write(workdir.join(SANDBOX_ENVIRONMENT), json).await
+    burrow_vmm::beneath::write(&workdir.join(SANDBOX_ENVIRONMENT), &json)
 }
 
 /// The image config the build in `key` records in its manifest.

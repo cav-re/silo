@@ -389,13 +389,16 @@ mod linux {
         )?;
         drop(workdir);
         if let Some(scratch) = scratch {
+            // Named beneath the working directory, which the VMM owns.
+            let point =
+                crate::beneath::Dir::open(&inside(VMM_WORKDIR))?.pin(crate::scratch::DIR)?;
             mount(
                 Some(
                     Path::new("/proc/self/fd")
                         .join(scratch.as_raw_fd().to_string())
                         .as_path(),
                 ),
-                &inside(VMM_WORKDIR).join(crate::scratch::DIR),
+                point.path(),
                 None::<&str>,
                 MsFlags::MS_BIND,
                 None::<&str>,
