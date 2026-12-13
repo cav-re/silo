@@ -8,7 +8,6 @@ mod events;
 mod health;
 mod leader;
 mod ledger;
-mod migrate_0_3;
 mod nodeauth;
 mod objstore;
 mod registry;
@@ -790,7 +789,6 @@ impl NodeRegistry for NodeRegistryService {
                 kind.as_str()
             )));
         }
-        migrate_0_3::layout::move_for(&self.0, kind, &id, &node_id).await?;
         let (stored, claimants) = self
             .0
             .sandboxes
@@ -924,20 +922,6 @@ impl NodeRegistry for NodeRegistryService {
         Ok(Response::new(nodepb::VolumePinsResponse { pins }))
     }
 
-    async fn resealed_snapshots(
-        &self,
-        req: Request<nodepb::ResealedSnapshotsRequest>,
-    ) -> Result<Response<nodepb::ResealedSnapshotsResponse>, Status> {
-        let caller =
-            nodeauth::authenticate(self.0.sandboxes.store(), &self.0.node_keys, req.metadata())
-                .await?;
-        let req = req.into_inner();
-        caller.require(&req.node_id)?;
-        migrate_0_3::reseal::resealed_snapshots(&self.0, &caller.node_id, &req.ids)
-            .await
-            .map(Response::new)
-    }
-
     async fn data_keys(
         &self,
         req: Request<nodepb::DataKeysRequest>,
@@ -962,8 +946,6 @@ impl NodeRegistry for NodeRegistryService {
                 .map_err(|err| {
                     Status::unavailable(format!("reading what the node holds: {err}"))
                 })?;
-            let allowed = allowed
-                || migrate_0_3::reseal::may_have_source(&self.0, &node_id, kind, &r.id).await?;
             if !allowed {
                 refused.push(format!("{} {}", r.kind, r.id));
                 continue;
@@ -1863,7 +1845,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
     tokio::spawn(reap_dead_nodes(Arc::clone(&state), expiry));
     tokio::spawn(builds::retain_forever(Arc::clone(&state)));
     tokio::spawn(collect::run(Arc::clone(&state)));
-    tokio::spawn(migrate_0_3::layout::run(Arc::clone(&state)));
     tokio::spawn(cpubase::log_at_startup(Arc::clone(&state)));
     let advertise = match args.advertise.clone() {
         Some(address) => Some(address),

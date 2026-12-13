@@ -354,16 +354,14 @@ impl LocalState {
 /// format.
 pub async fn load_local(workdir: &Path) -> Option<LocalState> {
     let bytes = burrow_vmm::beneath::read(&workdir.join(LOCAL)).ok()?;
-    let mut local: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    is_current(local.get_mut("manifest")?)
+    let local: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    is_current(local.get("manifest")?)
         .then(|| serde_json::from_value(local).ok())
         .flatten()
 }
 
-/// Whether `manifest` is of this build's format, once upgraded from before
-/// the vCPU ceiling if it is.
-fn is_current(manifest: &mut serde_json::Value) -> bool {
-    crate::migrate_0_3::vcpus::upgrade(manifest, FORMAT, "sandbox");
+/// Whether `manifest` is of this build's format.
+fn is_current(manifest: &serde_json::Value) -> bool {
     manifest["format"].as_u64() == Some(FORMAT.into())
 }
 
@@ -665,8 +663,8 @@ pub async fn read_manifest(store: &ObjectStore, id: &str) -> Result<Option<Held>
         return Ok(None);
     };
     let unreadable = |err| Status::data_loss(format!("sandbox {id}'s stored manifest: {err}"));
-    let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).map_err(unreadable)?;
-    if !is_current(&mut manifest) {
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).map_err(unreadable)?;
+    if !is_current(&manifest) {
         return Err(Status::failed_precondition(format!(
             "sandbox {id} was stored by another build of burrowd"
         )));

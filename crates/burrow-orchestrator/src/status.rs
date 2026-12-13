@@ -1,11 +1,10 @@
 //! The cluster's status and the check before an upgrade.
 //!
 //! Both read the migration passes in the one shape every release uses: a
-//! node reports its own in its heartbeat, the orchestrator runs its own, and
-//! what a pass cannot reach on its own (state held by a node that is gone)
-//! comes from the release's bridge code.
+//! node reports its own in its heartbeat and the orchestrator runs its own.
+//! A release with no upgrade bridge has none, and the check then needs only
+//! every replica and node on this release.
 
-use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use burrow_proto::api::v1 as api;
@@ -54,7 +53,7 @@ pub async fn cluster(state: &OrchestratorState) -> Result<api::ClusterStatus, St
             .collect(),
         None => Vec::new(),
     };
-    let migrations = crate::migrate_0_3::migrations();
+    let migrations: Vec<burrow_proto::common::v1::Migration> = Vec::new();
     let is_migrated = migrations.iter().all(|m| m.is_done)
         && nodes
             .iter()
@@ -70,14 +69,7 @@ pub async fn cluster(state: &OrchestratorState) -> Result<api::ClusterStatus, St
 
 pub async fn upgrade_check(state: &OrchestratorState) -> Result<api::UpgradeCheckResponse, Status> {
     let status = cluster(state).await?;
-    let live: HashSet<String> = status
-        .nodes
-        .iter()
-        .filter(|node| node.is_healthy)
-        .map(|node| node.id.clone())
-        .collect();
-    let mut blockers = blockers(&status, burrow_common::unix_now_ms());
-    blockers.extend(crate::migrate_0_3::blockers(state, &live).await?);
+    let blockers = blockers(&status, burrow_common::unix_now_ms());
     Ok(api::UpgradeCheckResponse {
         is_ready: blockers.is_empty(),
         version: status.version,
@@ -142,12 +134,10 @@ fn blockers(status: &api::ClusterStatus, now_ms: i64) -> Vec<api::UpgradeBlocker
             out.push(blocker(
                 &node.id,
                 format!("{}: {}", migration.name, migration.detail),
-                crate::migrate_0_3::node_action(migration, &node.id).unwrap_or_else(|| {
-                    format!(
-                        "keep {} running until the pass is done; a restart runs it again",
-                        node.id
-                    )
-                }),
+                format!(
+                    "keep {} running until the pass is done; a restart runs it again",
+                    node.id
+                ),
             ));
         }
     }
@@ -254,38 +244,6 @@ mod tests {
         );
     }
 
-    /// A node with manifests from 0.3 left is told to restart, which runs
-    /// its rewrite again.
-    #[test]
-    fn a_node_with_manifests_from_0_3_left_is_told_to_restart() {
-        let mut status = ready();
-        status.nodes = vec![node(
-            "node-2",
-            "0.4.0",
-            vec![
-                pass("reseal-0.3-snapshots", 0, "done"),
-                pass(
-                    "rewrite-0.3-manifests",
-                    1,
-                    "1 manifest from 0.3 could not be rewritten; the node's log names them, and \
-                     the next start tries again",
-                ),
-            ],
-        )];
-        let found = blockers(&status, 2_000);
-        assert_eq!(
-            found,
-            [blocker(
-                "node-2",
-                "rewrite-0.3-manifests: 1 manifest from 0.3 could not be rewritten; the node's \
-                 log names them, and the next start tries again"
-                    .into(),
-                "restart burrowd on node-2; its pass rewrites them as it starts, and its log \
-                 names any it could not",
-            )]
-        );
-    }
-
     /// The status reports this replica's own migrations and the nodes'
     /// passes, and is migrated only once all are done.
     #[tokio::test]
@@ -305,7 +263,7 @@ mod tests {
         }
         let reported = |remaining| common::NodeStatus {
             migrations: vec![pass(
-                "reseal-0.3-snapshots",
+                "reseal",
                 remaining,
                 if remaining == 0 {
                     "done"
@@ -323,44 +281,10 @@ mod tests {
         assert!(!status.is_migrated);
         state.nodes.heartbeat("n2", reported(0), None);
         let status = cluster(state).await.unwrap();
-        assert_eq!(
-            status.is_migrated,
-            status.migrations.iter().all(|m| m.is_done)
-        );
+        assert!(status.migrations.is_empty());
+        assert!(status.is_migrated);
 
         let check = upgrade_check(state).await.unwrap();
-        assert!(
-            check.blockers.iter().all(|b| b.subject == "orchestrator"),
-            "{:?}",
-            check.blockers
-        );
-    }
-
-    /// A snapshot taken by 0.3 held by a node that is gone is named, since
-    /// no node's pass reaches it.
-    #[tokio::test]
-    async fn a_written_off_node_holding_unresealed_snapshots_blocks_the_upgrade() {
-        let api = crate::api::tests::replica(crate::sandboxes::SandboxRegistry::in_memory().await);
-        let store = api.0.sandboxes.store();
-        store
-            .insert_snapshot("snap_old", "node-5", 1)
-            .await
-            .unwrap();
-        store.insert_snapshot_from_0_3("snap_old").await.unwrap();
-        let check = upgrade_check(&api.0).await.unwrap();
-        assert!(!check.is_ready);
-        let gone = check
-            .blockers
-            .iter()
-            .find(|b| b.subject == "node-5")
-            .expect("node-5 is named");
-        assert!(
-            gone.problem.contains("1 snapshot taken by 0.3"),
-            "{}",
-            gone.problem
-        );
-        store.mark_resealed("snap_old").await.unwrap();
-        let check = upgrade_check(&api.0).await.unwrap();
-        assert!(check.blockers.iter().all(|b| b.subject != "node-5"));
+        assert!(check.is_ready, "{:?}", check.blockers);
     }
 }

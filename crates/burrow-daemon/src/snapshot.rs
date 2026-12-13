@@ -420,11 +420,6 @@ impl SnapshotStore {
         Ok(remote.sealed(key))
     }
 
-    /// The object store snapshots are uploaded to, if the node has one.
-    pub(crate) fn remote(&self) -> Option<&crate::objstore::ObjectStore> {
-        self.remote.as_ref()
-    }
-
     /// Where snapshot `id` is on this node, whether or not it is there.
     pub fn path(&self, id: &str) -> PathBuf {
         self.dir(id)
@@ -1239,7 +1234,6 @@ impl SnapshotStore {
         validate_id(id)?;
         let dir = self.dir(id);
         self.ensure_local(id).await?;
-        crate::migrate_0_3::reseal::before_restore(self, id).await?;
         let manifest = self.manifest(id).await?;
         let layout = manifest.layout()?;
         let io = |what: &str, err: std::io::Error| {
@@ -1314,33 +1308,6 @@ impl SnapshotStore {
                 .map_err(|err| io(memory, err))?;
         }
         Ok((vec![memory.to_string()], arriving))
-    }
-
-    /// Snapshot `id`'s manifest and memory image once the image is whole on
-    /// this node; none for a disk snapshot.
-    pub(crate) async fn whole_memory(
-        &self,
-        id: &str,
-    ) -> Result<Option<(Manifest, PathBuf)>, Status> {
-        let manifest = self.manifest(id).await?;
-        if manifest.is_disk_only {
-            return Ok(None);
-        }
-        let memory = memory_file(manifest.layout()?)?;
-        let path = self.dir(id).join(memory);
-        let remote = match (&self.remote, crate::chunks::marker_path(&path).exists()) {
-            (Some(remote), true) => {
-                let remote = remote
-                    .for_object(burrow_common::datakey::Kind::Snapshot, id)
-                    .await?;
-                Some(self.sealed(&remote, id).await?)
-            }
-            _ => None,
-        };
-        if let Some(hydrator) = self.hydrator(id, memory, remote.as_ref())? {
-            hydrator.wait().await;
-        }
-        Ok(Some((manifest, path)))
     }
 
     /// Re-arms a snapshot's TTL, because it was just used.
@@ -1662,8 +1629,7 @@ async fn read_manifest(dir: &Path) -> Option<Manifest> {
 
 /// A manifest of this build's format, or `None` for another build's.
 pub(crate) fn parse_manifest(bytes: &[u8]) -> serde_json::Result<Option<Manifest>> {
-    let mut manifest: serde_json::Value = serde_json::from_slice(bytes)?;
-    crate::migrate_0_3::vcpus::upgrade(&mut manifest, MANIFEST_FORMAT, "snapshot");
+    let manifest: serde_json::Value = serde_json::from_slice(bytes)?;
     match manifest["format"].as_u64() == Some(MANIFEST_FORMAT.into()) {
         true => serde_json::from_value(manifest).map(Some),
         false => Ok(None),

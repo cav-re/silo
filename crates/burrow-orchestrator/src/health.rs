@@ -27,10 +27,7 @@ pub async fn report(state: &OrchestratorState) -> Report {
             as_check("database", database),
             as_check("object_store", object_store),
         ],
-        notes: crate::migrate_0_3::migrations()
-            .into_iter()
-            .map(|m| (format!("migration {}", m.name), m.detail))
-            .collect(),
+        notes: Vec::new(),
     }
 }
 
@@ -95,11 +92,6 @@ mod tests {
                 Check::fail("object_store", "none configured")
             ]
         );
-        assert!(
-            report
-                .notes
-                .iter()
-                .any(|(name, _)| name == "migration move-old-layout")
-        );
+        assert!(report.notes.is_empty());
     }
 }

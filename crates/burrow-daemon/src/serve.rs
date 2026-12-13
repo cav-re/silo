@@ -1487,7 +1487,6 @@ async fn registration_loop(
         info.id = resp.node_id.clone();
         *node_id.lock().unwrap() = resp.node_id.clone();
         sandboxes.data_keys().set_node_id(&resp.node_id);
-        crate::migrate_0_3::reseal::after_registration(sandboxes.snapshots().clone());
         report_seq.at_least(resp.report_seq);
         crate::access::apply_keys(&access_keys, &resp.access_keys);
         if crate::cpuid::set_baseline(resp.cpu_baseline.as_ref(), resp.is_cpu_baseline_pending) {
@@ -1519,7 +1518,6 @@ async fn registration_loop(
             let reported: Vec<String> = reports.iter().map(|r| r.sandbox_id.clone()).collect();
             let status = NodeStatus {
                 readiness: crate::health::readiness(&credentials),
-                migrations: crate::migrate_0_3::migrations(),
                 ..current_status(&sandboxes, &args.data_dir).await
             };
             let beat = client.heartbeat(nodepb::HeartbeatRequest {
@@ -2669,7 +2667,6 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("secrets key: {err}"))?,
     );
     sandboxes.set_confirm_lease(Duration::from_secs(args.confirm_lease_secs));
-    crate::migrate_0_3::manifests::at_start(sandboxes.snapshots()).await;
 
     // Policy fields are only real if something acts on them; this is what
     // makes idle_suspend_secs and max_lifetime_secs mean anything.
