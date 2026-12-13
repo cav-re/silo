@@ -17,6 +17,7 @@ use burrow_display::client::{Client, Frame, Received, Sender};
 use burrow_display::gpu::{CursorImage, CursorPosition, Mode};
 use burrow_display::input::InputEvent;
 use burrow_display::wire::{DeviceMessage, HostMessage};
+use burrow_vmm::HypervisorExt as _;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// What a display's frames and input go through.
@@ -889,15 +890,14 @@ fn find_socket(id: &str, data_dir: &Path, chroot_base: &Path) -> anyhow::Result<
     let jail = burrow_vmm::JailLayout {
         chroot_base: chroot_base.to_path_buf(),
     };
-    [
-        jail.chroot_for(burrow_vmm::Hypervisor::CloudHypervisor, id),
-        jail.chroot_for(burrow_vmm::Hypervisor::Firecracker, id),
-        data_dir.join("sandboxes").join(id),
-    ]
-    .into_iter()
-    .map(|dir| dir.join(burrow_vmm::DISPLAY_UDS))
-    .find(|socket| socket.exists())
-    .ok_or_else(|| anyhow::anyhow!("{id} has no display on this node"))
+    burrow_vmm::Hypervisor::ALL
+        .into_iter()
+        .filter(|hypervisor| hypervisor.capabilities().is_jailable)
+        .map(|hypervisor| jail.chroot_for(hypervisor, id))
+        .chain([data_dir.join("sandboxes").join(id)])
+        .map(|dir| dir.join(burrow_vmm::DISPLAY_UDS))
+        .find(|socket| socket.exists())
+        .ok_or_else(|| anyhow::anyhow!("{id} has no display on this node"))
 }
 
 #[cfg(test)]

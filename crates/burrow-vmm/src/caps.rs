@@ -58,6 +58,10 @@ impl HypervisorExt for Hypervisor {
                 is_nested_virt_supported: cfg!(target_arch = "x86_64"),
                 // Burrow's display device, patched into the node's build.
                 is_display_supported: true,
+                is_cpu_baseline_supported: true,
+                is_arch_capabilities_from_host: false,
+                is_nic_limited: true,
+                is_cgroup_limited: true,
             },
             // Cloud Hypervisor copies guest memory in at restore, and its
             // own on-demand mode cannot be pointed at burrow's page-fault
@@ -92,6 +96,10 @@ impl HypervisorExt for Hypervisor {
                 is_nested_virt_supported: cfg!(target_arch = "x86_64"),
                 // Burrow's display device, patched into the node's build.
                 is_display_supported: true,
+                is_cpu_baseline_supported: true,
+                is_arch_capabilities_from_host: true,
+                is_nic_limited: true,
+                is_cgroup_limited: true,
             },
             // The framework saves a machine as one opaque file, reads it back
             // itself and attaches storage only at configuration time.
@@ -120,6 +128,15 @@ impl HypervisorExt for Hypervisor {
                 // The framework's own view, captured, on a node in a GUI
                 // session.
                 is_display_supported: true,
+                // The guest sees the host's CPU as the framework shows it.
+                is_cpu_baseline_supported: false,
+                is_arch_capabilities_from_host: false,
+                // The NIC is a datagram socket to the node's own network
+                // stack, which holds its token buckets.
+                is_nic_limited: false,
+                // The machine runs in a service process the framework
+                // spawns, outside any cgroup.
+                is_cgroup_limited: false,
             },
         }
     }
@@ -214,6 +231,20 @@ pub struct Capabilities {
     /// ([`crate::Devices::display`]), whose frames and input go through
     /// [`crate::DISPLAY_UDS`] in its working directory.
     pub is_display_supported: bool,
+    /// The guest can be shown the cluster's CPU baseline in place of the
+    /// host's CPU, through a [`crate::CpuTemplate`]. Without it every guest
+    /// sees the host's.
+    pub is_cpu_baseline_supported: bool,
+    /// A guest shown a baseline that has `IA32_ARCH_CAPABILITIES` at all is
+    /// given the host's value of the MSR rather than the baseline's.
+    pub is_arch_capabilities_from_host: bool,
+    /// The NIC's token buckets ([`crate::NetSpec::bandwidth`]) are the VMM's,
+    /// and a running guest's can be given anew ([`crate::Vm::set_bandwidth`]).
+    /// Without it they are the node's network stack's.
+    pub is_nic_limited: bool,
+    /// The VMM runs in a cgroup of its own, which holds the sandbox's host
+    /// CPU and IO limits ([`crate::Vm::set_limits`]) and its memory ceiling.
+    pub is_cgroup_limited: bool,
 }
 
 impl Capabilities {

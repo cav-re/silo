@@ -80,6 +80,13 @@ impl Backend {
             Self::Vz(_) => Hypervisor::Vz,
         }
     }
+    /// Makes every page a guest touches fault on its own, rather than only
+    /// the first of each block the backend fills at once.
+    pub fn fault_every_page(&mut self) {
+        if let Self::Firecracker(firecracker) = self {
+            firecracker.is_huge_page_fill_enabled = false;
+        }
+    }
 }
 
 impl Default for Boot {

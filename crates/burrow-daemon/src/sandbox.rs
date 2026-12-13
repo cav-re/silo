@@ -175,10 +175,11 @@ fn guest_cpu(
     environment: &crate::oci::ImageEnvironment,
     hypervisor: Hypervisor,
 ) -> Result<(Option<common::CpuFingerprint>, burrow_vmm::CpuTemplate), Status> {
-    let cpu = match hypervisor {
-        Hypervisor::Vz => None,
-        _ => crate::cpuid::guest_cpu(environment.host_cpu),
-    };
+    let cpu = hypervisor
+        .capabilities()
+        .is_cpu_baseline_supported
+        .then(|| crate::cpuid::guest_cpu(environment.host_cpu))
+        .flatten();
     let template = match &cpu {
         Some(baseline) => crate::cpuid::template(baseline).map_err(Status::failed_precondition)?,
         None => Default::default(),
@@ -7469,7 +7470,7 @@ impl SandboxManager {
         }
         let mut slot = sandbox.vm.lock().await;
         let change = match slot.as_mut() {
-            Some(_) if sandbox.hypervisor == Hypervisor::Vz => {
+            Some(_) if !sandbox.hypervisor.capabilities().is_nic_limited => {
                 self.usernets.set_bandwidth(sandbox_id, next);
                 ResourceChange::Live
             }
@@ -7672,7 +7673,7 @@ impl SandboxManager {
             change: ResourceChange::Refused as i32,
             reason,
         };
-        if sandbox.hypervisor == Hypervisor::Vz {
+        if !sandbox.hypervisor.capabilities().is_cgroup_limited {
             return Ok(refuse(
                 "a Mac node has no cgroup to hold a sandbox's host CPU or IO limits".into(),
             ));
@@ -8984,7 +8985,7 @@ impl SandboxManager {
         let is_host = environment.host_cpu
             || environment
                 .machine()
-                .is_ok_and(|(hypervisor, _)| hypervisor == Hypervisor::Vz);
+                .is_ok_and(|(hypervisor, _)| !hypervisor.capabilities().is_cpu_baseline_supported);
         if !is_host {
             crate::cpuid::wait_settled().await;
         }
@@ -10225,7 +10226,8 @@ impl SandboxManager {
                 .disk_io
                 .resolve(policy.disk_io.as_ref(), hypervisor)?;
         }
-        if let Ok((Hypervisor::Vz, _)) = machine
+        if let Ok((hypervisor, _)) = machine
+            && !hypervisor.capabilities().is_cgroup_limited
             && has_host_limits(&resources)
         {
             return Err(Status::failed_precondition(

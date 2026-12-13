@@ -1120,10 +1120,11 @@ pub async fn build_warm_snapshot(
     if let Some(tpm) = &tpm {
         let _ = tokio::fs::remove_dir_all(&tpm.dir).await;
     }
-    let guest_cpu = match hypervisor {
-        Hypervisor::Vz => None,
-        _ => crate::cpuid::guest_cpu(environment.host_cpu),
-    };
+    let guest_cpu = hypervisor
+        .capabilities()
+        .is_cpu_baseline_supported
+        .then(|| crate::cpuid::guest_cpu(environment.host_cpu))
+        .flatten();
     let cpu_tag = crate::cpuid::warm_tag(environment.host_cpu, guest_cpu.as_ref());
     let cpu_template = match &guest_cpu {
         Some(baseline) => crate::cpuid::template(baseline).map_err(Status::failed_precondition)?,

@@ -13,7 +13,7 @@
 use std::sync::{OnceLock, RwLock};
 
 use burrow_proto::common::v1::CpuFingerprint;
-use burrow_vmm::{CpuTemplate, Hypervisor, Register};
+use burrow_vmm::{CpuTemplate, Hypervisor, HypervisorExt, Register};
 use serde::{Deserialize, Serialize};
 
 /// [`CpuFingerprint`] as a manifest stores it.
@@ -161,7 +161,9 @@ pub fn recorded(guest: Option<&CpuFingerprint>, hypervisor: Hypervisor) -> Cpu {
         None => host().clone(),
         Some(guest) => {
             let mut cpu = Cpu::of(guest);
-            if hypervisor == Hypervisor::CloudHypervisor && has_arch_capabilities(&cpu.features) {
+            if hypervisor.capabilities().is_arch_capabilities_from_host
+                && has_arch_capabilities(&cpu.features)
+            {
                 cpu.arch_capabilities = host().arch_capabilities;
             }
             cpu
