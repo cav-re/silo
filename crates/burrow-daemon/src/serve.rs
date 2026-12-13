@@ -2313,6 +2313,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         "burrowd starting"
     );
     refuse_0_1_state(&args.data_dir)?;
+    refuse_0_3_state(
+        &args.data_dir,
+        args.jailer.as_ref().map(|_| args.chroot_base.as_path()),
+    )?;
 
     for dir in private_dirs(&args) {
         let _ = tokio::fs::create_dir_all(&dir).await;
@@ -3054,6 +3058,49 @@ fn refuse_0_1_state(data_dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuses a data directory holding state from Burrow 0.3 that 0.4 never
+/// migrated, which this build would read as another build's and sweep.
+/// Reads each snapshot's and sandbox's record, and no object store.
+fn refuse_0_3_state(data_dir: &Path, chroot_base: Option<&Path>) -> anyhow::Result<()> {
+    let refuse = |path: &Path| {
+        anyhow::anyhow!(
+            "this data directory holds state from Burrow 0.3 that was never migrated ({}); \
+             upgrade to 0.4.0, start it until `burrow upgrade check` reports ready, then upgrade \
+             to 0.5",
+            path.display()
+        )
+    };
+    if let Some(snapshot) =
+        subdirs(&data_dir.join("snapshots")).find(|dir| crate::snapshot::is_unmigrated_0_3(dir))
+    {
+        return Err(refuse(&snapshot));
+    }
+    let jailed = chroot_base
+        .into_iter()
+        .flat_map(subdirs)
+        .flat_map(|hypervisor| subdirs(&hypervisor))
+        .map(|vm| vm.join("root"));
+    for workdir in subdirs(&data_dir.join("sandboxes")).chain(jailed) {
+        let path = workdir.join(crate::durable::LOCAL);
+        let is_format_2 = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|local| local.pointer("/manifest/format") == Some(&2.into()));
+        if is_format_2 {
+            return Err(refuse(&path));
+        }
+    }
+    Ok(())
+}
+
+fn subdirs(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+}
+
 /// Raises the soft open-files limit to the hard one. Each sandbox holds about
 /// a dozen descriptors (tap, vsock, memory, sockets), and systemd's default
 /// soft limit of 1024 would stop a node near 90 sandboxes.
@@ -3146,6 +3193,41 @@ mod tests {
         let err = refuse_0_1_state(&dir).unwrap_err().to_string();
         assert!(err.contains("through 0.2 first"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_data_directory_0_4_never_migrated_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let chroots = dir.path().join("jail");
+        let snapshot = data.join("snapshots/snap_1");
+        let workdir = data.join("sandboxes/sbx_1");
+        let jailed = chroots.join("firecracker/sbx-2/root");
+        for path in [&snapshot, &workdir, &jailed] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let is_refused = |chroot_base| {
+            refuse_0_3_state(&data, chroot_base).is_err_and(|err| {
+                err.to_string()
+                    .contains("holds state from Burrow 0.3 that was never migrated")
+            })
+        };
+        assert!(refuse_0_3_state(&data, Some(&chroots)).is_ok());
+
+        std::fs::write(snapshot.join("manifest.json"), r#"{"format":2}"#).unwrap();
+        assert!(is_refused(None));
+        std::fs::write(snapshot.join("manifest.json"), r#"{"format":3}"#).unwrap();
+        std::fs::write(snapshot.join("resealed-upload-owed"), b"").unwrap();
+        assert!(is_refused(None));
+        std::fs::remove_file(snapshot.join("resealed-upload-owed")).unwrap();
+
+        let local = |format: u32| format!(r#"{{"manifest":{{"format":{format}}}}}"#);
+        std::fs::write(workdir.join(crate::durable::LOCAL), local(2)).unwrap();
+        assert!(is_refused(None));
+        std::fs::write(workdir.join(crate::durable::LOCAL), local(3)).unwrap();
+        std::fs::write(jailed.join(crate::durable::LOCAL), local(2)).unwrap();
+        assert!(refuse_0_3_state(&data, None).is_ok());
+        assert!(is_refused(Some(&chroots)));
     }
 
     /// The slice is recorded whole and read back, and a pool record that

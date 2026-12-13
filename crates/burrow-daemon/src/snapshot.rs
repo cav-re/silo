@@ -1627,6 +1627,31 @@ async fn read_manifest(dir: &Path) -> Option<Manifest> {
     parse_manifest(&bytes).ok()?
 }
 
+/// Whether snapshot directory `dir` holds state from 0.3 that 0.4 never
+/// migrated: a manifest from before the vCPU ceiling, an upload its reseal
+/// still owed, or memory still sealed under its source sandbox's key.
+pub(crate) fn is_unmigrated_0_3(dir: &Path) -> bool {
+    if dir.join("resealed-upload-owed").exists() {
+        return true;
+    }
+    let Ok(bytes) = std::fs::read(dir.join(MANIFEST)) else {
+        return false;
+    };
+    if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|m| m["format"] == 2) {
+        return true;
+    }
+    let Ok(Some(manifest)) = parse_manifest(&bytes) else {
+        return false;
+    };
+    let Some(memory) = manifest.layout().ok().and_then(|layout| layout.memory) else {
+        return false;
+    };
+    let source =
+        burrow_common::datakey::owner(burrow_common::datakey::Kind::Sandbox, &manifest.sandbox_id);
+    !manifest.is_disk_only
+        && burrow_vmm::sealed::owner(&dir.join(memory)).is_ok_and(|owner| owner == Some(source))
+}
+
 /// A manifest of this build's format, or `None` for another build's.
 pub(crate) fn parse_manifest(bytes: &[u8]) -> serde_json::Result<Option<Manifest>> {
     let manifest: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -1782,6 +1807,41 @@ pub(crate) mod tests {
             Some("sandbox/sbx_1")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Cloud Hypervisor snapshot as 0.3 left it, its memory sealed under
+    /// its source sandbox's key, is 0.3 state; sealed under its own it is not.
+    #[test]
+    fn memory_sealed_under_its_source_is_unmigrated_0_3() {
+        use burrow_common::datakey::{ClusterKey, Kind, owner};
+        use burrow_vmm::sealed::{self, Sealer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = manifest("snap_1", "sbx_1", "2026-11-01T00:00:00Z");
+        manifest.hypervisor = burrow_vmm::Hypervisor::CloudHypervisor.to_string();
+        std::fs::write(
+            dir.path().join(MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let memory = dir
+            .path()
+            .join(memory_file(burrow_vmm::Hypervisor::CloudHypervisor.layout()).unwrap());
+        let cluster = ClusterKey::from_bytes(&[3; 32]).unwrap();
+        let sealed_under = |kind, id| {
+            std::fs::File::create(&memory)
+                .unwrap()
+                .set_len(8 * 4096)
+                .unwrap();
+            let sealer = Sealer {
+                owner: owner(kind, id),
+                key: cluster.derive(kind, id),
+            };
+            sealed::seal_in_place(&memory, 0, &sealer).unwrap();
+            is_unmigrated_0_3(dir.path())
+        };
+        assert!(sealed_under(Kind::Sandbox, "sbx_1"));
+        assert!(!sealed_under(Kind::Snapshot, "snap_1"));
     }
 
     pub(crate) fn store() -> (SnapshotStore, PathBuf) {
