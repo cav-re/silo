@@ -13,6 +13,7 @@
 //! [`Vm`] dispatches to it.
 
 mod acl;
+pub mod beneath;
 mod caps;
 mod cgroup;
 mod child;
