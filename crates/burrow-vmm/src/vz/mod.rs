@@ -54,8 +54,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::driver::Driver as _;
 use crate::error::{Error, Result};
-use crate::machine::Machine as _;
 use crate::{Boot, GuestOs, Hypervisor, MachineSpec, VSOCK_UDS};
 
 pub use install::{InstallSpec, InstalledImage, install, root_drive};
@@ -426,7 +426,8 @@ impl VzVm {
     }
 }
 
-impl crate::machine::Machine for VzVm {
+#[async_trait::async_trait]
+impl crate::driver::Driver for VzVm {
     fn hypervisor(&self) -> Hypervisor {
         Hypervisor::Vz
     }
@@ -492,7 +493,7 @@ impl crate::machine::Machine for VzVm {
 
     /// Hard stop, with no chance for the guest to shut down, unless it has
     /// already stopped itself.
-    async fn kill(mut self) -> Result<()> {
+    async fn kill(mut self: Box<Self>) -> Result<()> {
         if let Some(bridge) = &self.bridge {
             bridge.abort();
         }

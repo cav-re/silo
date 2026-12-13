@@ -1,15 +1,16 @@
 //! What every backend's VM answers to. [`crate::Vm`] dispatches each call to
-//! its variant's implementation; a backend leaves out what it cannot do, and
-//! the default refuses it.
+//! its variant's driver; a backend leaves out what it cannot do, and the
+//! default refuses it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::process::VmmProcess;
-use crate::{DriveSpec, Hypervisor, Phases};
+use crate::{DriveSpec, Hypervisor, Phases, Sealing};
 
-pub(crate) trait Machine {
+#[async_trait::async_trait]
+pub(crate) trait Driver: Send + Sync {
     fn hypervisor(&self) -> Hypervisor;
 
     fn workdir(&self) -> &Path;
@@ -24,10 +25,10 @@ pub(crate) trait Machine {
     async fn snapshot(&self) -> Result<()>;
 
     /// Stops the VMM and reaps it, then releases its cgroup.
-    async fn kill(self) -> Result<()>;
+    async fn kill(self: Box<Self>) -> Result<()>;
 
     /// The display socket, for a VM given a display.
-    fn display(&self) -> Option<std::path::PathBuf> {
+    fn display(&self) -> Option<PathBuf> {
         None
     }
 
@@ -76,8 +77,27 @@ pub(crate) trait Machine {
         Err(self.unsupported("take a diff snapshot"))
     }
 
+    /// [`Self::snapshot_diff`], returning once the VMM has written it, with
+    /// what is left of putting its memory in place.
+    async fn write_diff(&self, mem_file: &str, below: &[String]) -> Result<Sealing> {
+        self.snapshot_diff(mem_file, below)
+            .await
+            .map(|()| Sealing::done())
+    }
+
     fn can_map_diff(&self) -> bool {
         false
+    }
+
+    /// Hands a VM loaded to wait paused to sandbox `vm_id`, whose working
+    /// directory its own was just renamed to.
+    fn move_to(
+        &mut self,
+        _workdir: PathBuf,
+        _vm_id: String,
+        _seal: Option<crate::sealed::Sealer>,
+    ) -> Result<()> {
+        Err(self.unsupported("hand a paused machine to another sandbox"))
     }
 
     async fn attach_drive(&self, _drive: &DriveSpec) -> Result<()> {

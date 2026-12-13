@@ -32,9 +32,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cgroup::Cgroup;
+use crate::driver::Driver;
 use crate::error::{Error, Result};
 use crate::http::UnixHttp;
-use crate::machine::Machine;
 use crate::process::{Output, VmmProcess};
 use crate::{DriveSpec, GuestOs, MachineSpec, VSOCK_UDS};
 
@@ -417,27 +417,6 @@ impl ChVm {
         self.add_net(Value::Null).await
     }
 
-    /// Hands this VM, restored to wait paused, to the sandbox whose working
-    /// directory its own was just renamed to, with its key for the snapshots
-    /// the VM writes. A jailed VMM sees the directory at the same
-    /// path whatever it is called, and an unjailed one by its working
-    /// directory, which moved with it.
-    pub fn move_to(&mut self, workdir: PathBuf, seal: Option<crate::sealed::Sealer>) -> Result<()> {
-        let uds = self.workdir.join(VSOCK_UDS);
-        let highest = crate::vsock::highest_port(&uds);
-        crate::vsock::untrack_ports(&uds);
-        crate::vsock::track_ports(&workdir.join(VSOCK_UDS), highest);
-        self.api = UnixHttp::new(workdir.join(API_SOCK));
-        self.process.move_console(&workdir);
-        if let Some(console) = &self.console {
-            console.move_to(&workdir);
-        }
-        self.vmm_workdir = jail::vmm_workdir(&workdir, self.jail.as_ref())?;
-        self.workdir = workdir;
-        self.seal = seal;
-        Ok(())
-    }
-
     /// Waits for a restore to finish loading. The API answers once the
     /// VMM is up, and reports the VM paused once its state is in.
     async fn wait_until_loaded(&mut self) -> Result<()> {
@@ -485,7 +464,8 @@ impl ChVm {
     }
 }
 
-impl Machine for ChVm {
+#[async_trait::async_trait]
+impl Driver for ChVm {
     fn hypervisor(&self) -> crate::Hypervisor {
         crate::Hypervisor::CloudHypervisor
     }
@@ -600,7 +580,33 @@ impl Machine for ChVm {
         written
     }
 
-    async fn kill(mut self) -> Result<()> {
+    /// Hands this VM, restored to wait paused, to the sandbox whose working
+    /// directory its own was just renamed to, with its key for the snapshots
+    /// the VM writes. A jailed VMM sees the directory at the same
+    /// path whatever it is called, and an unjailed one by its working
+    /// directory, which moved with it.
+    fn move_to(
+        &mut self,
+        workdir: PathBuf,
+        _vm_id: String,
+        seal: Option<crate::sealed::Sealer>,
+    ) -> Result<()> {
+        let uds = self.workdir.join(VSOCK_UDS);
+        let highest = crate::vsock::highest_port(&uds);
+        crate::vsock::untrack_ports(&uds);
+        crate::vsock::track_ports(&workdir.join(VSOCK_UDS), highest);
+        self.api = UnixHttp::new(workdir.join(API_SOCK));
+        self.process.move_console(&workdir);
+        if let Some(console) = &self.console {
+            console.move_to(&workdir);
+        }
+        self.vmm_workdir = jail::vmm_workdir(&workdir, self.jail.as_ref())?;
+        self.workdir = workdir;
+        self.seal = seal;
+        Ok(())
+    }
+
+    async fn kill(mut self: Box<Self>) -> Result<()> {
         self.stop().await;
         let _ = tokio::fs::remove_file(self.workdir.join(API_SOCK)).await;
         // Only removable once it holds no processes, so this follows the reap.

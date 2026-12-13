@@ -28,8 +28,8 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::unix::pipe;
 
 use crate::cgroup::Cgroup;
+use crate::driver::Driver;
 use crate::error::{Error, Result};
-use crate::machine::Machine;
 use crate::process::VmmProcess;
 use crate::{DriveSpec, MachineSpec};
 use model::*;
@@ -732,29 +732,9 @@ impl MicroVm {
         Ok(self)
     }
 
-    /// Hands this VM to sandbox `vm_id`, whose working directory its own was
-    /// just renamed to, with its key for the snapshots the VM writes.
-    pub fn move_to(
-        &mut self,
-        workdir: PathBuf,
-        vm_id: String,
-        seal: Option<crate::sealed::Sealer>,
-    ) {
-        self.api = FcApi::new(workdir.join(API_SOCK));
-        self.process.move_console(&workdir);
-        self.console.move_to(&workdir);
-        #[cfg(target_os = "linux")]
-        if let Some(memory) = &mut self.memory {
-            memory.move_to(&workdir);
-        }
-        self.spec.workdir = workdir;
-        self.spec.vm_id = vm_id;
-        self.spec.seal = seal;
-    }
-
     /// Stops a VMM from [`Self::launch`] that will not be loaded.
     pub async fn abandon(self) {
-        let _ = self.kill().await;
+        let _ = Box::new(self).kill().await;
     }
 
     /// Brings up this VM's page-fault handler, returning the path firecracker
@@ -899,7 +879,8 @@ impl MicroVm {
     }
 }
 
-impl Machine for MicroVm {
+#[async_trait::async_trait]
+impl Driver for MicroVm {
     fn hypervisor(&self) -> crate::Hypervisor {
         crate::Hypervisor::Firecracker
     }
@@ -980,7 +961,7 @@ impl Machine for MicroVm {
         Ok(())
     }
 
-    async fn kill(mut self) -> Result<()> {
+    async fn kill(mut self: Box<Self>) -> Result<()> {
         let result = self.process.kill().await;
         // Strictly after the VMM is reaped: stopping the handler while a guest
         // is still running would stall it on its next fault rather than fail.
@@ -1058,6 +1039,32 @@ impl Machine for MicroVm {
 
     async fn snapshot_diff(&self, mem_file: &str, below: &[String]) -> Result<()> {
         self.snapshot_to(SnapshotType::Diff, mem_file, below).await
+    }
+
+    async fn write_diff(&self, mem_file: &str, below: &[String]) -> Result<crate::Sealing> {
+        self.write_snapshot(SnapshotType::Diff, mem_file, below)
+            .await
+    }
+
+    /// Hands this VM to sandbox `vm_id`, whose working directory its own was
+    /// just renamed to, with its key for the snapshots the VM writes.
+    fn move_to(
+        &mut self,
+        workdir: PathBuf,
+        vm_id: String,
+        seal: Option<crate::sealed::Sealer>,
+    ) -> Result<()> {
+        self.api = FcApi::new(workdir.join(API_SOCK));
+        self.process.move_console(&workdir);
+        self.console.move_to(&workdir);
+        #[cfg(target_os = "linux")]
+        if let Some(memory) = &mut self.memory {
+            memory.move_to(&workdir);
+        }
+        self.spec.workdir = workdir;
+        self.spec.vm_id = vm_id;
+        self.spec.seal = seal;
+        Ok(())
     }
 
     fn process(&self) -> Option<&VmmProcess> {

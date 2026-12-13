@@ -19,11 +19,11 @@ mod cgroup;
 mod child;
 pub mod console;
 mod cpu;
+mod driver;
 mod error;
 mod guest;
 mod http;
 pub mod jail;
-mod machine;
 mod process;
 mod snapfile;
 mod spec;
@@ -51,11 +51,11 @@ pub use cpu::{
     ADDRESS_LEAF, ARCH_CAPABILITIES_BIT, ARCH_CAPABILITIES_MSR, CpuTemplate, Register,
     host_arch_capabilities,
 };
+use driver::Driver;
 pub use error::{Error, Result};
 pub use firecracker::{FirecrackerConfig, IoEngine, Jail, MemorySource, PageSource, Throttled};
 pub use guest::{DISPLAY_UDS, GUEST_CID, GuestAddr, VSOCK_UDS};
 pub use jail::{JailLayout, UidRange};
-use machine::Machine;
 pub use memfile::{data_extents, merge_chain};
 pub use spec::{
     Backend, Boot, ConsoleSpec, CpuSpec, DISPLAY_OVERHEAD_MIB, Devices, DisplaySpec, DriveSpec,
@@ -428,16 +428,7 @@ impl Vm {
     /// in between; the layer is only there once the rest is finished.
     pub async fn write_diff(&self, mem_file: &str, below: &[String]) -> Result<Sealing> {
         let _outside = self.snapshotting();
-        match self {
-            Vm::Firecracker(vm) => {
-                vm.write_snapshot(firecracker::SnapshotType::Diff, mem_file, below)
-                    .await
-            }
-            _ => self
-                .snapshot_diff(mem_file, below)
-                .await
-                .map(|()| Sealing::done()),
-        }
+        dispatch!(self, vm => vm.write_diff(mem_file, below).await)
     }
 
     /// Waits for the guest to shut itself down, as after a `shutdown -h` in
@@ -537,18 +528,7 @@ impl Vm {
         vm_id: String,
         seal: Option<sealed::Sealer>,
     ) -> Result<()> {
-        match self {
-            Vm::Firecracker(vm) => {
-                vm.move_to(workdir, vm_id, seal);
-                Ok(())
-            }
-            Vm::CloudHypervisor(vm) => vm.move_to(workdir, seal),
-            #[cfg(target_os = "macos")]
-            Vm::Vz(_) => Err(Error::Unsupported {
-                hypervisor: Hypervisor::Vz,
-                what: "hand a paused machine to another sandbox",
-            }),
-        }
+        dispatch!(self, vm => vm.move_to(workdir, vm_id, seal))
     }
 
     /// Moves the running VMM's CPU and IO limits.
@@ -621,6 +601,6 @@ impl Vm {
 
     /// Stops the VMM and reaps it, then releases its cgroup.
     pub async fn kill(self) -> Result<()> {
-        dispatch!(self, vm => (*vm).kill().await)
+        dispatch!(self, vm => vm.kill().await)
     }
 }
