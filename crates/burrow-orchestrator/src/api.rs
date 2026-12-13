@@ -35,8 +35,8 @@ pub type NodeClient = NodeServiceClient<
 >;
 
 /// Signs each orchestrator-to-node call with the key of the one node it goes
-/// to. A node the store holds no key for gets an unsigned call, which it
-/// refuses.
+/// to, for the one method it calls. A node the store holds no key for gets an
+/// unsigned call, which it refuses.
 #[derive(Clone)]
 pub struct NodeAuth {
     keys: Arc<NodeKeys>,
@@ -46,7 +46,12 @@ pub struct NodeAuth {
 impl tonic::service::Interceptor for NodeAuth {
     fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
         if let Some(key) = self.keys.get(&self.node_id) {
-            let token = nodecall::mint(&key, &self.node_id, burrow_common::unix_now_ms());
+            let method = req
+                .extensions()
+                .get::<tonic::GrpcMethod>()
+                .map(|method| format!("/{}/{}", method.service(), method.method()))
+                .ok_or_else(|| Status::internal("a node call names no method"))?;
+            let token = nodecall::mint(&key, &self.node_id, &method, burrow_common::unix_now_ms());
             let value = format!("Bearer {token}")
                 .parse()
                 .map_err(|_| Status::internal("malformed node id"))?;

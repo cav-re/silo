@@ -2385,6 +2385,7 @@ mod tests {
     #[tokio::test]
     async fn calls_to_each_node_are_signed_with_its_own_key() {
         use burrow_common::{nodecall, nodecred};
+        const METHOD: &str = "/burrow.node.v1.NodeService/GetSandbox";
         let (registry, store) = registry().await;
         let join = |id: &'static str| {
             let registry = &registry;
@@ -2405,21 +2406,34 @@ mod tests {
             ))]
         };
         let signed = |keys: &nodeauth::NodeKeys, signer: &str, named: &str| {
-            nodecall::mint(&keys.get(signer).unwrap(), named, now)
+            nodecall::mint(&keys.get(signer).unwrap(), named, METHOD, now)
         };
         let keys = &registry.0.node_keys;
-        assert!(nodecall::verify(&held_by(&a), "n1", &signed(keys, "n1", "n1"), now).is_ok());
-        assert!(nodecall::verify(&held_by(&b), "n2", &signed(keys, "n2", "n2"), now).is_ok());
+        assert!(
+            nodecall::verify(&held_by(&a), "n1", METHOD, &signed(keys, "n1", "n1"), now).is_ok()
+        );
+        assert!(
+            nodecall::verify(&held_by(&b), "n2", METHOD, &signed(keys, "n2", "n2"), now).is_ok()
+        );
         for named in ["n1", "n2"] {
             assert_eq!(
-                nodecall::verify(&held_by(&b), "n2", &signed(keys, "n1", named), now),
+                nodecall::verify(&held_by(&b), "n2", METHOD, &signed(keys, "n1", named), now),
                 Err(nodecall::Refused::Signature)
             );
         }
 
         let replica = nodeauth::test_keys();
         replica.refresh(&store).await.unwrap();
-        assert!(nodecall::verify(&held_by(&a), "n1", &signed(&replica, "n1", "n1"), now).is_ok());
+        assert!(
+            nodecall::verify(
+                &held_by(&a),
+                "n1",
+                METHOD,
+                &signed(&replica, "n1", "n1"),
+                now
+            )
+            .is_ok()
+        );
 
         let rotated = registry
             .register(nodeauth::with_bearer(info("n1"), &a))
@@ -2435,8 +2449,8 @@ mod tests {
             .await
             .unwrap();
         let token = signed(keys, "n1", "n1");
-        assert!(nodecall::verify(&held_by(&rotated), "n1", &token, now).is_ok());
-        assert!(nodecall::verify(&held_by(&a), "n1", &token, now).is_err());
+        assert!(nodecall::verify(&held_by(&rotated), "n1", METHOD, &token, now).is_ok());
+        assert!(nodecall::verify(&held_by(&a), "n1", METHOD, &token, now).is_err());
 
         assert!(store.revoke_node_credential("n1").await.unwrap());
         replica.refresh(&store).await.unwrap();

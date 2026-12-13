@@ -2162,8 +2162,8 @@ impl tonic::service::Interceptor for OrchestratorAuth {
 }
 
 /// Admits a NodeService call only with a token the orchestrator signed for
-/// this node under the key of this node's own credential. A node that holds
-/// no credential yet admits none.
+/// this node and the method called, under the key of this node's own
+/// credential. A node that holds no credential yet admits none.
 #[derive(Clone)]
 struct NodeCallAuth {
     credentials: Arc<crate::credential::Credentials>,
@@ -2184,12 +2184,22 @@ impl tonic::service::Interceptor for NodeCallAuth {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or_else(|| tonic::Status::unauthenticated("expected a Bearer node call token"))?;
+        let method = req
+            .extensions()
+            .get::<burrow_common::nodecall::CalledMethod>()
+            .ok_or_else(|| tonic::Status::internal("the called method was not recorded"))?;
         let node_id = self.node_id.lock().unwrap().clone();
-        burrow_common::nodecall::verify(&keys, &node_id, token, burrow_common::unix_now_ms())
-            .map_err(|refused| {
-                tracing::warn!(%refused, "refused a node call");
-                tonic::Status::unauthenticated(refused.to_string())
-            })?;
+        burrow_common::nodecall::verify(
+            &keys,
+            &node_id,
+            &method.0,
+            token,
+            burrow_common::unix_now_ms(),
+        )
+        .map_err(|refused| {
+            tracing::warn!(%refused, "refused a node call");
+            tonic::Status::unauthenticated(refused.to_string())
+        })?;
         Ok(req)
     }
 }
@@ -2988,6 +2998,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     }
     let server = server
         .layer(burrow_common::telemetry::propagation::TraceContextLayer)
+        .layer(burrow_common::nodecall::CalledMethodLayer)
         .add_service(tonic::service::interceptor::InterceptedService::new(
             NodeServiceServer::from_arc(api)
                 .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)
@@ -3079,6 +3090,42 @@ fn raise_open_files_limit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call is admitted only under a token minted for the method it calls.
+    #[tokio::test]
+    async fn a_node_call_token_is_admitted_only_for_its_method() {
+        use burrow_common::{nodecall, nodecred};
+        use tonic::service::Interceptor as _;
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = crate::credential::Credentials::load(dir.path(), None, "");
+        credentials.replace("bn1.node_a.one").await;
+        let mut auth = NodeCallAuth {
+            credentials,
+            node_id: Arc::new(Mutex::new("node_a".into())),
+        };
+        let token = nodecall::mint(
+            &nodecall::Key::new(&nodecred::call_key("one")),
+            "node_a",
+            "/burrow.node.v1.NodeService/GetSandbox",
+            burrow_common::unix_now_ms(),
+        );
+        let call = |method: &str| {
+            let mut req = tonic::Request::new(());
+            req.metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            req.extensions_mut()
+                .insert(nodecall::CalledMethod(method.into()));
+            req
+        };
+        assert!(
+            auth.call(call("/burrow.node.v1.NodeService/GetSandbox"))
+                .is_ok()
+        );
+        let refused = auth
+            .call(call("/burrow.node.v1.NodeService/DestroySandbox"))
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+    }
 
     #[test]
     fn a_data_directory_burrow_0_1_wrote_is_refused() {

@@ -154,6 +154,7 @@ mod tests {
     #[tokio::test]
     async fn calls_verify_under_the_nodes_own_credentials_only() {
         use burrow_common::{nodecall, nodecred};
+        const METHOD: &str = "/burrow.node.v1.NodeService/GetSandbox";
         let dir = tempfile::tempdir().unwrap();
         let held = Credentials::load(dir.path(), Some("join".into()), "");
         assert!(held.call_keys().is_empty());
@@ -161,6 +162,7 @@ mod tests {
             nodecall::mint(
                 &nodecall::Key::new(&nodecred::call_key(secret)),
                 "node_a",
+                METHOD,
                 burrow_common::unix_now_ms(),
             )
         };
@@ -168,6 +170,7 @@ mod tests {
             nodecall::verify(
                 &held.call_keys(),
                 "node_a",
+                METHOD,
                 token,
                 burrow_common::unix_now_ms(),
             )
