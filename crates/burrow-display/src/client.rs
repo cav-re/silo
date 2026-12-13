@@ -144,6 +144,7 @@ unsafe impl Sync for Frame {}
 
 impl Frame {
     fn map(fd: OwnedFd, mode: Mode) -> io::Result<Self> {
+        require_unshrinkable(fd.as_fd())?;
         // SAFETY: fstat fills a plain struct.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: fd is a live descriptor and stat a valid out-pointer.
@@ -260,9 +261,80 @@ impl Frame {
     }
 }
 
+/// Refuses a frame its sender could still shrink: reading a mapping past
+/// the end of a truncated file faults this process.
+#[cfg(target_os = "linux")]
+fn require_unshrinkable(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: F_GET_SEALS takes no argument and fd is a live descriptor.
+    let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+    if seals < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match seals & libc::F_SEAL_SHRINK {
+        0 => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the display's frame is not sealed against shrinking",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// A frame on macOS comes from burrowd's own display, never a VMM.
+#[cfg(not(target_os = "linux"))]
+fn require_unshrinkable(_fd: BorrowedFd<'_>) -> io::Result<()> {
+    Ok(())
+}
+
 impl Drop for Frame {
     fn drop(&mut self) {
         // SAFETY: unmapping exactly the mapping `map` made.
         unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::fd::FromRawFd as _;
+
+    fn memfd(seals: libc::c_int) -> OwnedFd {
+        // SAFETY: the name is NUL-terminated; the flags are memfd_create's own.
+        let raw = unsafe {
+            libc::memfd_create(
+                c"frame".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(raw >= 0);
+        // SAFETY: memfd_create returned a descriptor this test owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: plain syscalls on a descriptor the test owns.
+        unsafe {
+            assert_eq!(libc::ftruncate(fd.as_raw_fd(), 640 * 480 * 4), 0);
+            if seals != 0 {
+                assert_eq!(libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals), 0);
+            }
+        }
+        fd
+    }
+
+    fn mode() -> Mode {
+        Mode {
+            width: 640,
+            height: 480,
+            stride: 640 * 4,
+            offset: 0,
+            format: crate::gpu::Format::B8G8R8X8,
+        }
+    }
+
+    /// A VMM that could shrink the frame under the mapping could fault
+    /// burrowd as it reads it.
+    #[test]
+    fn a_frame_not_sealed_against_shrinking_is_refused() {
+        let err = Frame::map(memfd(0), mode()).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(Frame::map(memfd(libc::F_SEAL_GROW), mode()).is_err());
+        assert!(Frame::map(memfd(libc::F_SEAL_SHRINK), mode()).is_ok());
     }
 }
