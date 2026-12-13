@@ -157,6 +157,12 @@ pub(crate) fn profile(
 ) -> MachineSpec {
     let mut spec = shaped(config, guest, shape, display);
     spec.restore.memory.record_prefetch = Some(crate::warm::PREFETCH_PLAN.to_string());
+    // Every page the guest touches faults, rather than only the first of
+    // each block, so the plan names all of them, and a create installs them
+    // before its guest runs.
+    if let burrow_vmm::Backend::Firecracker(firecracker) = &mut spec.backend {
+        firecracker.is_huge_page_fill_enabled = false;
+    }
     spec
 }
 

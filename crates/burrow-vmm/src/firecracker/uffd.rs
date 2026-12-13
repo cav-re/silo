@@ -38,7 +38,8 @@
 //!
 //! A fault is answered with its page alone, at once, and its block is filled
 //! and collapsed by a second thread behind it: filled in line, a block held
-//! the vCPU that faulted for a millisecond.
+//! the vCPU that faulted for a millisecond. The pages a restore's plan names
+//! are installed before the guest runs, so waking it takes no faults.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -64,6 +65,14 @@ const BLOCK: u64 = 2 << 20;
 /// The most a block's filler copies under the lock faults are answered
 /// under, so a fault waits on no more than this.
 const FILL_CHUNK: u64 = 64 << 10;
+
+/// The most pages of a plan installed before the guest runs: 64 MiB, a few
+/// milliseconds of copying. The rest is filled once it runs, between faults.
+const PRIME_PAGES: usize = 16 << 10;
+
+/// How long a restore waits for the head of its plan before resuming the
+/// guest regardless.
+pub const PRIME_WAIT: Duration = Duration::from_millis(50);
 
 /// How long collapsing is left alone once the kernel has no huge page to
 /// give. Each refusal is a compaction stall with a vCPU waiting on it, and on
@@ -815,33 +824,59 @@ fn prefetch(
 /// enough that a fault arriving meanwhile waits on no more than a few runs.
 const PREFETCH_BATCH: usize = 64;
 
-/// A plan's pages, filled in the order they were recorded whenever no fault
-/// is waiting, so the guest finds them in place before it reaches for them.
+/// A plan's pages, filled whenever no fault is waiting, so the guest finds
+/// them in place before it reaches for them.
 ///
 /// This is the whole point of recording: a restored guest otherwise takes
 /// each of them as a fault, a stalled vCPU and a round trip into this
-/// process. Faults come first, so the plan never holds the guest up.
+/// process. Its head, the pages the guest reached for first, is filled in
+/// address order, in few long copies, and the restore waits for it before
+/// the guest runs; the rest follows in the order it was recorded.
 struct Prefetch {
     offsets: Vec<u64>,
     next: usize,
+    /// Where the head ends in `offsets`.
+    head: usize,
     filled: usize,
     started: Instant,
     took: Option<Duration>,
+    /// Told once the head is in place, or there is none.
+    primed: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Prefetch {
-    fn new(offsets: Vec<u64>) -> Self {
+    fn new(mut offsets: Vec<u64>) -> Self {
+        let head = offsets.len().min(PRIME_PAGES);
+        offsets[..head].sort_unstable();
         Self {
             offsets,
             next: 0,
+            head,
             filled: 0,
             started: Instant::now(),
             took: None,
+            primed: None,
         }
     }
 
     fn is_pending(&self) -> bool {
         self.next < self.offsets.len()
+    }
+
+    /// Tells the restore the head is in place, once it is.
+    fn prime(&mut self) {
+        if self.next < self.head {
+            return;
+        }
+        if let Some(primed) = self.primed.take() {
+            tracing::debug!(
+                pages = self.filled,
+                of = self.head,
+                took_us = self.started.elapsed().as_micros() as u64,
+                "primed guest memory"
+            );
+            primed.send_replace(true);
+        }
     }
 
     /// Fills the next batch of the plan, in runs.
@@ -866,6 +901,7 @@ impl Prefetch {
             batch.retain(|offset| !served.contains(offset / memfile::PAGE));
         }
         self.filled += prefetch(fd, regions, layers, blocks, waiting, served, stop, &batch);
+        self.prime();
         if !self.is_pending() {
             let took = self.started.elapsed();
             self.took = Some(took);
@@ -890,6 +926,8 @@ pub struct UffdBackend {
     served: Arc<Served>,
     /// Where the early working set is written, which moves with the VM.
     early_to: Arc<Mutex<Option<PathBuf>>>,
+    /// Whether the head of the prefetch plan is in place.
+    primed: tokio::sync::watch::Receiver<bool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -952,6 +990,7 @@ impl UffdBackend {
         )));
 
         let early_to = Arc::new(Mutex::new(plan.record_early_to.clone()));
+        let (primed_tx, primed) = tokio::sync::watch::channel(false);
         let thread = {
             let stop = Arc::clone(&stop);
             let served = Arc::clone(&served);
@@ -961,7 +1000,9 @@ impl UffdBackend {
             std::thread::Builder::new()
                 .name("burrow-uffd".into())
                 .spawn(move || {
-                    let served = serve(&listener, layers, &served, &stop, &plan, early_to);
+                    let served = serve(
+                        &listener, layers, &served, &stop, &plan, early_to, primed_tx,
+                    );
                     if let Err(err) = served {
                         // A guest whose faults go unanswered stalls silently,
                         // so this is the only warning anyone will get.
@@ -978,8 +1019,17 @@ impl UffdBackend {
             stop,
             served,
             early_to,
+            primed,
             thread: Some(thread),
         })
+    }
+
+    /// Waits, at most `cap`, for the head of the prefetch plan to be in
+    /// place: the pages the guest reaches for as it wakes, installed before
+    /// it runs rather than taken as faults once it does.
+    pub async fn primed(&self, cap: Duration) {
+        let mut primed = self.primed.clone();
+        let _ = tokio::time::timeout(cap, primed.wait_for(|is_primed| *is_primed)).await;
     }
 
     /// Stops the handler filling anything a fault has not asked for, once
@@ -1042,6 +1092,7 @@ fn serve(
     stop: &Stop,
     plan: &MemoryPlan,
     early_to: Arc<Mutex<Option<PathBuf>>>,
+    primed: tokio::sync::watch::Sender<bool>,
 ) -> io::Result<()> {
     let stream = accept(listener, stop)?;
     let Some(stream) = stream else { return Ok(()) };
@@ -1094,6 +1145,8 @@ fn serve(
         });
     }
     let mut prefetch = Prefetch::new(offsets);
+    prefetch.primed = Some(primed);
+    prefetch.prime();
     let mut recorder = Recorder {
         early_to,
         ..Default::default()
@@ -2155,6 +2208,72 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
+    }
+
+    /// The head of a plan is sorted for few long copies, and the restore is
+    /// told once it is in place.
+    #[test]
+    fn a_plans_head_is_filled_and_told() {
+        let guest = Guest::new("head");
+        let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
+        let served = Mutex::new(memfile::PageMap::new(PAGES));
+        let plan: Vec<u64> = (100..400).rev().map(|page| page * memfile::PAGE).collect();
+        let mut prefetch = Prefetch::new(plan);
+        assert!(prefetch.offsets.is_sorted());
+        let (primed, mut is_primed) = tokio::sync::watch::channel(false);
+        prefetch.primed = Some(primed);
+        let stop = Stop::new().unwrap();
+        while prefetch.is_pending() {
+            assert!(!*is_primed.borrow_and_update());
+            prefetch.step(
+                guest.uffd.as_raw_fd(),
+                &guest.regions,
+                &layers,
+                None,
+                &mut Waiting::default(),
+                &served,
+                &stop,
+            );
+        }
+        assert!(*is_primed.borrow_and_update());
+        assert_eq!(served.lock().unwrap().count(), 300);
+        assert_eq!(guest.read(250), 251);
+    }
+
+    /// A plan is filled while no fault is waiting, and a fault meanwhile is
+    /// answered all the same.
+    #[test]
+    fn a_plan_is_filled_around_the_guests_faults() {
+        let guest = Guest::new("plan");
+        let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
+        let served = Mutex::new(memfile::PageMap::new(PAGES));
+        let plan = (100..400).rev().map(|page| page * memfile::PAGE).collect();
+        let stop = Stop::new().unwrap();
+        std::thread::scope(|scope| {
+            let (guest_ref, served_ref, stop_ref) = (&guest, &served, &stop);
+            let handler = scope.spawn(move || {
+                handle_faults(
+                    &guest_ref.uffd,
+                    &guest_ref.regions,
+                    &layers,
+                    served_ref,
+                    stop_ref,
+                    None,
+                    &mut Prefetch::new(plan),
+                    &mut Recorder::default(),
+                )
+            });
+            assert_eq!(guest.read(1000), 1001);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !(100..400).all(|page| served.lock().unwrap().contains(page)) {
+                assert!(Instant::now() < deadline, "the plan was never filled");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(guest.read(250), 251);
+            stop.signal();
+            handler.join().unwrap().unwrap();
+        });
+        assert_eq!(served.lock().unwrap().count(), 301);
     }
 
     #[test]

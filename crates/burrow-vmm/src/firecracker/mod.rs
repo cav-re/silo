@@ -700,12 +700,6 @@ impl MicroVm {
                 }
             )));
         }
-        // A VM loaded to wait paused is restored, for its handler, once it
-        // runs: its first moments are the ones after the resume.
-        #[cfg(target_os = "linux")]
-        if let Some(memory) = self.memory.as_ref().filter(|_| resume) {
-            memory.restored();
-        }
         let limited = async {
             if let Some(net) = &self.spec.devices.net {
                 self.api
@@ -716,10 +710,19 @@ impl MicroVm {
                     .await?;
             }
             self.limit_drives(&self.spec.devices.disk_io).await?;
-            match resume {
-                true => self.api.set_vm_state(VmState::Resumed).await,
-                false => Ok(()),
+            if !resume {
+                return Ok(());
             }
+            // The pages the guest wakes on go in before it runs, so it takes
+            // no fault on its way to the agent, and blocks are filled from
+            // then on. A VM loaded to wait paused is restored, for its
+            // handler, once it runs: its first moments follow the resume.
+            #[cfg(target_os = "linux")]
+            if let Some(memory) = &self.memory {
+                memory.primed(uffd::PRIME_WAIT).await;
+                memory.restored();
+            }
+            self.api.set_vm_state(VmState::Resumed).await
         };
         if let Err(err) = limited.await {
             let _ = self.process.kill().await;
