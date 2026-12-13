@@ -1084,6 +1084,66 @@ fn warn_if_firecracker_lacks_huge_pages(hypervisors: &[burrow_vmm::Hypervisor]) 
     }
 }
 
+/// Warns when systemd-networkd or udev runs here without the files from
+/// `deploy/host` that leave sandbox taps alone, and when networkd-dispatcher
+/// runs at all: each tap otherwise costs a burst of host work as it appears.
+fn warn_if_taps_are_managed(root: &std::path::Path) {
+    for hint in unignored_taps(root) {
+        tracing::warn!("{hint}");
+    }
+}
+
+fn unignored_taps(root: &std::path::Path) -> Vec<&'static str> {
+    let has = |dirs: &[&str], name: &str| dirs.iter().any(|dir| root.join(dir).join(name).exists());
+    let mut found = Vec::new();
+    if root.join("run/systemd/netif/state").exists()
+        && !has(
+            &[
+                "etc/systemd/network",
+                "run/systemd/network",
+                "usr/local/lib/systemd/network",
+                "usr/lib/systemd/network",
+            ],
+            "00-burrow-taps.network",
+        )
+    {
+        found.push(
+            "systemd-networkd manages sandbox taps, so each costs host CPU as it appears; \
+             install 00-burrow-taps.network in /etc/systemd/network",
+        );
+    }
+    if root.join("run/udev/control").exists()
+        && !has(
+            &[
+                "etc/udev/rules.d",
+                "run/udev/rules.d",
+                "usr/lib/udev/rules.d",
+            ],
+            "99-zz-burrow-taps.rules",
+        )
+    {
+        found.push(
+            "udev runs its programs for every sandbox tap; install 99-zz-burrow-taps.rules in \
+             /etc/udev/rules.d",
+        );
+    }
+    let is_dispatching = std::fs::read_dir(root.join("proc"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|comm| comm.trim_end() == "networkd-dispat")
+        });
+    if is_dispatching {
+        found.push(
+            "networkd-dispatcher runs networkctl and its hooks for every sandbox tap; disable it \
+             on a node",
+        );
+    }
+    found
+}
+
 /// Warns when the data directory is not on dm-crypt, where it can be told,
 /// and when the node swaps: guest memory, disks and the TPMs' state are kept
 /// there, and swap writes out whatever memory the kernel likes, guests' and
@@ -2314,6 +2374,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         args.is_lease_required || hypervisors.contains(&burrow_vmm::Hypervisor::Vz);
     warn_if_firecracker_lacks_huge_pages(&hypervisors);
     warn_unless_encrypted_at_rest(&args.data_dir);
+    warn_if_taps_are_managed(std::path::Path::new("/"));
     node_info.is_nested_virt_supported = hypervisors
         .iter()
         .any(|h| burrow_vmm::HypervisorExt::capabilities(*h).is_nested_virt_supported)
@@ -3035,6 +3096,28 @@ mod tests {
         assert_eq!(selected("always [madvise] never\n"), Some("madvise"));
         assert_eq!(selected("[always] madvise never\n"), Some("always"));
         assert_eq!(selected("always madvise never"), None);
+    }
+
+    #[test]
+    fn taps_are_left_alone_once_the_host_files_are_installed() {
+        let root = std::env::temp_dir().join(format!("burrow-root-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("run/systemd/netif")).unwrap();
+        std::fs::create_dir_all(root.join("run/udev")).unwrap();
+        std::fs::create_dir_all(root.join("proc/7")).unwrap();
+        std::fs::write(root.join("run/systemd/netif/state"), "").unwrap();
+        std::fs::write(root.join("run/udev/control"), "").unwrap();
+        std::fs::write(root.join("proc/7/comm"), "networkd-dispat\n").unwrap();
+        assert_eq!(unignored_taps(&root).len(), 3);
+        for (dir, name) in [
+            ("etc/systemd/network", "00-burrow-taps.network"),
+            ("etc/udev/rules.d", "99-zz-burrow-taps.rules"),
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(name), "").unwrap();
+        }
+        std::fs::write(root.join("proc/7/comm"), "chronyd\n").unwrap();
+        assert!(unignored_taps(&root).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -1,0 +1,9 @@
+# Burrow's sandbox taps: bt<block>, and btwarm while a warm snapshot is made.
+# burrowd addresses them itself, so systemd-networkd leaves them alone.
+# Install in /etc/systemd/network and run `networkctl reload`.
+[Match]
+Kind=tun
+Name=bt[0-9]* btwarm
+
+[Link]
+Unmanaged=yes

@@ -1,0 +1,8 @@
+# Burrow's sandbox taps: bt<block>, and btwarm while a warm snapshot is made.
+# burrowd configures them itself, so NetworkManager leaves them unmanaged,
+# systemd makes no device unit for them, and the programs earlier rules queue
+# are replaced by one that does nothing: systemd-sysctl would otherwise
+# rewrite the IPv6 settings burrowd gives each tap. The name sorts after
+# 99-systemd.rules. Install in /etc/udev/rules.d, then run
+# `udevadm control --reload`.
+SUBSYSTEM=="net", KERNEL=="bt[0-9]*|btwarm", ENV{NM_UNMANAGED}="1", ENV{SYSTEMD_READY}="0", RUN="/bin/true"

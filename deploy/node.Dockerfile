@@ -213,6 +213,12 @@ RUN set -eu; \
 
 COPY --from=kernel /build/burrow-linux /usr/local/share/burrow/kernels/
 
+# Keep the host's network managers off sandbox taps (deploy/host). They act
+# only where systemd-networkd and udev see the taps, which is the host itself:
+# a node on hostNetwork installs them there too.
+COPY deploy/host/00-burrow-taps.network /usr/lib/systemd/network/
+COPY deploy/host/99-zz-burrow-taps.rules /usr/lib/udev/rules.d/
+
 # What a node installed without this image needs from it, byte for byte: the
 # patched VMMs, every kernel the image registers with the configuration
 # burrow-linux was built from, and the firmware. The release workflow
