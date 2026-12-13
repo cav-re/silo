@@ -106,12 +106,18 @@ impl FcApi {
     /// The drives the running VM has, those its snapshot brought and those
     /// attached since alike.
     pub async fn drive_ids(&self) -> Result<Vec<String>> {
-        let config: VmConfig = self.http.get_json("/vm/config").await?;
-        Ok(config
+        Ok(self
+            .vm_config()
+            .await?
             .drives
             .into_iter()
             .map(|drive| drive.drive_id)
             .collect())
+    }
+
+    /// The running VM's drives and interfaces, with their limiters.
+    pub async fn vm_config(&self) -> Result<VmConfig> {
+        self.http.get_json("/vm/config").await
     }
 
     pub async fn add_network_interface(&self, iface: &NetworkInterface) -> Result<()> {

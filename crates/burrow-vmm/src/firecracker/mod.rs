@@ -701,15 +701,7 @@ impl MicroVm {
             )));
         }
         let limited = async {
-            if let Some(net) = &self.spec.devices.net {
-                self.api
-                    .update_network_interface(&NetworkInterfaceUpdate::new(
-                        IFACE_ID,
-                        &net.bandwidth,
-                    ))
-                    .await?;
-            }
-            self.limit_drives(&self.spec.devices.disk_io).await?;
+            self.limit_restored().await?;
             if !resume {
                 return Ok(());
             }
@@ -871,6 +863,33 @@ impl MicroVm {
 
     /// Gives every drive the VM has, attached since a restore or not, the
     /// limiter `disk_io` describes.
+    /// Gives a restored VM's interface and drives this VM's limiters,
+    /// skipping each that has none and is to have none, which a create
+    /// without limits from a snapshot without them is throughout.
+    async fn limit_restored(&self) -> Result<()> {
+        let config = self.api.vm_config().await?;
+        if let Some(net) = &self.spec.devices.net {
+            let update = NetworkInterfaceUpdate::new(IFACE_ID, &net.bandwidth);
+            let is_limited = config.network_interfaces.iter().any(|iface| {
+                iface.iface_id == IFACE_ID
+                    && (LimiterConfig::is_on(&iface.rx_rate_limiter)
+                        || LimiterConfig::is_on(&iface.tx_rate_limiter))
+            });
+            if update.is_on() || is_limited {
+                self.api.update_network_interface(&update).await?;
+            }
+        }
+        let limiter = DriveRateLimiter::new(&self.spec.devices.disk_io);
+        for drive in &config.drives {
+            if limiter.is_on() || LimiterConfig::is_on(&drive.rate_limiter) {
+                self.api
+                    .update_drive_rate_limiter(&drive.drive_id, &limiter)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn limit_drives(&self, disk_io: &burrow_common::diskio::DiskIo) -> Result<()> {
         let limiter = DriveRateLimiter::new(disk_io);
         for id in self.api.drive_ids().await? {

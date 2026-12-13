@@ -105,16 +105,60 @@ impl DriveRateLimiter {
     }
 }
 
-/// What `GET /vm/config` says of the drives.
+impl DriveRateLimiter {
+    pub fn is_on(&self) -> bool {
+        self.bandwidth != TokenBucket::OFF || self.ops != TokenBucket::OFF
+    }
+}
+
+impl NetworkInterfaceUpdate {
+    pub fn is_on(&self) -> bool {
+        self.rx_rate_limiter.bandwidth != TokenBucket::OFF
+            || self.tx_rate_limiter.bandwidth != TokenBucket::OFF
+    }
+}
+
+/// What `GET /vm/config` says of the drives and interfaces, and the
+/// limiters each has.
 #[derive(Debug, Deserialize)]
 pub struct VmConfig {
     #[serde(default)]
     pub drives: Vec<DriveId>,
+    #[serde(default, rename = "network-interfaces")]
+    pub network_interfaces: Vec<InterfaceLimits>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct DriveId {
     pub drive_id: String,
+    #[serde(default)]
+    pub rate_limiter: Option<LimiterConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InterfaceLimits {
+    pub iface_id: String,
+    #[serde(default)]
+    pub rx_rate_limiter: Option<LimiterConfig>,
+    #[serde(default)]
+    pub tx_rate_limiter: Option<LimiterConfig>,
+}
+
+/// A limiter as Firecracker reports it: a bucket it does not have is null.
+#[derive(Debug, Deserialize)]
+pub struct LimiterConfig {
+    #[serde(default)]
+    pub bandwidth: Option<serde_json::Value>,
+    #[serde(default)]
+    pub ops: Option<serde_json::Value>,
+}
+
+impl LimiterConfig {
+    pub fn is_on(limiter: &Option<Self>) -> bool {
+        limiter
+            .as_ref()
+            .is_some_and(|limiter| limiter.bandwidth.is_some() || limiter.ops.is_some())
+    }
 }
 
 /// How a drive's writes reach the host.
@@ -295,6 +339,28 @@ impl VmState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device without a limiter reads as null, as does a bucket it lacks,
+    /// so a restore with no limits to set and none to clear patches nothing.
+    #[test]
+    fn a_vm_configs_limiters_are_read() {
+        let config: VmConfig = serde_json::from_str(
+            r#"{"drives":[{"drive_id":"rootfs","rate_limiter":null},
+                {"drive_id":"volume0","rate_limiter":{"bandwidth":null,"ops":{"size":10,"refill_time":1000}}}],
+               "network-interfaces":[{"iface_id":"eth0","rx_rate_limiter":null,
+                "tx_rate_limiter":{"bandwidth":null,"ops":null}}]}"#,
+        )
+        .unwrap();
+        assert!(!LimiterConfig::is_on(&config.drives[0].rate_limiter));
+        assert!(LimiterConfig::is_on(&config.drives[1].rate_limiter));
+        let iface = &config.network_interfaces[0];
+        assert!(!LimiterConfig::is_on(&iface.rx_rate_limiter));
+        assert!(!LimiterConfig::is_on(&iface.tx_rate_limiter));
+        let none = burrow_common::diskio::DiskIo::default();
+        assert!(!DriveRateLimiter::new(&none).is_on());
+        let unlimited = burrow_common::bandwidth::Bandwidth::default();
+        assert!(!NetworkInterfaceUpdate::new("eth0", &unlimited).is_on());
+    }
 
     /// Every drive, the read-only root and a volume as much as the scratch
     /// disk, goes to Firecracker with a write cache it flushes.
