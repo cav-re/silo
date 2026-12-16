@@ -63,6 +63,19 @@ impl Storage {
         }
     }
 
+    /// Removes a sandbox's working directory, its TPM's state and its
+    /// command output.
+    pub(super) async fn remove_files(&self, id: &str, workdir: Option<&Path>) {
+        if let Some(workdir) = workdir
+            && let Err(err) = self.config.remove_workdir(workdir).await
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(sandbox = id, %err, "failed to remove sandbox directory");
+        }
+        let _ = tokio::fs::remove_dir_all(self.config.tpm_dir(id)).await;
+        let _ = tokio::fs::remove_dir_all(self.config.command_logs_dir(id)).await;
+    }
+
     pub(super) async fn environment_of(
         &self,
         sandbox: &RunningSandbox,

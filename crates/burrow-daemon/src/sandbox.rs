@@ -1553,6 +1553,31 @@ async fn timed<T>(work: impl std::future::Future<Output = T>) -> (T, std::time::
     (work.await, began.elapsed())
 }
 
+/// How a teardown withdraws a sandbox's rules.
+#[derive(Clone, Copy)]
+enum Unruling {
+    /// It never had any.
+    None,
+    /// Ruled ahead by a create or a standby that never registered.
+    Ahead,
+    /// Registered, and out of the map by now: a render drops them.
+    Render,
+}
+
+/// What a sandbox holds on this node, for [`SandboxManager::teardown`].
+struct Teardown {
+    id: String,
+    vm: Option<Vm>,
+    tap: Option<String>,
+    rules: Unruling,
+    is_leased: bool,
+    /// Whether its rows in the store go too.
+    is_recorded: bool,
+    /// Taken from the sandbox rather than derived from its id: a sandbox
+    /// handed out from the pool was provisioned under a different one.
+    workdir: Option<PathBuf>,
+}
+
 struct Provisioning<'a> {
     manager: &'a SandboxManager,
     id: String,
@@ -1605,23 +1630,24 @@ impl<'a> Provisioning<'a> {
         if let Some(dialing) = self.dialing.take() {
             dialing.abort();
         }
-        if let Some(vm) = self.vm.take() {
-            let _ = vm.kill().await;
-        }
-        if let Some(tap) = self.tap.take() {
-            tap::delete(&tap).await;
-        }
-        // Before the lease goes back, so its next holder never inherits them.
-        // Unconditional: a create dropped part way may have ruled ahead
-        // without ever hearing back.
-        self.manager.unrule(&self.id).await;
-        self.manager.net.release_lease(&self.id).await;
-        self.manager.storage.volumes.release_all(&self.id);
-        let _ = self.manager.config.remove_workdir(&self.workdir).await;
-        let _ = tokio::fs::remove_dir_all(self.manager.config.tpm_dir(&self.id)).await;
-        let _ = tokio::fs::remove_dir_all(self.manager.config.command_logs_dir(&self.id)).await;
+        let _ = self.manager.teardown(self.teardown()).await;
         self.is_kept = true;
         err
+    }
+
+    /// What this create holds. Its rules are withdrawn whatever it got to:
+    /// a create dropped part way may have ruled ahead without ever hearing
+    /// back.
+    fn teardown(&mut self) -> Teardown {
+        Teardown {
+            id: self.id.clone(),
+            vm: self.vm.take(),
+            tap: self.tap.take(),
+            rules: Unruling::Ahead,
+            is_leased: true,
+            is_recorded: false,
+            workdir: Some(self.workdir.clone()),
+        }
     }
 
     /// The create succeeded: the sandbox owns all of this now.
@@ -1644,29 +1670,13 @@ impl Drop for Provisioning<'_> {
             sandbox = self.id,
             "a create returned without releasing what it had provisioned"
         );
-        let (manager, id, tap, workdir) = (
-            self.manager.clone(),
-            self.id.clone(),
-            self.tap.take(),
-            self.workdir.clone(),
-        );
         if let Some(dialing) = self.dialing.take() {
             dialing.abort();
         }
-        let vm = self.vm.take();
+        let (manager, teardown) = (self.manager.clone(), self.teardown());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if let Some(vm) = vm {
-                    let _ = vm.kill().await;
-                }
-                if let Some(tap) = tap {
-                    tap::delete(&tap).await;
-                }
-                manager.unrule(&id).await;
-                manager.net.release_lease(&id).await;
-                manager.storage.volumes.release_all(&id);
-                let _ = manager.config.remove_workdir(&workdir).await;
-                let _ = tokio::fs::remove_dir_all(manager.config.tpm_dir(&id)).await;
+                let _ = manager.teardown(teardown).await;
             });
         }
     }
@@ -5293,13 +5303,18 @@ impl SandboxManager {
             stored.id = row.id.clone();
             self.log_recorded(&stored, EVENT_DESTROYED, DETAIL_LOST)
                 .await;
-            self.net.delete_tap(&row.tap).await;
-            let _ = self.config.remove_workdir(&workdir).await;
-            let _ = tokio::fs::remove_dir_all(self.config.command_logs_dir(&row.id)).await;
-            let _ = self.store.delete_sandbox(&row.id).await;
-            // Sessions describe a sandbox's VMs and have no owner once it is
-            // gone.
-            let _ = self.store.delete_sessions(&row.id).await;
+            // Recovery has not reserved its lease or ruled it yet.
+            let _ = self
+                .teardown(Teardown {
+                    id: row.id.clone(),
+                    vm: None,
+                    tap: Some(row.tap.clone()),
+                    rules: Unruling::None,
+                    is_leased: false,
+                    is_recorded: true,
+                    workdir: Some(workdir),
+                })
+                .await;
             return Recovery::Gone;
         }
         if !is_resumable && row.state != common::SandboxState::Stopped as i32 {
@@ -5558,21 +5573,18 @@ impl SandboxManager {
         let id = held.record.id.clone();
         self.log_recorded(&held.record, EVENT_DESTROYED, detail)
             .await;
-        if let Err(err) = self.store.delete_sandbox(&id).await {
-            tracing::error!(sandbox = id, %err, "failed to remove sandbox from store");
-        }
-        if let Err(err) = self.store.delete_sessions(&id).await {
-            tracing::error!(sandbox = id, %err, "failed to remove sessions from store");
-        }
-        if held.is_leased {
-            self.net.release_lease(&id).await;
-        }
-        if let Some(workdir) = &held.workdir
-            && let Err(err) = self.config.remove_workdir(workdir).await
-        {
-            tracing::warn!(sandbox = id, %err, "failed to remove sandbox directory");
-        }
-        let _ = tokio::fs::remove_dir_all(self.config.command_logs_dir(&id)).await;
+        // Held before its tap was made or it was ruled.
+        let _ = self
+            .teardown(Teardown {
+                id: id.clone(),
+                vm: None,
+                tap: None,
+                rules: Unruling::None,
+                is_leased: held.is_leased,
+                is_recorded: true,
+                workdir: held.workdir,
+            })
+            .await;
         tracing::info!(
             sandbox = id,
             "removed a sandbox recovery had left out of service"
@@ -10547,10 +10559,17 @@ impl SandboxManager {
                 })
             }
             Err(err) => {
-                self.unrule(&id).await;
-                tap::delete(&tap_name).await;
-                self.net.release_lease(&id).await;
-                let _ = self.config.remove_workdir(&workdir).await;
+                let _ = self
+                    .teardown(Teardown {
+                        id,
+                        vm: None,
+                        tap: Some(tap_name),
+                        rules: Unruling::Ahead,
+                        is_leased: true,
+                        is_recorded: false,
+                        workdir: Some(workdir),
+                    })
+                    .await;
                 Err(err)
             }
         }
@@ -10558,11 +10577,17 @@ impl SandboxManager {
 
     /// Tears down a standby no create took.
     async fn discard_standby(&self, standby: crate::standby::Standby) {
-        let _ = standby.vm.kill().await;
-        self.unrule(&standby.id).await;
-        tap::delete(&standby.tap).await;
-        self.net.release_lease(&standby.id).await;
-        let _ = self.config.remove_workdir(&standby.workdir).await;
+        let _ = self
+            .teardown(Teardown {
+                id: standby.id,
+                vm: Some(standby.vm),
+                tap: Some(standby.tap),
+                rules: Unruling::Ahead,
+                is_leased: true,
+                is_recorded: false,
+                workdir: Some(standby.workdir),
+            })
+            .await;
     }
 
     /// Snapshots a sandbox to disk and stops its VMM.
@@ -12706,50 +12731,79 @@ impl SandboxManager {
         // `kill` does, so the sandbox's cgroup outlives it.
         //
         // A suspended sandbox has no VMM process left to stop.
-        if let Some(vm) = sandbox.vm.lock().await.take()
+        let vm = sandbox.vm.lock().await.take();
+        drop(sandbox);
+        self.teardown(Teardown {
+            id: id.clone(),
+            vm,
+            tap: Some(tap_name),
+            rules: Unruling::Render,
+            is_leased: true,
+            is_recorded: true,
+            workdir: Some(workdir),
+        })
+        .await
+    }
+
+    /// Gives back what a sandbox held here, every path that tears one down
+    /// alike: a delete, a failed create, restore or adopt, a discarded
+    /// standby, and what recovery finds gone or holds out of service. What
+    /// the object store holds is the caller's business.
+    ///
+    /// Order matters: the VM must be gone before its tap is removed, and the
+    /// lease must not be reissued while the old rules still reference it, so
+    /// the rules are withdrawn before the address goes back to the pool.
+    /// Releasing first left a window in which a create could take the
+    /// recycled block and inherit this sandbox's rules.
+    async fn teardown(&self, held: Teardown) -> Result<(), Status> {
+        let id = held.id.as_str();
+        if let Some(vm) = held.vm
             && let Err(err) = vm.kill().await
         {
             tracing::warn!(sandbox = id, %err, "kill failed");
         }
-        drop(sandbox);
-
-        // Order matters: the VM must be gone before its tap is removed, and
-        // the lease must not be reissued while the old rules still reference
-        // it, so the firewall is re-rendered before the address goes back to
-        // the pool. Releasing first left a window in which a create could take
-        // the recycled block and inherit this sandbox's rules.
-        tap::delete(&tap_name).await;
+        if let Some(tap) = &held.tap {
+            self.net.delete_tap(tap).await;
+        }
         self.storage.volumes.release_all(id);
         self.net.ports.lock().await.remove(id);
         self.shares.stop(id).await;
-        if let Err(err) = self.store.delete_sandbox(id).await {
-            tracing::error!(sandbox = id, %err, "failed to remove sandbox from store");
+        if held.is_recorded {
+            if let Err(err) = self.store.delete_sandbox(id).await {
+                tracing::error!(sandbox = id, %err, "failed to remove sandbox from store");
+            }
+            // A session list describes one sandbox's VMs and has no owner once
+            // the sandbox is gone, so it goes with it rather than accumulating
+            // on the node for every sandbox ever created here.
+            if let Err(err) = self.store.delete_sessions(id).await {
+                tracing::error!(sandbox = id, %err, "failed to remove sessions from store");
+            }
         }
-        // A session list describes one sandbox's VMs and has no owner once the
-        // sandbox is gone, so it goes with it rather than accumulating on the
-        // node for every sandbox ever created here.
-        if let Err(err) = self.store.delete_sessions(id).await {
-            tracing::error!(sandbox = id, %err, "failed to remove sessions from store");
-        }
-        // Reported, but only after the directory is gone: a ruleset that would
-        // not apply must not also leave a root disk behind.
-        // A sandbox torn down before it was registered, a failed adopt's, is
-        // still carried as ruled ahead, and would be rendered on.
-        self.net.ruled_ahead.lock().unwrap().remove(id);
-        let rendered = self.sync_firewall().await;
+        let rendered = match held.rules {
+            Unruling::None => Ok(()),
+            Unruling::Ahead => {
+                self.unrule(id).await;
+                Ok(())
+            }
+            // Reported, but only after the directory is gone: a ruleset that
+            // would not apply must not also leave a root disk behind. A
+            // sandbox torn down before it was registered, a failed adopt's, is
+            // still carried as ruled ahead, and would be rendered on.
+            Unruling::Render => {
+                self.net.ruled_ahead.lock().unwrap().remove(id);
+                self.sync_firewall().await
+            }
+        };
         // Only now, once the render that stopped naming this address has been
         // applied. Held back rather than skipped when that render fails: the
         // lease has to come back either way, since a node that could not reach
         // nftables would otherwise leak a block per delete forever, and the
         // failure is already being returned to the caller and logged, which is
         // the part someone can act on.
-        self.net.release_lease(id).await;
-
-        if let Err(err) = self.config.remove_workdir(&workdir).await {
-            tracing::warn!(sandbox = id, %err, "failed to remove sandbox directory");
+        if held.is_leased {
+            self.net.release_lease(id).await;
         }
-        let _ = tokio::fs::remove_dir_all(self.config.tpm_dir(id)).await;
-        let _ = tokio::fs::remove_dir_all(self.config.command_logs_dir(id)).await;
+        self.storage.remove_files(id, held.workdir.as_deref()).await;
         rendered
     }
 }
