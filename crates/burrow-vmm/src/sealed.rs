@@ -709,9 +709,15 @@ mod tests {
         seal(&plain, &map, &out, &sealer, &Zeroes::Kept).unwrap();
         assert!(SealedFile::open(&out, &Keys::new()).is_err());
         let keys: Keys = [(sealer.owner.clone(), sealer.key.clone())].into();
-        let tampered = File::options().write(true).open(&out).unwrap();
+        // Flipped rather than overwritten: a sealed byte is 0xff one time in
+        // 256, and writing it over itself tampers with nothing.
+        let tampered = File::options().read(true).write(true).open(&out).unwrap();
+        let mut byte = [0u8; 1];
         tampered
-            .write_all_at(&[0xff], HEADER + 2 * PAGE + 9)
+            .read_exact_at(&mut byte, HEADER + 2 * PAGE + 9)
+            .unwrap();
+        tampered
+            .write_all_at(&[byte[0] ^ 0xff], HEADER + 2 * PAGE + 9)
             .unwrap();
         let sealed = SealedFile::open(&out, &keys).unwrap();
         let mut page = vec![0u8; 4096];
