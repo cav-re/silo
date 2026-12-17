@@ -5,6 +5,7 @@
 //! README for what maps onto what.
 
 pub mod cmdline;
+pub mod desktop;
 pub mod mode;
 pub mod netcfg;
 
@@ -64,6 +65,9 @@ pub fn features() -> Vec<String> {
         "set-password".to_string(),
     ]
 }
+
+#[cfg(windows)]
+pub use desktop::is_desktop_ready;
 
 /// Windows scrolls the way the wheel turns.
 #[cfg(windows)]

@@ -746,6 +746,11 @@ message BuildTemplateRequest {
   // node's own registry auth. The values reach the build's node for this
   // build only and are kept in no build record, manifest, event or log.
   repeated string registry_secrets = 21;
+  // Each sandbox of a Windows `from_disk` build with a display boots
+  // logged on to it as Administrator, under a random password its first
+  // boot sets and SetPassword replaces. Requires `display`. Recorded with
+  // the build.
+  bool is_autologon = 22;
 }
 
 message BuildDone {

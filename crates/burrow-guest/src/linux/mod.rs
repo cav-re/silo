@@ -534,6 +534,11 @@ pub fn is_scroll_inverted() -> bool {
     false
 }
 
+/// The desktop a host waits for is a Windows guest's.
+pub fn is_desktop_ready() -> bool {
+    false
+}
+
 /// Remote Desktop is a Windows guest's.
 pub async fn enable_remote_desktop(_user: String) -> Result<(), tonic::Status> {
     Err(tonic::Status::unimplemented(

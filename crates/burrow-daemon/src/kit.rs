@@ -180,6 +180,7 @@ impl KitTemplate {
             tpm: false,
             display: None,
             host_cpu: false,
+            autologon: false,
         }
     }
 }

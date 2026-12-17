@@ -42,7 +42,7 @@ pub fn assume(sandbox_id: &str) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn set_string(key: &str, value: &str, data: &str) -> std::io::Result<()> {
+pub(crate) fn set_string(key: &str, value: &str, data: &str) -> std::io::Result<()> {
     use crate::windows::win;
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_SZ, RegSetKeyValueW};
     let (key_w, value_w, data_w) = (win::wide(key), win::wide(value), win::wide(data));

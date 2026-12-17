@@ -22,6 +22,11 @@ mod vsock;
 pub use crate::unix::{exec, files, fs};
 pub use handshake::{handshake, is_clock_disciplined, set_clock};
 pub use scroll::is_inverted as is_scroll_inverted;
+
+/// The desktop a host waits for is a Windows guest's.
+pub fn is_desktop_ready() -> bool {
+    false
+}
 pub use vsock::Arrival;
 
 use std::os::unix::fs::PermissionsExt as _;

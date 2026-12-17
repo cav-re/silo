@@ -1,4 +1,5 @@
-//! The host's handshake, on Windows: clock, trust, network, volumes, name.
+//! The host's handshake, on Windows: clock, trust, network, volumes, name,
+//! display.
 //!
 //! Entropy: Windows has no call that credits outside entropy to the kernel's
 //! RNG the way Linux's `RNDADDENTROPY` does; `BCryptGenRandom` takes no seed.
@@ -89,7 +90,15 @@ pub async fn handshake(
             }
         },
     };
-    let is_restarting = is_renamed || is_provisioned;
+    // After the name, so automatic logon is to the machine it boots as. A
+    // guest set up for it only now restarts with the rest.
+    let (is_display_attached, is_autologon) = (req.is_display_attached, req.is_autologon);
+    let is_logging_on = tokio::task::spawn_blocking(move || {
+        crate::windows::desktop::prepare(is_display_attached, is_autologon)
+    })
+    .await
+    .unwrap_or(false);
+    let is_restarting = is_renamed || is_provisioned || is_logging_on;
     if is_restarting && !crate::windows::machine::is_restarting() {
         crate::windows::machine::restart_soon();
     }

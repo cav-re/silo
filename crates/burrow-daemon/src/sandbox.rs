@@ -10057,6 +10057,7 @@ impl SandboxManager {
             crate::volume::agent_mounts(&policy.volumes, guest_os),
             &id,
         );
+        let request = guestconn::desktop(request, &environment);
         let inspected = !request.inspection_ca_pem.is_empty();
         let inspection_root = self.inspection_root_of(&request);
         phases.mark("request");
@@ -11938,6 +11939,7 @@ impl SandboxManager {
             },
             &id,
         );
+        let request = guestconn::desktop(request, &environment);
         let inspection_root = self.inspection_root_of(&request);
         phases.mark("attach");
         // Nothing below can fail, so the sandbox takes over here.
@@ -12151,8 +12153,9 @@ impl SandboxManager {
                 ..network
             });
         request.inspection_ca_pem = self.inspection_ca_for(&policy);
-        request.extra_trust_bundles =
-            self.trust_bundles_in(&self.environment_of(&sandbox).await, &policy);
+        let environment = self.environment_of(&sandbox).await;
+        request.extra_trust_bundles = self.trust_bundles_in(&environment, &policy);
+        let request = guestconn::desktop(request, &environment);
         let inspection_root = self.inspection_root_of(&request);
         // Suspending gave the volumes back, so another sandbox may hold them
         // now. Taken before the VM starts, so a sandbox that cannot have them
@@ -12473,6 +12476,7 @@ impl SandboxManager {
             crate::volume::agent_mounts(&policy.volumes, guest_os),
             id,
         );
+        let request = guestconn::desktop(request, &environment);
         let booted = match self.cold_boots.admit(id).await {
             Ok(cold_boot) => {
                 sandbox

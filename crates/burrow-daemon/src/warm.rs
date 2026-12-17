@@ -1158,6 +1158,7 @@ pub async fn build_warm_snapshot(
                 config.upgrade_for(guest_os),
                 capabilities.is_tap_networked && guest_os.profile().is_network_clearable,
                 guest_os.profile().settles_after_boot,
+                &environment,
             )
             .await
         }
@@ -1181,7 +1182,7 @@ pub async fn build_warm_snapshot(
                     shape,
                     trust,
                     guest_os,
-                    environment.display,
+                    &environment,
                 )
                 .await
             {
@@ -1391,6 +1392,7 @@ async fn exercise_agent(
     agent_timeout: std::time::Duration,
     upgrade: Option<&crate::guestconn::GuestUpgrade>,
     guest_os: burrow_vmm::GuestOs,
+    environment: &crate::oci::ImageEnvironment,
 ) -> Result<
     (
         burrow_proto::guest::v1::guest_client::GuestClient<tonic::transport::Channel>,
@@ -1399,32 +1401,33 @@ async fn exercise_agent(
     Box<dyn std::error::Error + Send + Sync>,
 > {
     let agent = crate::guestconn::connect(vm.guest(), agent_timeout).await?;
+    let request = crate::guestconn::handshake_full(
+        true,
+        Some(burrow_proto::guest::v1::NetworkConfig {
+            // The lease its tap was made with.
+            ip: lease.guest_ip.to_string(),
+            prefix_len: lease.prefix_len as u32,
+            gateway: lease.host_ip.to_string(),
+            dns: lease.host_ip.to_string(),
+            ip6: lease.guest_ip6().to_string(),
+            prefix_len6: lease.prefix_len6() as u32,
+            gateway6: lease.host_ip6().to_string(),
+            public_addresses: Vec::new(),
+            is_address_kept: false,
+            pool: lease.pool().cidr(),
+            pool6: lease.pool().cidr6(),
+        }),
+        trust.ca.clone(),
+        trust.bundles.clone(),
+        // A warm snapshot is shared by every sandbox restored from it, so
+        // it must not carry any one sandbox's volumes, nor its identity.
+        Vec::new(),
+        "",
+    );
     let (mut agent, response) = crate::guestconn::handshake_upgrading(
         agent,
         vm.guest(),
-        crate::guestconn::handshake_full(
-            true,
-            Some(burrow_proto::guest::v1::NetworkConfig {
-                // The lease its tap was made with.
-                ip: lease.guest_ip.to_string(),
-                prefix_len: lease.prefix_len as u32,
-                gateway: lease.host_ip.to_string(),
-                dns: lease.host_ip.to_string(),
-                ip6: lease.guest_ip6().to_string(),
-                prefix_len6: lease.prefix_len6() as u32,
-                gateway6: lease.host_ip6().to_string(),
-                public_addresses: Vec::new(),
-                is_address_kept: false,
-                pool: lease.pool().cidr(),
-                pool6: lease.pool().cidr6(),
-            }),
-            trust.ca.clone(),
-            trust.bundles.clone(),
-            // A warm snapshot is shared by every sandbox restored from it, so
-            // it must not carry any one sandbox's volumes, nor its identity.
-            Vec::new(),
-            "",
-        ),
+        crate::guestconn::desktop(request, environment),
         upgrade,
         agent_timeout,
     )
@@ -1479,7 +1482,7 @@ async fn profile_restore(
     shape: Shape,
     trust: &Trust,
     guest_os: burrow_vmm::GuestOs,
-    display: Option<crate::oci::Display>,
+    environment: &crate::oci::ImageEnvironment,
 ) -> Result<(), Status> {
     let agent_timeout = config.agent_timeout(guest_os);
     // Not the snapshot's own address: a clone's handshake re-addresses its
@@ -1517,7 +1520,7 @@ async fn profile_restore(
             tap: &tap,
         },
         shape,
-        display,
+        environment.display,
     );
 
     // The profiling guest writes to the disk *after* the snapshot was taken,
@@ -1547,6 +1550,7 @@ async fn profile_restore(
                 agent_timeout,
                 config.upgrade_for(guest_os),
                 guest_os,
+                environment,
             )
             .await;
         }
@@ -1598,6 +1602,7 @@ async fn snapshot_when_ready(
     upgrade: Option<&crate::guestconn::GuestUpgrade>,
     is_cleared: bool,
     is_settled: bool,
+    environment: &crate::oci::ImageEnvironment,
 ) -> Result<String, Status> {
     let guest_os = spec.guest_os;
     let vm = Vm::boot(spec)
@@ -1622,16 +1627,33 @@ async fn snapshot_when_ready(
     // guest coldness rather than transport. It also brings the agent up to
     // this node's, which the snapshot is then keyed on, so no create from it
     // upgrades the agent in place.
-    let (mut agent, digest) =
-        match exercise_agent(&vm, lease, trust, agent_timeout, upgrade, guest_os).await {
-            Ok(exercised) => exercised,
-            Err(err) => {
-                let _ = vm.kill().await;
-                return Err(Status::internal(format!(
-                    "the warm guest's agent did not handshake: {err}"
-                )));
-            }
-        };
+    let (mut agent, digest) = match exercise_agent(
+        &vm,
+        lease,
+        trust,
+        agent_timeout,
+        upgrade,
+        guest_os,
+        environment,
+    )
+    .await
+    {
+        Ok(exercised) => exercised,
+        Err(err) => {
+            let _ = vm.kill().await;
+            return Err(Status::internal(format!(
+                "the warm guest's agent did not handshake: {err}"
+            )));
+        }
+    };
+    // Every create restores what is on the display now, so a template that
+    // logs on is snapshotted at its desktop rather than at its logon screen.
+    if environment.logs_on()
+        && let Err(err) = wait_for_desktop(&mut agent, DESKTOP_WAIT).await
+    {
+        let _ = vm.kill().await;
+        return Err(err);
+    }
     // Taken without an address, so a clone's handshake adds its own and has
     // nothing to remove. Not fatal: a guest that keeps the warm address is
     // re-addressed the slower way.
@@ -1663,6 +1685,43 @@ async fn snapshot_when_ready(
         .map_err(|err| Status::internal(format!("stopping warm vm: {err}")))?;
     Ok(digest)
 }
+
+/// Polls the agent until it reports a desktop on the console.
+async fn wait_for_desktop<T>(
+    agent: &mut burrow_proto::guest::v1::guest_client::GuestClient<T>,
+    limit: std::time::Duration,
+) -> Result<(), Status>
+where
+    T: tonic::client::GrpcService<tonic::body::Body>,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
+    let started = std::time::Instant::now();
+    loop {
+        let health = agent
+            .health(burrow_proto::guest::v1::GuestHealthRequest {})
+            .await?
+            .into_inner();
+        if health.is_desktop_ready {
+            tracing::info!(
+                took_ms = started.elapsed().as_millis() as u64,
+                "the warm guest's desktop is up"
+            );
+            return Ok(());
+        }
+        if started.elapsed() >= limit {
+            return Err(Status::deadline_exceeded(format!(
+                "the warm guest logged on to no desktop within {}s",
+                limit.as_secs()
+            )));
+        }
+        tokio::time::sleep(DESKTOP_POLL).await;
+    }
+}
+
+const DESKTOP_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+const DESKTOP_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Waits, up to [`SETTLE_LIMIT`], for a guest to go quiet. Windows spends
 /// its first minutes after boot on services, updates and scans, and a

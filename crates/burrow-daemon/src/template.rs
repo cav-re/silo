@@ -638,6 +638,11 @@ pub mod from_disk {
                 request.from_disk
             )));
         }
+        if request.is_autologon && request.display.is_none() {
+            return Err(Status::invalid_argument(
+                "automatic logon is to a display; the import has none",
+            ));
+        }
         let environment = crate::oci::ImageEnvironment {
             cmd: vec!["cmd.exe".into()],
             hypervisor: hypervisor.to_string(),
@@ -649,6 +654,7 @@ pub mod from_disk {
                 .map(crate::oci::Display::from_proto)
                 .transpose()?,
             host_cpu: request.is_host_cpu,
+            autologon: request.is_autologon,
             ..Default::default()
         };
         let (hypervisor, guest_os) = environment.machine()?;
@@ -818,6 +824,35 @@ pub mod from_disk {
             );
         }
 
+        /// Automatic logon is recorded with a build that has a display,
+        /// and refused for one without.
+        #[test]
+        fn a_disk_import_records_autologon_only_with_a_display() {
+            if !burrow_vmm::Hypervisor::CloudHypervisor
+                .capabilities()
+                .runs(burrow_vmm::GuestOs::Windows)
+            {
+                return;
+            }
+            let mut import = request("win.raw");
+            assert!(!plan(&import, "cloud-hypervisor").unwrap().autologon);
+            import.is_autologon = true;
+            assert_eq!(
+                plan(&import, "cloud-hypervisor").unwrap_err().code(),
+                tonic::Code::InvalidArgument
+            );
+            import.display = Some(burrow_proto::common::v1::Display {
+                width: 1280,
+                height: 800,
+            });
+            let environment = plan(&import, "cloud-hypervisor").unwrap();
+            assert!(environment.autologon);
+            let config = serde_json::to_value(&environment).unwrap();
+            assert_eq!(config["autologon"], true);
+            let read: crate::oci::ImageEnvironment = serde_json::from_value(config).unwrap();
+            assert!(read.autologon);
+        }
+
         /// An imported disk is uploaded like any build, and another node
         /// fetches it whole with the config it was imported with.
         #[tokio::test]
@@ -883,6 +918,14 @@ pub async fn build(
     insecure: Vec<String>,
     tx: LogTx,
 ) {
+    if request.is_autologon && request.from_disk.is_empty() {
+        let _ = tx
+            .send(Err(Status::invalid_argument(
+                "automatic logon is for a Windows disk import",
+            )))
+            .await;
+        return;
+    }
     if request.display.is_some() && !request.kits.is_empty() {
         let _ = tx
             .send(Err(Status::invalid_argument(

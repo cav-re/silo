@@ -269,6 +269,10 @@ pub struct ImageEnvironment {
     /// than the cluster's CPU baseline.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_cpu: bool,
+    /// Every sandbox of this template boots logged on to its display, as a
+    /// Windows guest's Administrator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autologon: bool,
 }
 
 /// A display's resolution in pixels.
@@ -425,6 +429,11 @@ impl ImageEnvironment {
     /// The systemd this template's sandboxes boot, if they boot one.
     pub fn booted_systemd(&self) -> Option<&SystemdBoot> {
         self.systemd.then_some(&self.systemd_boot)
+    }
+
+    /// Whether this template's sandboxes boot logged on to their display.
+    pub fn logs_on(&self) -> bool {
+        self.autologon && self.display.is_some()
     }
 
     /// The hypervisor and guest this template's sandboxes run as.
@@ -1062,6 +1071,7 @@ pub async fn pull(
             tpm: false,
             display: None,
             host_cpu: false,
+            autologon: false,
         },
         digest,
         layer_digests,

@@ -341,6 +341,7 @@ raise these.
 | `run-vm.sh`, `stop-vm.sh` | install/run/restore by hand under CH; `CH`, `FW`, `TPM`, `TPM_DIR`, `VCPUS`, `MEMORY_MIB`, `DISK_MIB` |
 | `restore-test.sh` | snapshot once, restore twice, time it and check clock, RNG and network |
 | `burrow-test.sh` | through `burrow`: warm create, exec, fork, stop/start, snapshot and create from it, timed |
+| `autologon-test.sh` | through `burrow`: import with `--display --autologon`, warm create at a logged-on desktop with no network prompt, then `passwd`, shutdown and boot logging on again |
 | `agent-probe.py`, `vsping.py` | Handshake/Health/Exec over CH's hybrid vsock; whether the agent listens |
 
 Server 2022 on x86_64:

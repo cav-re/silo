@@ -250,6 +250,7 @@ mod probe {
                 agent_digest: String::new(),
                 sandbox_id: String::new(),
                 trim_interval_secs: 0,
+                ..Default::default()
             })
             .await;
         let digest = match &handshake {
