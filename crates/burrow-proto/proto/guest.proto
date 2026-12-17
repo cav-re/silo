@@ -492,12 +492,6 @@ message HandshakeRequest {
   // The sandbox has a display. A Windows guest then asks for no
   // Ctrl+Alt+Del before logon.
   bool is_display_attached = 12;
-  // The template logs on to its display at boot. A Windows guest without
-  // automatic logon yet gives Administrator a random password, keeps it as
-  // the LSA secret Winlogon logs on with, and restarts to log on; one that
-  // has it is left as it is. A password set later through SetPassword
-  // replaces the secret as well.
-  bool is_autologon = 13;
 }
 
 // Deliberately not burrow.common.v1.VolumeMount: the guest protocol versions
@@ -620,8 +614,7 @@ message HandshakeResponse {
   // agent than this one. A handshake naming this one starts it.
   bool is_systemd_held = 5;
   // The guest restarts once this response is out, to boot under the name the
-  // request gave it or to log on to its display. The host reconnects and
-  // handshakes again.
+  // request gave it. The host reconnects and handshakes again.
   bool is_restarting = 6;
 }
 
@@ -715,6 +708,10 @@ message GuestHealthResponse {
   // explorer.exe runs in the active console session. Always false on other
   // guests.
   bool is_desktop_ready = 4;
+  // The guest logs a user on to the console at boot: on Windows, the
+  // image sets Winlogon's AutoAdminLogon. A warm snapshot of such a guest
+  // is taken once its desktop is up. Always false on other guests.
+  bool is_autologon = 5;
 }
 
 // One POSIX file operation, as the guest kernel performs it. What `fs` in

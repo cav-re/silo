@@ -36,14 +36,6 @@ test("a disk import asks for a display and a sandbox reports it", () => {
   assert.equal(toSandboxInfo({ id: "s" }).display, null);
 });
 
-test("a disk import asks for automatic logon", () => {
-  const request = new TemplateBuilder()
-    .fromDisk("win.raw", "node_a", { display: { width: 1280, height: 800 }, autologon: true })
-    .toRequest("win22", {});
-  assert.equal(request.isAutologon, true);
-  assert.equal(new TemplateBuilder().fromDisk("win.raw", "node_a").toRequest("win22", {}).isAutologon, false);
-});
-
 test("an image build asks for a display", () => {
   const request = new TemplateBuilder()
     .fromImage("debian:12")

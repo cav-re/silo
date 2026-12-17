@@ -1,9 +1,9 @@
 #!/bin/sh
-# Checks a desktop template end to end: imports a Windows disk with
-# --display and --autologon, waits for its warm snapshot, creates from it,
-# and checks the sandbox is at a logged-on desktop with no network prompt;
-# then sets a new password with `burrow passwd`, shuts the sandbox down,
-# boots it again and checks it logs on with that password.
+# Checks a desktop template end to end: imports a Windows disk built with
+# AUTOLOGON=1 (build-media.sh) with --display, waits for its warm snapshot,
+# creates from it, and checks the sandbox is at a logged-on desktop with no
+# network prompt; then sets a new password with `burrow passwd`, shuts the
+# sandbox down, boots it again and checks it logs on with that password.
 #
 # Screenshots land in $OUT for a look: the desktop, with no "Networks" flyout
 # on the right and no lock screen.
@@ -23,7 +23,7 @@ mkdir -p "$out"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 in_guest() { $b exec "$sbx" -- powershell.exe -NoProfile -NonInteractive -Command "$1"; }
 
-$b templates import-disk --disk "$disk" --node "$node" --display "$mode" --autologon "$template"
+$b templates import-disk --disk "$disk" --node "$node" --display "$mode" "$template"
 
 echo "waiting for the warm snapshot"
 deadline=$(( $(date +%s) + ${WARM_TIMEOUT:-2400} ))

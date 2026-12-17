@@ -94,6 +94,17 @@ DIR=/var/lib/burrow/win11-build VCPUS=4 MEMORY_MIB=6144 sh run-vm.sh install
   which NLA accepts. The port is the
   guest's 3389; publish it with `burrow expose` or reach it over a private
   network.
+- Automatic logon: `AUTOLOGON=1` builds an image whose Winlogon logs
+  Administrator on at every boot (`AutoAdminLogon` 1, `DefaultUserName`),
+  with the image's Administrator password kept as the LSA secret
+  `DefaultPassword` by `autologon.ps1`, which `SetupComplete.cmd` runs once
+  and deletes; the registry never holds it in plain text. Every sandbox of
+  the template shares that password until `burrow passwd` sets its own, and
+  the agent then replaces the secret too. The agent keeps
+  `DefaultDomainName` on the sandbox's computer name, reports automatic
+  logon in its health, and a warm snapshot of such an image is taken once
+  the desktop is up. Anyone who can control the display controls the
+  desktop.
 - Computer name: the handshake carries the sandbox's hostname (its id with
   `_` turned to `-`, as on Linux), which the agent sets with
   `SetComputerNameExW` (DNS name, and its first 15 characters as the NetBIOS
@@ -336,12 +347,12 @@ raise these.
 | `fetch-iso.sh` | x86_64 evaluation ISO: Server 2022 or Windows 11 IoT Enterprise LTSC 2024 |
 | `fetch-uup.sh` | UUP set from Microsoft's CDN (Windows 11 arm64) |
 | `fetch-virtio.sh` | virtio-win drivers for `VIRTIO_OS` (w11, 2k22, ...) and `VIRTIO_ARCH` (ARM64, amd64); macOS or Linux |
-| `build-media.sh` | installer disk from an ISO or UUP set; `ARCH`, `IMAGE`, `PRODUCT_KEY`, `ADMIN_PASSWORD`, `RDP`, `APPLY` |
-| `autounattend.xml`, `pe.cmd`, `winpeshl.ini`, `SetupComplete.cmd` | unattended install |
+| `build-media.sh` | installer disk from an ISO or UUP set; `ARCH`, `IMAGE`, `PRODUCT_KEY`, `ADMIN_PASSWORD`, `RDP`, `AUTOLOGON`, `APPLY` |
+| `autounattend.xml`, `pe.cmd`, `winpeshl.ini`, `SetupComplete.cmd`, `autologon.ps1` | unattended install |
 | `run-vm.sh`, `stop-vm.sh` | install/run/restore by hand under CH; `CH`, `FW`, `TPM`, `TPM_DIR`, `VCPUS`, `MEMORY_MIB`, `DISK_MIB` |
 | `restore-test.sh` | snapshot once, restore twice, time it and check clock, RNG and network |
 | `burrow-test.sh` | through `burrow`: warm create, exec, fork, stop/start, snapshot and create from it, timed |
-| `autologon-test.sh` | through `burrow`: import with `--display --autologon`, warm create at a logged-on desktop with no network prompt, then `passwd`, shutdown and boot logging on again |
+| `autologon-test.sh` | through `burrow`: import an `AUTOLOGON=1` image with `--display`, warm create at a logged-on desktop with no network prompt, then `passwd`, shutdown and boot logging on again |
 | `agent-probe.py`, `vsping.py` | Handshake/Health/Exec over CH's hybrid vsock; whether the agent listens |
 
 Server 2022 on x86_64:

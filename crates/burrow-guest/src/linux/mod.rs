@@ -539,6 +539,11 @@ pub fn is_desktop_ready() -> bool {
     false
 }
 
+/// Automatic logon is a Windows image's.
+pub fn is_autologon() -> bool {
+    false
+}
+
 /// Remote Desktop is a Windows guest's.
 pub async fn enable_remote_desktop(_user: String) -> Result<(), tonic::Status> {
     Err(tonic::Status::unimplemented(

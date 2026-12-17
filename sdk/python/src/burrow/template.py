@@ -101,7 +101,6 @@ def build_template(
         from_disk=template._disk,
         node_id=template._disk_node,
         is_tpm=template._tpm,
-        is_autologon=template._autologon,
         display=(
             common_pb2.Display(width=template._display[0], height=template._display[1])
             if template._display
@@ -213,7 +212,6 @@ class TemplateBuilder:
         self._disk_node = ""
         self._tpm = False
         self._display: Optional[Tuple[int, int]] = None
-        self._autologon = False
         self._steps: List[str] = []
         self._registry_secrets: List[str] = []
 
@@ -234,23 +232,19 @@ class TemplateBuilder:
         *,
         tpm: bool = False,
         display: Optional[Tuple[int, int]] = None,
-        autologon: bool = False,
     ) -> "TemplateBuilder":
         """Imports an installed Windows disk, made by `scripts/windows`, as a
         Cloud Hypervisor template: `disk` is its file name in the imports
         directory under `node`'s data directory. `tpm` gives each sandbox a
         TPM 2.0 of its own, as Windows 11 expects. `display` gives each
         sandbox a display of that (width, height), with a keyboard and a
-        tablet. `autologon`, with a display, boots each sandbox logged on to
-        it as Administrator, under a random password that `set_password`
-        replaces. The template takes no steps, and its build is distributed to
+        tablet. The template takes no steps, and its build is distributed to
         other nodes like any other.
         """
         self._disk = disk
         self._disk_node = node
         self._tpm = tpm
         self._display = display
-        self._autologon = autologon
         self._image = ""
         self._registry_secrets = []
         self._ipsw = ""

@@ -54,19 +54,6 @@ def test_a_disk_import_asks_for_a_display_and_a_sandbox_reports_it():
     assert _to_sandbox_info(common_pb2.Sandbox(id="s")).display is None
 
 
-def test_a_disk_import_asks_for_automatic_logon():
-    recorder = Recorder()
-    build_template(
-        recorder,
-        TemplateBuilder().from_disk("win.raw", "node_a", display=(1280, 800), autologon=True),
-        "win22",
-    )
-    assert recorder.requests[0].is_autologon
-    plain = Recorder()
-    build_template(plain, TemplateBuilder().from_disk("win.raw", "node_a"), "win22")
-    assert not plain.requests[0].is_autologon
-
-
 def test_a_listing_names_the_tag_and_the_build_it_resolves_to():
     info = to_template_info(api_pb2.TemplateInfo(name="t", tag="v1", digest=DIGEST, status="ready"))
     assert (info.tag, info.digest, info.status) == ("v1", DIGEST, "ready")

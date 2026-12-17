@@ -157,7 +157,6 @@ export class TemplateBuilder {
   private disk = "";
   private diskNode = "";
   private tpm = false;
-  private autologon = false;
   private display: DisplayResolution | undefined;
   private readonly steps: BuildStep[] = [];
   private registrySecrets: string[] = [];
@@ -180,20 +179,17 @@ export class TemplateBuilder {
    * Hypervisor template: `disk` is its file name in the imports directory
    * under `node`'s data directory. `tpm` gives each sandbox a TPM 2.0 of its
    * own, as Windows 11 expects. `display` gives each sandbox a display of
-   * that resolution, with a keyboard and a tablet. `autologon`, with a
-   * display, boots each sandbox logged on to it as Administrator, under a
-   * random password that `setPassword` replaces. The template takes no
+   * that resolution, with a keyboard and a tablet. The template takes no
    * steps, and its build is distributed to other nodes like any other.
    */
   fromDisk(
     disk: string,
     node: string,
-    options: { tpm?: boolean; display?: DisplayResolution; autologon?: boolean } = {},
+    options: { tpm?: boolean; display?: DisplayResolution } = {},
   ): this {
     this.disk = disk;
     this.diskNode = node;
     this.tpm = options.tpm ?? false;
-    this.autologon = options.autologon ?? false;
     this.display = options.display;
     this.image = "";
     this.ipsw = "";
@@ -316,7 +312,6 @@ export class TemplateBuilder {
       fromDisk: this.disk,
       nodeId: this.diskNode,
       isTpm: this.tpm,
-      isAutologon: this.autologon,
       display: this.display,
       steps: this.steps,
       // Zero is the node's default for the guest being built.

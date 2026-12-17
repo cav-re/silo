@@ -2416,11 +2416,6 @@ enum TemplatesCommand {
         /// as WIDTHxHEIGHT, with a keyboard and a tablet.
         #[arg(long, value_parser = parse_resolution)]
         display: Option<common::Display>,
-        /// Boot each sandbox of the template logged on to its display as
-        /// Administrator, under a random password `burrow passwd` replaces.
-        /// Anyone who can control the display controls the desktop.
-        #[arg(long, requires = "display")]
-        autologon: bool,
         /// The CPU the template's sandboxes are shown: `auto`, their pool's
         /// CPU baseline, or `host`, their node's own CPU.
         #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
@@ -4268,7 +4263,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
             node,
             tpm,
             display,
-            autologon,
             cpu_baseline,
         }) => {
             let request = api::BuildTemplateRequest {
@@ -4277,7 +4271,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 node_id: node,
                 is_tpm: tpm,
                 display,
-                is_autologon: autologon,
                 is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
                 ..Default::default()
             };
@@ -9339,42 +9332,6 @@ mod tests {
 
     fn parse(args: &[&str]) -> Args {
         Args::try_parse_from(args).unwrap()
-    }
-
-    /// Automatic logon is to a display, so it is refused without one.
-    #[test]
-    fn a_disk_import_logs_on_only_to_a_display() {
-        let import = [
-            "burrow",
-            "templates",
-            "import-disk",
-            "win",
-            "--disk",
-            "win.raw",
-        ];
-        let with = |extra: &[&'static str]| {
-            let mut args = import.to_vec();
-            args.extend(["--node", "node-1"]);
-            args.extend(extra);
-            Args::try_parse_from(args)
-        };
-        assert!(with(&["--autologon"]).is_err());
-        let Command::Templates(TemplatesCommand::ImportDisk {
-            autologon, display, ..
-        }) = with(&["--display", "1280x800", "--autologon"])
-            .unwrap()
-            .command
-        else {
-            panic!("not a disk import");
-        };
-        assert!(autologon);
-        assert_eq!(display.map(|d| (d.width, d.height)), Some((1280, 800)));
-        let Command::Templates(TemplatesCommand::ImportDisk { autologon, .. }) =
-            with(&["--display", "1280x800"]).unwrap().command
-        else {
-            panic!("not a disk import");
-        };
-        assert!(!autologon);
     }
 
     /// `ps` is the sandbox list, and the names it replaced still reach it.

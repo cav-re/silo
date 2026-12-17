@@ -7,5 +7,9 @@ netsh advfirewall firewall add rule name="ICMPv4 in" protocol=icmpv4:8,any dir=i
 powershell -NoProfile -Command "Get-NetAdapter | New-NetIPAddress -IPAddress 172.31.250.2 -PrefixLength 30 -DefaultGateway 172.31.250.1" >> %L% 2>&1
 powercfg /hibernate off >> %L% 2>&1
 powercfg /change standby-timeout-ac 0 >> %L% 2>&1
+if exist C:\burrow\autologon.ps1 (
+  powershell -NoProfile -ExecutionPolicy Bypass -File C:\burrow\autologon.ps1 >> %L% 2>&1
+  del C:\burrow\autologon.ps1
+)
 "C:\burrow\burrow-guest.exe" install --start >> %L% 2>&1
 echo %DATE% %TIME% setupcomplete done >> %L%

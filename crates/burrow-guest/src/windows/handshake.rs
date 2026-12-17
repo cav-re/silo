@@ -90,15 +90,12 @@ pub async fn handshake(
             }
         },
     };
-    // After the name, so automatic logon is to the machine it boots as. A
-    // guest set up for it only now restarts with the rest.
-    let (is_display_attached, is_autologon) = (req.is_display_attached, req.is_autologon);
-    let is_logging_on = tokio::task::spawn_blocking(move || {
-        crate::windows::desktop::prepare(is_display_attached, is_autologon)
-    })
-    .await
-    .unwrap_or(false);
-    let is_restarting = is_renamed || is_provisioned || is_logging_on;
+    // After the name, so automatic logon is to the machine it boots as.
+    let is_display_attached = req.is_display_attached;
+    let _ =
+        tokio::task::spawn_blocking(move || crate::windows::desktop::prepare(is_display_attached))
+            .await;
+    let is_restarting = is_renamed || is_provisioned;
     if is_restarting && !crate::windows::machine::is_restarting() {
         crate::windows::machine::restart_soon();
     }

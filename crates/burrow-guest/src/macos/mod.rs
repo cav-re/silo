@@ -27,6 +27,11 @@ pub use scroll::is_inverted as is_scroll_inverted;
 pub fn is_desktop_ready() -> bool {
     false
 }
+
+/// Automatic logon is a Windows image's.
+pub fn is_autologon() -> bool {
+    false
+}
 pub use vsock::Arrival;
 
 use std::os::unix::fs::PermissionsExt as _;

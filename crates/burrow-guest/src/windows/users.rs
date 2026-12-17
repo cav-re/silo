@@ -248,7 +248,13 @@ pub fn load_profile(token: &crate::windows::token::UserToken) -> Result<Profile,
 /// A password nobody is told: Windows will not create an account without one
 /// under the default policy, and the agent never logs on with it, only by S4U.
 fn throwaway_password() -> String {
-    crate::windows::desktop::password(&win::random::<24>())
+    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    let suffix: String = win::random::<24>()
+        .iter()
+        .map(|b| char::from(CHARS[usize::from(*b) % CHARS.len()]))
+        .collect();
+    // One of each class, for a complexity policy.
+    format!("Bw7!{suffix}")
 }
 
 pub async fn create_user(
@@ -292,13 +298,13 @@ fn create_user_blocking(name: &str) -> Result<burrow_proto::guest::v1::CreateUse
 }
 
 /// The built-in administrator, which `SetPassword` names when given no user.
-const ADMINISTRATOR: &str = crate::windows::desktop::USER;
+const ADMINISTRATOR: &str = "Administrator";
 
 /// Sets a local account's password through `NetUserSetInfo`, creating the
 /// account first when asked, and enables it if it was disabled: an account
-/// given a password is one meant to be logged on to. The account Winlogon
-/// logs on at boot has its logon secret replaced too, so the next boot
-/// logs on with the new password.
+/// given a password is one meant to be logged on to. When the image logs
+/// that account on at boot, the secret Winlogon logs on with is replaced
+/// too, so the next boot logs on with the new password.
 pub async fn set_password(
     req: burrow_proto::guest::v1::SetPasswordRequest,
 ) -> Result<burrow_proto::guest::v1::SetPasswordResponse, Status> {
@@ -310,7 +316,7 @@ pub async fn set_password(
         .map_err(|err| Status::internal(format!("set password did not run: {err}")))?
 }
 
-pub(crate) fn set_password_blocking(
+fn set_password_blocking(
     req: burrow_proto::guest::v1::SetPasswordRequest,
 ) -> Result<burrow_proto::guest::v1::SetPasswordResponse, Status> {
     let name = match req.user.as_str() {

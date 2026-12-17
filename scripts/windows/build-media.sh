@@ -17,8 +17,10 @@
 # PRODUCT_KEY (default Windows 11 Pro's generic key; empty for evaluation
 # media, which takes none), ADMIN_PASSWORD (the built-in Administrator's;
 # unset, a random one is made and printed once), RDP (1 turns Remote Desktop
-# on and opens its firewall rule; off by default), APPLY (1 has pe.cmd apply
-# the image itself instead of running Setup, which Windows 11 needs).
+# on and opens its firewall rule; off by default), AUTOLOGON (1 has Winlogon
+# log Administrator on at every boot, with ADMIN_PASSWORD kept as an LSA
+# secret; off by default), APPLY (1 has pe.cmd apply the image itself
+# instead of running Setup, which Windows 11 needs).
 # Needs: wimlib-imagex cabextract mkfs.fat mcopy python3, 7z for an ISO.
 set -eu
 src=$1
@@ -98,14 +100,15 @@ done
 crlf() { perl -pe 's/\r?\n/\r\n/' "$1" > "$2"; }
 crlf "$here/pe.cmd" "$work/pe/pe.cmd"
 crlf "$here/winpeshl.ini" "$work/winpeshl.ini"
-ARCH=$arch KEY=$key RDP=${RDP:-0} python3 -I - "$here/autounattend.xml" "$work/pe/autounattend.xml" <<'PY'
+ARCH=$arch KEY=$key RDP=${RDP:-0} AUTOLOGON=${AUTOLOGON:-0} python3 -I - "$here/autounattend.xml" "$work/pe/autounattend.xml" "$here/autologon.ps1" "$work/autologon.ps1" <<'PY'
 import os, secrets, string, sys
 from xml.sax.saxutils import escape
 password = os.environ.get("ADMIN_PASSWORD") or ""
 if not password:
     alphabet = string.ascii_letters + string.digits
     password = "".join(secrets.choice(alphabet) for _ in range(20)) + "-9a"
-    print(f"Administrator password (not stored anywhere): {password}", file=sys.stderr)
+    kept = "kept as the image's logon secret" if os.environ["AUTOLOGON"] == "1" else "not stored anywhere"
+    print(f"Administrator password ({kept}): {password}", file=sys.stderr)
 rdp = os.environ["RDP"] == "1"
 text = open(sys.argv[1]).read()
 text = text.replace('processorArchitecture="arm64"', f'processorArchitecture="{os.environ["ARCH"]}"')
@@ -118,6 +121,9 @@ if key:
 else:
     text = "".join(line for line in lines if "<ProductKey>" not in line)
 open(sys.argv[2], "w").write(text)
+if os.environ["AUTOLOGON"] == "1":
+    script = open(sys.argv[3]).read().replace("@ADMIN_PASSWORD@", password.replace("'", "''"))
+    open(sys.argv[4], "w").write(script)
 PY
 printf "add '%s' /burrow\nadd '%s' /Windows/System32/winpeshl.ini\n" "$work/pe" "$work/winpeshl.ini" |
   wimlib-imagex update "$iso/sources/boot.wim" 1
@@ -128,6 +134,7 @@ mkdir -p "$oem/\$1/burrow" "$oem/\$\$/Setup/Scripts"
 cp -R "$virtio" "$oem/\$1/burrow/drivers"
 cp "$agent" "$oem/\$1/burrow/burrow-guest.exe"
 crlf "$here/SetupComplete.cmd" "$oem/\$\$/Setup/Scripts/SetupComplete.cmd"
+[ -f "$work/autologon.ps1" ] && crlf "$work/autologon.ps1" "$oem/\$1/burrow/autologon.ps1"
 
 ls "$iso/efi/boot/" "$iso/EFI/BOOT/" 2>/dev/null || true
 

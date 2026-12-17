@@ -1,6 +1,5 @@
 //! What a Windows guest shows on its display: no network prompt, no
-//! Ctrl+Alt+Del, and for a template that asks for it, a desktop logged on
-//! at boot.
+//! Ctrl+Alt+Del, and the desktop of an image that logs on at boot.
 //!
 //! Network: every restore or clone reaches the host through another gateway,
 //! which Windows identifies as a new network and, on the desktop, asks about
@@ -14,39 +13,18 @@
 //! Ctrl+Alt+Del: `DisableCAD` 1 under `Policies\System` is the "Interactive
 //! logon: Do not require CTRL+ALT+DEL" policy, effective without a restart.
 //!
-//! Logon: Winlogon logs `DefaultUserName` on at boot when `AutoAdminLogon`
-//! is "1" ("Configure Windows to automate logon", KB 324737). Its password
-//! is the LSA secret `DefaultPassword`, stored with `LsaStorePrivateData`
-//! ("Protecting the Automatic Logon Password"), and never the registry value
-//! of that name, which is plain text any authenticated user can read.
-//! Winlogon reads all of it only as it starts, so a guest that was not set
-//! up before it booted restarts once.
-
-/// The built-in account the desktop is logged on as.
-pub const USER: &str = "Administrator";
+//! Logon: the image decides it. Winlogon logs `DefaultUserName` on at boot
+//! when `AutoAdminLogon` is "1" ("Configure Windows to automate logon",
+//! KB 324737), with the password kept as the LSA secret `DefaultPassword`
+//! (`LsaStorePrivateData`, "Protecting the Automatic Logon Password"). The
+//! agent only keeps that logon working: the domain follows the machine's
+//! new name, and a new password for the logon user replaces the secret.
 
 const SHELL: &str = "explorer.exe";
 
-/// A password of `bytes.len()` random characters, with one of each class a
-/// complexity policy asks for.
-pub fn password(bytes: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-    let suffix: String = bytes
-        .iter()
-        .map(|b| char::from(CHARS[usize::from(*b) % CHARS.len()]))
-        .collect();
-    format!("Bw7!{suffix}")
-}
-
-/// Whether Winlogon is set to log `USER` on with a password it can find.
-pub fn is_logon_configured(
-    auto_admin_logon: Option<&str>,
-    default_user: Option<&str>,
-    has_secret: bool,
-) -> bool {
+/// Whether an `AutoAdminLogon` value turns automatic logon on.
+pub fn is_on(auto_admin_logon: Option<&str>) -> bool {
     auto_admin_logon.map(str::trim) == Some("1")
-        && default_user.is_some_and(|user| user.eq_ignore_ascii_case(USER))
-        && has_secret
 }
 
 /// Whether a new password for `user` is the one Winlogon logs on with.
@@ -55,8 +33,7 @@ pub fn is_logon_user(
     default_user: Option<&str>,
     user: &str,
 ) -> bool {
-    auto_admin_logon.map(str::trim) == Some("1")
-        && default_user.is_some_and(|logon| logon.eq_ignore_ascii_case(user))
+    is_on(auto_admin_logon) && default_user.is_some_and(|logon| logon.eq_ignore_ascii_case(user))
 }
 
 /// Whether a process name is the desktop shell's.
@@ -78,9 +55,8 @@ pub use platform::*;
 mod platform {
     use windows_sys::Win32::Foundation::STATUS_SUCCESS;
     use windows_sys::Win32::Security::Authentication::Identity::{
-        LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING, LsaClose, LsaFreeMemory,
-        LsaNtStatusToWinError, LsaOpenPolicy, LsaRetrievePrivateData, LsaStorePrivateData,
-        POLICY_CREATE_SECRET, POLICY_GET_PRIVATE_INFORMATION,
+        LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING, LsaClose, LsaNtStatusToWinError,
+        LsaOpenPolicy, LsaStorePrivateData, POLICY_CREATE_SECRET,
     };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, RRF_RT_REG_SZ, RegCloseKey,
@@ -100,9 +76,8 @@ mod platform {
     const SECRET: &str = "DefaultPassword";
 
     /// Readies the display for this handshake, best-effort: each failure is
-    /// logged and the rest still done. Answers whether the guest has to
-    /// restart for Winlogon to log on.
-    pub fn prepare(is_display_attached: bool, is_autologon: bool) -> bool {
+    /// logged and the rest still done.
+    pub fn prepare(is_display_attached: bool) {
         if let Err(err) = create_key(NEW_NETWORK_WINDOW_OFF) {
             tracing::warn!(%err, "could not turn the new network prompt off");
         }
@@ -111,57 +86,25 @@ mod platform {
                 tracing::warn!(%err, "could not make every network public");
             }
         });
-        if !is_display_attached {
-            return false;
-        }
-        if let Err(err) = machine::set_dword(POLICIES_SYSTEM, "DisableCAD", 1) {
+        if is_display_attached
+            && let Err(err) = machine::set_dword(POLICIES_SYSTEM, "DisableCAD", 1)
+        {
             tracing::warn!(%err, "could not drop the Ctrl+Alt+Del requirement");
         }
-        if !is_autologon {
-            return false;
-        }
-        match set_up_logon() {
-            Ok(is_changed) => is_changed && !is_console_logged_on(),
-            Err(err) => {
-                tracing::error!(%err, "could not set up automatic logon");
-                false
-            }
+        // A local account logs on in the domain of the machine's own name,
+        // which a sandbox's new name changes.
+        if is_autologon()
+            && let Some(name) = string(PENDING_NAME, "ComputerName")
+            && let Err(err) =
+                crate::windows::identity::set_string(WINLOGON, "DefaultDomainName", &name)
+        {
+            tracing::warn!(%err, "could not follow the new name with automatic logon");
         }
     }
 
-    static CONFIGURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-    /// Sets Winlogon up to log [`USER`] on, answering whether anything had
-    /// to change. The domain is the name the machine boots under next, which
-    /// a sandbox's new name changes.
-    fn set_up_logon() -> anyhow::Result<bool> {
-        if let Some(name) = string(PENDING_NAME, "ComputerName") {
-            crate::windows::identity::set_string(WINLOGON, "DefaultDomainName", &name)?;
-        }
-        machine::delete_value(WINLOGON, SECRET);
-        if CONFIGURED.load(std::sync::atomic::Ordering::Relaxed)
-            || is_logon_configured(
-                string(WINLOGON, "AutoAdminLogon").as_deref(),
-                string(WINLOGON, "DefaultUserName").as_deref(),
-                has_secret()?,
-            )
-        {
-            CONFIGURED.store(true, std::sync::atomic::Ordering::Relaxed);
-            return Ok(false);
-        }
-        crate::windows::identity::set_string(WINLOGON, "DefaultUserName", USER)?;
-        crate::windows::identity::set_string(WINLOGON, "AutoAdminLogon", "1")?;
-        // Through the password call, which keeps the secret in step with
-        // the account now that Winlogon names it.
-        crate::windows::users::set_password_blocking(burrow_proto::guest::v1::SetPasswordRequest {
-            user: USER.into(),
-            password: password(&win::random::<24>()),
-            is_created_if_missing: false,
-        })
-        .map_err(|status| anyhow::anyhow!("setting {USER}'s password: {}", status.message()))?;
-        CONFIGURED.store(true, std::sync::atomic::Ordering::Relaxed);
-        tracing::info!("automatic logon set up; restarting to log on");
-        Ok(true)
+    /// Whether the image logs a user on to the console at boot.
+    pub fn is_autologon() -> bool {
+        is_on(string(WINLOGON, "AutoAdminLogon").as_deref())
     }
 
     /// Keeps the secret Winlogon logs on with in step with `user`'s new
@@ -231,29 +174,6 @@ mod platform {
         let status = unsafe { LsaStorePrivateData(policy.0, &name, &data) };
         data_buf.fill(0);
         check(status, "storing the logon secret")
-    }
-
-    fn has_secret() -> anyhow::Result<bool> {
-        const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
-        let policy = Policy::open(POLICY_GET_PRIVATE_INFORMATION as u32)?;
-        let mut name_buf = Vec::new();
-        let name = lsa_string(&mut name_buf, SECRET)?;
-        let mut data: *mut LSA_UNICODE_STRING = std::ptr::null_mut();
-        // SAFETY: `name` outlives the call; `data` is freed below.
-        let status = unsafe { LsaRetrievePrivateData(policy.0, &name, &mut data) };
-        if status == STATUS_OBJECT_NAME_NOT_FOUND {
-            return Ok(false);
-        }
-        check(status, "reading the logon secret")?;
-        let is_set = !data.is_null() && unsafe { (*data).Length } > 0;
-        if !data.is_null() {
-            // SAFETY: the secret's bytes are cleared before LSA frees them.
-            unsafe {
-                std::ptr::write_bytes((*data).Buffer, 0, usize::from((*data).Length) / 2);
-                LsaFreeMemory(data.cast());
-            }
-        }
-        Ok(is_set)
     }
 
     /// A REG_SZ under HKEY_LOCAL_MACHINE, or `None` when there is none.
@@ -330,10 +250,6 @@ mod platform {
         let user = unsafe { win::from_wide_ptr(name) };
         unsafe { WTSFreeMemory(name.cast()) };
         (!user.is_empty()).then_some(session)
-    }
-
-    fn is_console_logged_on() -> bool {
-        console_session().is_some()
     }
 
     /// Whether a user's desktop is up on the console: the shell runs in the
@@ -494,31 +410,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_password_has_every_class_and_the_length_asked_for() {
-        let made = password(&[0, 1, 255, 56, 57, 200]);
-        assert_eq!(made.chars().count(), 4 + 6);
-        assert!(made.chars().any(|c| c.is_ascii_uppercase()));
-        assert!(made.chars().any(|c| c.is_ascii_lowercase()));
-        assert!(made.chars().any(|c| c.is_ascii_digit()));
-        assert!(made.chars().any(|c| !c.is_ascii_alphanumeric()));
-        assert_ne!(password(&[1; 24]), password(&[2; 24]));
-        // Nothing that reads as another character.
-        assert!(!password(&(0..=255).collect::<Vec<u8>>()[..]).contains(['0', 'O', 'I', 'l', '1']));
-    }
-
-    #[test]
-    fn logon_is_configured_only_for_the_administrator_with_a_secret() {
-        assert!(is_logon_configured(Some("1"), Some("Administrator"), true));
-        assert!(is_logon_configured(Some("1 "), Some("administrator"), true));
-        assert!(!is_logon_configured(
-            Some("1"),
-            Some("Administrator"),
-            false
-        ));
-        assert!(!is_logon_configured(Some("0"), Some("Administrator"), true));
-        assert!(!is_logon_configured(None, Some("Administrator"), true));
-        assert!(!is_logon_configured(Some("1"), Some("someone"), true));
-        assert!(!is_logon_configured(Some("1"), None, true));
+    fn automatic_logon_is_on_only_for_one() {
+        assert!(is_on(Some("1")));
+        assert!(is_on(Some(" 1 ")));
+        assert!(!is_on(Some("0")));
+        assert!(!is_on(Some("")));
+        assert!(!is_on(None));
     }
 
     #[test]

@@ -60,6 +60,7 @@ impl Guest for AgentService {
             agent_digest: os::self_digest().to_string(),
             is_scroll_inverted: os::is_scroll_inverted(),
             is_desktop_ready: os::is_desktop_ready(),
+            is_autologon: os::is_autologon(),
         }))
     }
 

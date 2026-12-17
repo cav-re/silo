@@ -1646,11 +1646,9 @@ async fn snapshot_when_ready(
             )));
         }
     };
-    // Every create restores what is on the display now, so a template that
+    // Every create restores what is on the display now, so an image that
     // logs on is snapshotted at its desktop rather than at its logon screen.
-    if environment.logs_on()
-        && let Err(err) = wait_for_desktop(&mut agent, DESKTOP_WAIT).await
-    {
+    if let Err(err) = wait_for_desktop(&mut agent, DESKTOP_WAIT).await {
         let _ = vm.kill().await;
         return Err(err);
     }
@@ -1686,7 +1684,8 @@ async fn snapshot_when_ready(
     Ok(digest)
 }
 
-/// Polls the agent until it reports a desktop on the console.
+/// Polls the agent until it reports a desktop on the console, when it logs
+/// one on at boot.
 async fn wait_for_desktop<T>(
     agent: &mut burrow_proto::guest::v1::guest_client::GuestClient<T>,
     limit: std::time::Duration,
@@ -1703,6 +1702,9 @@ where
             .health(burrow_proto::guest::v1::GuestHealthRequest {})
             .await?
             .into_inner();
+        if !health.is_autologon {
+            return Ok(());
+        }
         if health.is_desktop_ready {
             tracing::info!(
                 took_ms = started.elapsed().as_millis() as u64,

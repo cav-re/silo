@@ -67,7 +67,7 @@ pub fn features() -> Vec<String> {
 }
 
 #[cfg(windows)]
-pub use desktop::is_desktop_ready;
+pub use desktop::{is_autologon, is_desktop_ready};
 
 /// Windows scrolls the way the wheel turns.
 #[cfg(windows)]

@@ -242,19 +242,16 @@ pub fn handshake_full(
         sandbox_id: sandbox_id.to_string(),
         trim_interval_secs: TRIM_INTERVAL_SECS.load(std::sync::atomic::Ordering::Relaxed),
         is_display_attached: false,
-        is_autologon: false,
     }
 }
 
-/// Tells the guest what its template's display asks of it: that it has one,
-/// and whether it boots logged on to it.
+/// Tells the guest whether its template has a display.
 pub fn desktop(
     request: burrow_proto::guest::v1::HandshakeRequest,
     environment: &crate::oci::ImageEnvironment,
 ) -> burrow_proto::guest::v1::HandshakeRequest {
     burrow_proto::guest::v1::HandshakeRequest {
         is_display_attached: environment.display.is_some(),
-        is_autologon: environment.logs_on(),
         ..request
     }
 }
@@ -589,11 +586,11 @@ pub async fn handshake_upgrading(
         handshake_upgrading_once(agent, guest, request, upgrade, timeout).await?;
     tracing::info!(
         took_ms = started.elapsed().as_millis() as u64,
-        "guest restarted to take its name or log on"
+        "guest restarted to take its name"
     );
     if response.is_restarting {
         return Err(tonic::Status::internal(
-            "the guest asked to restart again after restarting to take its name or log on",
+            "the guest asked to restart again after restarting to take its name",
         ));
     }
     Ok((agent, response))
