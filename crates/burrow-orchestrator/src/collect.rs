@@ -15,13 +15,27 @@
 //! what is in the object store is left to this. Nothing is ever kept for a
 //! row that is gone, so nothing can come back. Rows are written before any
 //! node makes what they name, so nothing in flight is taken.
+//!
+//! A node written off is not there to collect its own prefix, so once it
+//! has been silent for [`WRITTEN_OFF_GRACE`] the orchestrator collects it
+//! ([`written_off`]). What a row still keeps there stays: a sandbox kept
+//! unplaced or adopted elsewhere and not yet uploaded again, a snapshot, a
+//! volume. Another node reads those through signed reads until it stores
+//! them under its own prefix, after which they go too. A node that comes
+//! back clears its tombstone, and the sweep stops before its next batch.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use burrow_common::datakey::Kind;
 use burrow_proto::node::v1 as nodepb;
+use tonic::Status;
 
 use crate::OrchestratorState;
+use crate::objstore::{FleetStore, StoredObject, Swept};
+
+/// How long a written-off node is silent before its prefix is collected.
+pub const WRITTEN_OFF_GRACE: Duration = Duration::from_secs(24 * 3600);
 
 /// How often the leader collects.
 pub const INTERVAL: Duration = Duration::from_secs(600);
@@ -239,6 +253,154 @@ async fn collect_builds(state: &OrchestratorState) -> usize {
     removed
 }
 
+/// What the rows say about the objects in one written-off node's prefix.
+#[derive(Default)]
+struct Rows {
+    /// Each sandbox's node, empty when it is kept unplaced.
+    placed: HashMap<String, String>,
+    /// For each object in the prefix, the node whose prefix holds its latest
+    /// stored state and the nodes it was handed to for an adopt since.
+    stored: HashMap<(Kind, String), (String, Vec<String>)>,
+    snapshots: HashSet<String>,
+    volumes: HashSet<String>,
+    volume_nodes: HashMap<String, String>,
+}
+
+impl Rows {
+    async fn read(store: &burrow_store::Store, objects: &[StoredObject]) -> Result<Self, Status> {
+        let unavailable = |err: burrow_store::StoreError| Status::unavailable(err.to_string());
+        let mut rows = Self {
+            placed: store
+                .list_placements()
+                .await
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| (row.id, row.node_id))
+                .collect(),
+            snapshots: store.snapshot_ids().await.map_err(unavailable)?,
+            volumes: store.volume_names().await.map_err(unavailable)?,
+            ..Default::default()
+        };
+        for object in objects {
+            let stored = store
+                .stored_and_claims(object.kind.as_str(), &object.id)
+                .await
+                .map_err(unavailable)?;
+            rows.stored.insert((object.kind, object.id.clone()), stored);
+            if object.kind == Kind::Volume
+                && let Some(holder) = store.volume_node(&object.id).await.map_err(unavailable)?
+            {
+                rows.volume_nodes.insert(object.id.clone(), holder);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Whether a row keeps `object` in `node`'s prefix: it still exists, and
+    /// its latest stored state is there, or `node` holds it or was handed it
+    /// for an adopt.
+    fn keeps(&self, node: &str, object: &StoredObject) -> bool {
+        let id = object.id.as_str();
+        let (stored_on, claims) = self
+            .stored
+            .get(&(object.kind, object.id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let is_here =
+            stored_on.is_empty() || stored_on == node || claims.iter().any(|claim| claim == node);
+        match object.kind {
+            Kind::Sandbox => self
+                .placed
+                .get(id)
+                .is_some_and(|holder| is_here || holder == node),
+            Kind::Snapshot => self.snapshots.contains(id),
+            Kind::Volume => {
+                // A Kit's volume belongs to its sandbox, and goes with it.
+                let is_named = match object.manifest["labels"]
+                    [burrow_common::kit::VOLUME_OWNER_LABEL]
+                    .as_str()
+                {
+                    Some(sandbox) => self.placed.contains_key(sandbox),
+                    None => self.volumes.contains(id),
+                };
+                is_named && (is_here || self.volume_nodes.get(id).is_some_and(|on| on == node))
+            }
+        }
+    }
+}
+
+/// Collects the prefix of every node written off longer than
+/// [`WRITTEN_OFF_GRACE`] ago, returning what each sweep removed and left.
+pub async fn written_off(state: &OrchestratorState) -> Vec<(String, Swept)> {
+    let Some(fleet) = &state.object_store else {
+        return Vec::new();
+    };
+    let store = state.sandboxes.store();
+    let tombstones = match store.node_tombstones().await {
+        Ok(tombstones) => tombstones,
+        Err(err) => {
+            tracing::warn!(%err, "could not read the written-off nodes to collect");
+            return Vec::new();
+        }
+    };
+    let silent_since = burrow_common::unix_now_ms() - WRITTEN_OFF_GRACE.as_millis() as i64;
+    let mut out = Vec::new();
+    for (node, _) in tombstones
+        .into_iter()
+        .filter(|(_, last_heartbeat_ms)| *last_heartbeat_ms <= silent_since)
+    {
+        match sweep(state, fleet, &node).await {
+            Ok(swept) => {
+                if swept.removed > 0 {
+                    tracing::info!(
+                        node_id = node,
+                        removed = swept.removed,
+                        removed_bytes = swept.removed_bytes,
+                        held = swept.held,
+                        held_bytes = swept.held_bytes,
+                        "collected the prefix of a written-off node"
+                    );
+                } else {
+                    tracing::debug!(
+                        node_id = node,
+                        held = swept.held,
+                        held_bytes = swept.held_bytes,
+                        "nothing to collect in the prefix of a written-off node"
+                    );
+                }
+                out.push((node, swept));
+            }
+            Err(err) if err.code() == tonic::Code::Aborted => {
+                tracing::info!(node_id = node, %err, "stopped collecting a node's prefix")
+            }
+            Err(err) => {
+                tracing::warn!(node_id = node, %err, "could not collect a written-off node's prefix")
+            }
+        }
+    }
+    out
+}
+
+async fn sweep(state: &OrchestratorState, fleet: &FleetStore, node: &str) -> Result<Swept, Status> {
+    let store = state.sandboxes.store();
+    let prefix = fleet.list_node(node).await?;
+    // Read after the listing: a row written since is for something not yet
+    // stored, and one deleted since is collected next time.
+    let rows = Rows::read(store, &prefix.objects).await?;
+    let kept: HashSet<(Kind, String)> = prefix
+        .objects
+        .iter()
+        .filter(|object| rows.keeps(node, object))
+        .map(|object| (object.kind, object.id.clone()))
+        .collect();
+    let is_written_off = move || -> futures::future::BoxFuture<'_, bool> {
+        Box::pin(async move {
+            state.leader.is_leader() && store.is_node_tombstoned(node).await.unwrap_or(false)
+        })
+    };
+    fleet.sweep_node(prefix, &kept, &is_written_off).await
+}
+
 /// Collects every [`INTERVAL`], on the leader only.
 pub async fn run(state: std::sync::Arc<OrchestratorState>) {
     let mut ticker = tokio::time::interval(INTERVAL);
@@ -247,6 +409,7 @@ pub async fn run(state: std::sync::Arc<OrchestratorState>) {
         ticker.tick().await;
         if state.leader.is_leader() {
             once(&state).await;
+            written_off(&state).await;
         }
     }
 }
@@ -516,5 +679,149 @@ mod tests {
                 "vol_moved"
             ]
         );
+    }
+
+    /// A row keeps an object in a written-off node's prefix while its state
+    /// is there, or the node holds it or was handed it for an adopt.
+    #[test]
+    fn rows_keep_what_is_stored_in_the_prefix() {
+        let mut rows = Rows::default();
+        for (id, holder) in [
+            ("sbx_unplaced", ""),
+            ("sbx_adopted", "n2"),
+            ("sbx_moved", "n2"),
+            ("sbx_claimed", "n3"),
+            ("sbx_held", "n1"),
+        ] {
+            rows.placed.insert(id.into(), holder.into());
+        }
+        for (id, on, claims) in [
+            ("sbx_unplaced", "n1", vec![]),
+            ("sbx_adopted", "n1", vec!["n2".to_string()]),
+            ("sbx_moved", "n2", vec![]),
+            ("sbx_claimed", "n2", vec!["n1".to_string()]),
+            ("sbx_held", "n2", vec![]),
+        ] {
+            rows.stored
+                .insert((Kind::Sandbox, id.into()), (on.into(), claims));
+        }
+        rows.snapshots.insert("snap_kept".into());
+        rows.volumes
+            .extend(["vol_kept".to_string(), "vol_moved".to_string()]);
+        rows.stored
+            .insert((Kind::Volume, "vol_kept".into()), ("n1".into(), vec![]));
+        rows.stored
+            .insert((Kind::Volume, "vol_moved".into()), ("n2".into(), vec![]));
+        let keeps =
+            |kind, id: &str, manifest| rows.keeps("n1", &StoredObject::new(kind, id, manifest));
+        let none = serde_json::Value::Null;
+        for id in ["sbx_unplaced", "sbx_adopted", "sbx_claimed", "sbx_held"] {
+            assert!(keeps(Kind::Sandbox, id, none.clone()), "{id}");
+        }
+        assert!(!keeps(Kind::Sandbox, "sbx_moved", none.clone()));
+        assert!(!keeps(Kind::Sandbox, "sbx_deleted", none.clone()));
+        assert!(keeps(Kind::Snapshot, "snap_kept", none.clone()));
+        assert!(!keeps(Kind::Snapshot, "snap_deleted", none.clone()));
+        assert!(keeps(Kind::Volume, "vol_kept", none.clone()));
+        assert!(!keeps(Kind::Volume, "vol_moved", none.clone()));
+        let kit = |owner: &str| serde_json::json!({ "labels": { burrow_common::kit::VOLUME_OWNER_LABEL: owner } });
+        assert!(keeps(Kind::Volume, "kit-a", kit("sbx_unplaced")));
+        assert!(!keeps(Kind::Volume, "kit-b", kit("sbx_deleted")));
+    }
+
+    /// A node written off a day ago has its prefix collected but for what a
+    /// row keeps there, and once it is back nothing more is taken.
+    #[tokio::test]
+    async fn a_written_off_nodes_prefix_is_collected_until_it_returns() {
+        let rows = Arc::new(burrow_store::Store::open_in_memory().await.unwrap());
+        let mut api = crate::api::tests::replica(
+            crate::sandboxes::SandboxRegistry::open(Arc::clone(&rows))
+                .await
+                .unwrap(),
+        );
+        let fleet = FleetStore::in_memory();
+        {
+            let state = Arc::get_mut(&mut api.0).unwrap();
+            state.store = Some(Arc::clone(&rows));
+            state.object_store = Some(fleet.clone());
+        }
+        let old = Duration::from_secs(2 * 24 * 3600);
+        for id in ["sbx_adopted", "sbx_moved", "sbx_deleted"] {
+            fleet
+                .put_aged(
+                    &format!("nodes/n1/sandboxes/{id}/manifest.json"),
+                    br#"{"generation": 1}"#.to_vec(),
+                    old,
+                )
+                .await;
+            fleet
+                .put_aged(
+                    &format!("nodes/n1/sandboxes/{id}/1/vmstate"),
+                    vec![0; 8],
+                    old,
+                )
+                .await;
+        }
+        fleet
+            .put_aged(
+                "nodes/n2/sandboxes/sbx_moved/manifest.json",
+                b"{}".to_vec(),
+                old,
+            )
+            .await;
+        for id in ["sbx_adopted", "sbx_moved"] {
+            api.0
+                .sandboxes
+                .put(common::Sandbox {
+                    id: id.into(),
+                    node_id: "n2".into(),
+                    ..Default::default()
+                })
+                .await;
+        }
+        rows.record_stored("sandbox", "sbx_adopted", "n1", &[])
+            .await
+            .unwrap();
+        rows.record_stored("sandbox", "sbx_moved", "n2", &[])
+            .await
+            .unwrap();
+        for id in ["n1", "n2"] {
+            let row = burrow_store::NodeRow {
+                id: id.into(),
+                ..Default::default()
+            };
+            rows.register_node(&row, None, 8).await.unwrap();
+        }
+        assert!(written_off(&api.0).await.is_empty());
+
+        let epoch = rows.next_leader_epoch().await.unwrap();
+        rows.write_off_node("n1", i64::MAX, epoch, |_| None)
+            .await
+            .unwrap()
+            .unwrap();
+        let swept = written_off(&api.0).await;
+        assert_eq!(swept.len(), 1);
+        assert_eq!(swept[0].0, "n1");
+        assert_eq!((swept[0].1.removed, swept[0].1.held), (4, 2));
+        assert!(fleet.has("nodes/n1/sandboxes/sbx_adopted/1/vmstate").await);
+        assert!(!fleet.has("nodes/n1/sandboxes/sbx_moved/1/vmstate").await);
+        assert!(
+            !fleet
+                .has("nodes/n1/sandboxes/sbx_deleted/manifest.json")
+                .await
+        );
+        assert!(
+            fleet
+                .has("nodes/n2/sandboxes/sbx_moved/manifest.json")
+                .await
+        );
+
+        // Back with its own credential, the node collects its own prefix.
+        rows.clear_node_tombstone("n1").await.unwrap();
+        rows.record_stored("sandbox", "sbx_adopted", "n2", &[])
+            .await
+            .unwrap();
+        assert!(written_off(&api.0).await.is_empty());
+        assert!(fleet.has("nodes/n1/sandboxes/sbx_adopted/1/vmstate").await);
     }
 }

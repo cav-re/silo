@@ -100,7 +100,9 @@ kubectl -n burrow create secret generic burrow-object-store \
 Each node writes only under `nodes/<machine>/` in the bucket and reads
 `shared/`, with a key limited to that: `burrow-object-store` holds one per
 machine. `burrow-orchestrator-object-store` holds the orchestrator's key,
-which reads the whole bucket and writes only `shared/`. Set the bucket,
+which reads the whole bucket, writes only `shared/`, and deletes under
+`nodes/`: the orchestrator collects the prefix of a node that was written
+off, since that node is no longer there to collect it. Set the bucket,
 endpoint and region in `10-orchestrator.yaml` and `20-node.yaml`.
 
 `database-url` is the orchestrator's PostgreSQL; with `05-postgres.yaml`, take

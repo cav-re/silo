@@ -2,11 +2,13 @@
 //!
 //! Every node writes only under its own prefix, `nodes/<node>/`, with a key
 //! scoped to that prefix and to reading `shared/`. The orchestrator's key
-//! reads everything and writes only `shared/`, where published builds are
-//! kept. The orchestrator signs short-lived reads of another node's objects
-//! for a node taking up a sandbox, snapshot or volume ([`grantable`]),
-//! copies a build a node reports from that node's prefix into `shared/`,
-//! and collects what no build in `shared/` names.
+//! reads everything, writes only `shared/`, where published builds are
+//! kept, and deletes under `nodes/`. The orchestrator signs short-lived
+//! reads of another node's objects for a node taking up a sandbox, snapshot
+//! or volume ([`grantable`]), copies a build a node reports from that node's
+//! prefix into `shared/`, collects what no build in `shared/` names, and
+//! collects the prefix of a node that was written off
+//! ([`FleetStore::sweep_node`]), which no node is left to collect.
 //!
 //! Layout, under the store's prefix:
 //!
@@ -21,7 +23,7 @@
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures::{StreamExt as _, TryStreamExt as _};
 use opendal::layers::{RetryLayer, TimeoutLayer};
@@ -61,7 +63,83 @@ pub struct FleetStore {
     /// The chunk keys each index read for a grant names, by its path. An
     /// index is never rewritten under its key, which names its generation.
     indexes: std::sync::Arc<std::sync::Mutex<HashMap<String, std::sync::Arc<HashSet<String>>>>>,
+    /// When each object was written and its size, which the in-memory store
+    /// does not list.
+    #[cfg(test)]
+    written: std::sync::Arc<std::sync::Mutex<HashMap<String, (SystemTime, u64)>>>,
 }
+
+/// An object as a listing gives it.
+#[derive(Debug, Clone)]
+struct Listed {
+    key: String,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Listed {
+    fn is_older(&self, cutoff: SystemTime) -> bool {
+        self.modified.is_some_and(|at| at <= cutoff)
+    }
+}
+
+/// What a written-off node's prefix holds, as [`FleetStore::list_node`]
+/// read it. Its chunks are listed by the sweep, once it knows what names
+/// them.
+pub struct NodePrefix {
+    pub node: String,
+    root: String,
+    /// The stored state of each sandbox, snapshot and volume.
+    pub objects: Vec<StoredObject>,
+    /// Images, blobs, staged builds and probes.
+    rest: Vec<Listed>,
+}
+
+/// One sandbox's, snapshot's or volume's directory in a node's prefix.
+pub struct StoredObject {
+    pub kind: Kind,
+    pub id: String,
+    /// Its manifest, `Null` when it has none.
+    pub manifest: serde_json::Value,
+    files: Vec<Listed>,
+}
+
+#[cfg(test)]
+impl StoredObject {
+    pub fn new(kind: Kind, id: &str, manifest: serde_json::Value) -> Self {
+        Self {
+            kind,
+            id: id.into(),
+            manifest,
+            files: Vec::new(),
+        }
+    }
+}
+
+/// What one sweep of a node's prefix removed and left.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Swept {
+    pub removed: u64,
+    pub removed_bytes: u64,
+    pub held: u64,
+    pub held_bytes: u64,
+}
+
+/// The top-level directories of a node's prefix a sweep reads, chunks aside.
+const NODE_DIRS: [&str; 7] = [
+    "sandboxes/",
+    "snapshots/",
+    "volumes/",
+    IMAGES,
+    BLOBS,
+    BUILDS,
+    "probes/",
+];
+/// Deletes a sweep makes between checks that the node is still written off.
+const SWEEP_BATCH: usize = 1000;
+
+/// Whether a node is still written off, asked before each batch of a sweep.
+pub type IsWrittenOff<'a> = dyn Fn() -> futures::future::BoxFuture<'a, bool> + Send + Sync + 'a;
 
 /// The root of `node`'s objects.
 pub fn node_root(node: &str) -> String {
@@ -156,6 +234,8 @@ impl FleetStore {
             ttl: options.grant_ttl,
             describe: format!("s3://{bucket}/{prefix} at {endpoint}"),
             indexes: Default::default(),
+            #[cfg(test)]
+            written: Default::default(),
         })
     }
 
@@ -167,7 +247,24 @@ impl FleetStore {
             ttl: Duration::from_secs(60),
             describe: "memory".into(),
             indexes: Default::default(),
+            written: Default::default(),
         }
+    }
+
+    /// Puts `bytes` at `key` as written `age` ago.
+    #[cfg(test)]
+    pub async fn put_aged(&self, key: &str, bytes: Vec<u8>, age: Duration) {
+        let len = bytes.len() as u64;
+        self.op.write(key, bytes).await.unwrap();
+        self.written
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), (SystemTime::now() - age, len));
+    }
+
+    #[cfg(test)]
+    pub async fn has(&self, key: &str) -> bool {
+        self.exists(key).await.unwrap()
     }
 
     pub fn describe(&self) -> &str {
@@ -230,10 +327,16 @@ impl FleetStore {
             .map_err(|err| unavailable("copy", from, err))
     }
 
-    async fn list_aged(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<(String, Option<std::time::SystemTime>)>, Status> {
+    async fn list_aged(&self, prefix: &str) -> Result<Vec<(String, Option<SystemTime>)>, Status> {
+        Ok(self
+            .list_sized(prefix)
+            .await?
+            .into_iter()
+            .map(|listed| (listed.key, listed.modified))
+            .collect())
+    }
+
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<Listed>, Status> {
         let list = |err| unavailable("list", prefix, err);
         let mut lister = self
             .op
@@ -243,13 +346,24 @@ impl FleetStore {
             .map_err(list)?;
         let mut keys = Vec::new();
         while let Some(entry) = lister.try_next().await.map_err(list)? {
-            if entry.metadata().is_file() {
-                let modified = entry
-                    .metadata()
-                    .last_modified()
-                    .map(std::time::SystemTime::from);
-                keys.push((entry.path().to_string(), modified));
+            let meta = entry.metadata();
+            if meta.is_dir() {
+                continue;
             }
+            let (modified, size) = (
+                meta.last_modified().map(SystemTime::from),
+                meta.content_length(),
+            );
+            #[cfg(test)]
+            let (modified, size) = match self.written.lock().unwrap().get(entry.path()) {
+                Some(&(at, len)) => (Some(at), len),
+                None => (modified, size),
+            };
+            keys.push(Listed {
+                key: entry.path().to_string(),
+                size,
+                modified,
+            });
         }
         Ok(keys)
     }
@@ -453,6 +567,260 @@ impl FleetStore {
         }
         Ok((removed_images, removed_chunks))
     }
+
+    /// Lists what a written-off node's prefix holds, and reads the manifest
+    /// of every sandbox, snapshot and volume in it.
+    pub async fn list_node(&self, node: &str) -> Result<NodePrefix, Status> {
+        if node.is_empty() || node.contains('/') || node == "." || node == ".." {
+            return Err(Status::invalid_argument(format!(
+                "{node:?} is not a node id"
+            )));
+        }
+        let root = node_root(node);
+        let mut objects: BTreeMap<(&str, String), StoredObject> = BTreeMap::new();
+        let mut rest = Vec::new();
+        for dir in NODE_DIRS {
+            let listed = self.list_sized(&format!("{root}{dir}")).await?;
+            let kind = match dir {
+                "sandboxes/" => Kind::Sandbox,
+                "snapshots/" => Kind::Snapshot,
+                "volumes/" => Kind::Volume,
+                _ => {
+                    rest.extend(listed);
+                    continue;
+                }
+            };
+            for file in listed {
+                let Some((id, _)) = file
+                    .key
+                    .strip_prefix(&format!("{root}{dir}"))
+                    .and_then(|rest| rest.split_once('/'))
+                else {
+                    rest.push(file);
+                    continue;
+                };
+                objects
+                    .entry((kind.as_str(), id.to_string()))
+                    .or_insert_with(|| StoredObject {
+                        kind,
+                        id: id.to_string(),
+                        manifest: serde_json::Value::Null,
+                        files: Vec::new(),
+                    })
+                    .files
+                    .push(file);
+            }
+        }
+        let mut objects: Vec<StoredObject> = objects.into_values().collect();
+        for object in &mut objects {
+            let key = format!("{root}{}manifest.json", object_dir(object.kind, &object.id));
+            if !object.files.iter().any(|file| file.key == key) {
+                continue;
+            }
+            // One that cannot be read stops the sweep: taken for absent, its
+            // state would be collected.
+            if let Some(bytes) = self.read(&key).await? {
+                object.manifest = serde_json::from_slice(&bytes)
+                    .map_err(|err| Status::data_loss(format!("{key} is unreadable: {err}")))?;
+            }
+        }
+        Ok(NodePrefix {
+            node: node.to_string(),
+            root,
+            objects,
+            rest,
+        })
+    }
+
+    /// Collects a written-off node's prefix, which no node is left to
+    /// collect. The stored state of every sandbox, snapshot and volume in
+    /// `kept` stays, with its current generation, the images its manifest
+    /// names, the chunks its indexes name and every blob; the rest goes once
+    /// it is older than a day. `is_written_off` is asked before each batch of
+    /// deletes, and a node back since stops the sweep: it collects its own.
+    pub async fn sweep_node(
+        &self,
+        prefix: NodePrefix,
+        kept: &HashSet<(Kind, String)>,
+        is_written_off: &IsWrittenOff<'_>,
+    ) -> Result<Swept, Status> {
+        let NodePrefix {
+            node,
+            root,
+            objects,
+            rest,
+        } = prefix;
+        let cutoff = SystemTime::now() - GRACE;
+        let mut swept = Swept::default();
+        let mut doomed: Vec<Listed> = Vec::new();
+        let mut named: HashSet<String> = HashSet::new();
+        let mut wanted: HashSet<String> = HashSet::new();
+        let mut is_any_kept = false;
+
+        for object in objects {
+            if !kept.contains(&(object.kind, object.id.clone())) {
+                // Taken whole, and only once nothing in it is recent: a
+                // node still writing there is not written off in its own
+                // eyes, and its objects outlive the grace.
+                if object.files.iter().all(|file| file.is_older(cutoff)) {
+                    doomed.extend(object.files);
+                    continue;
+                }
+                for file in object.files {
+                    if is_index(&file.key)
+                        && let Some(bytes) = self.read(&file.key).await?
+                    {
+                        named.extend(chunks_named(&file.key, &bytes)?);
+                    }
+                    swept.held += 1;
+                    swept.held_bytes += file.size;
+                }
+                continue;
+            }
+            is_any_kept = true;
+            if let Some(digest) = object.manifest["rootfs_digest"].as_str() {
+                wanted.insert(digest.to_string());
+            }
+            let dir = format!("{root}{}", object_dir(object.kind, &object.id));
+            let current = match object.kind {
+                Kind::Sandbox => object.manifest["generation"].as_u64(),
+                _ => None,
+            };
+            for file in object.files {
+                let generation = file
+                    .key
+                    .strip_prefix(&dir)
+                    .and_then(|rest| rest.split_once('/'))
+                    .and_then(|(generation, _)| generation.parse::<u64>().ok());
+                let is_superseded =
+                    current.is_some() && generation.is_some() && generation != current;
+                if is_superseded && file.is_older(cutoff) {
+                    doomed.push(file);
+                    continue;
+                }
+                if is_index(&file.key)
+                    && let Some(bytes) = self.read(&file.key).await?
+                {
+                    named.extend(chunks_named(&file.key, &bytes)?);
+                }
+                swept.held += 1;
+                swept.held_bytes += file.size;
+            }
+        }
+
+        let builds = format!("{root}{BUILDS}");
+        for file in rest.iter().filter(|file| file.key.starts_with(&builds)) {
+            if file.is_older(cutoff) {
+                continue;
+            }
+            let Some(digest) = file
+                .key
+                .strip_prefix(&builds)
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .and_then(burrow_common::build::Digest::parse)
+            else {
+                continue;
+            };
+            let Some(bytes) = self.read(&file.key).await? else {
+                continue;
+            };
+            let text = String::from_utf8(bytes).map_err(|_| {
+                Status::data_loss(format!("build {digest}'s manifest is not UTF-8"))
+            })?;
+            let manifest = burrow_common::build::Manifest::verified(&text, &digest)
+                .map_err(Status::data_loss)?;
+            wanted.extend(artifacts(&manifest)?);
+        }
+        let images = format!("{root}{IMAGES}");
+        for file in rest {
+            let is_doomed = if let Some(digest) = file
+                .key
+                .strip_prefix(&images)
+                .and_then(|rest| rest.strip_suffix(".caibx"))
+            {
+                // Its chunks count for this pass even when it goes: an
+                // upload naming it may be putting it again.
+                if let Some(bytes) = self.read(&file.key).await? {
+                    named.extend(chunks_named(&file.key, &bytes)?);
+                }
+                !wanted.contains(digest) && file.is_older(cutoff)
+            } else if file.key.starts_with(&format!("{root}{BLOBS}")) {
+                // A blob's name is sealed under the key of what uses it, so
+                // all of them stay while anything does.
+                !is_any_kept && file.is_older(cutoff)
+            } else {
+                file.is_older(cutoff)
+            };
+            match is_doomed {
+                true => doomed.push(file),
+                false => {
+                    swept.held += 1;
+                    swept.held_bytes += file.size;
+                }
+            }
+        }
+        self.delete_fenced(&node, doomed, &mut swept, is_written_off)
+            .await?;
+
+        // Listed only now that everything naming them has been read.
+        let chunks = format!("{root}{}", burrow_common::caibx::CHUNK_STORE);
+        let mut doomed = Vec::new();
+        for file in self.list_sized(&chunks).await? {
+            let is_named = file
+                .key
+                .strip_prefix(&root)
+                .is_some_and(|key| named.contains(key));
+            match !is_named && file.is_older(cutoff) {
+                true => doomed.push(file),
+                false => {
+                    swept.held += 1;
+                    swept.held_bytes += file.size;
+                }
+            }
+        }
+        self.delete_fenced(&node, doomed, &mut swept, is_written_off)
+            .await?;
+        Ok(swept)
+    }
+
+    /// Deletes `doomed` in batches, each only while `node` is still written
+    /// off.
+    async fn delete_fenced(
+        &self,
+        node: &str,
+        doomed: Vec<Listed>,
+        swept: &mut Swept,
+        is_written_off: &IsWrittenOff<'_>,
+    ) -> Result<(), Status> {
+        for batch in doomed.chunks(SWEEP_BATCH) {
+            if !is_written_off().await {
+                return Err(Status::aborted(format!(
+                    "node {node} is back; it collects its own prefix"
+                )));
+            }
+            let keys: Vec<String> = batch.iter().map(|file| file.key.clone()).collect();
+            futures::stream::iter(keys)
+                .map(|key| async move {
+                    match self.op.delete(&key).await {
+                        Ok(()) => Ok(()),
+                        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                            Err(Status::permission_denied(format!(
+                                "the orchestrator's object-store key may not delete {key}; it \
+                                 needs to delete under {NODES} to collect what written-off nodes \
+                                 left"
+                            )))
+                        }
+                        Err(err) => Err(unavailable("delete", &key, err)),
+                    }
+                })
+                .buffer_unordered(COPIES)
+                .try_collect::<Vec<()>>()
+                .await?;
+            swept.removed += batch.len() as u64;
+            swept.removed_bytes += batch.iter().map(|file| file.size).sum::<u64>();
+        }
+        Ok(())
+    }
 }
 
 /// Whether `key` is an index a grant can name chunks by.
@@ -579,5 +947,210 @@ mod tests {
         ));
         assert!(!grantable(Kind::Sandbox, "", "sandboxes//x"));
         assert!(!grantable(Kind::Snapshot, "snap_1", "builds/x.json"));
+    }
+
+    const OLD: Duration = Duration::from_secs(2 * 24 * 3600);
+    const NEW: Duration = Duration::ZERO;
+
+    fn digest(n: u8) -> String {
+        format!("{n:02x}").repeat(32)
+    }
+
+    fn index_of(n: u8) -> Vec<u8> {
+        burrow_common::caibx::encode(&burrow_common::caibx::ImageIndex {
+            size: burrow_common::caibx::CHUNK_SIZE,
+            chunk_size: burrow_common::caibx::CHUNK_SIZE,
+            chunks: [(0, digest(n))].into(),
+        })
+        .unwrap()
+    }
+
+    fn chunk(n: u8) -> String {
+        format!("nodes/n1/{}", burrow_common::caibx::chunk_key(&digest(n)))
+    }
+
+    fn still(is_written_off: bool) -> impl Fn() -> futures::future::BoxFuture<'static, bool> {
+        move || Box::pin(async move { is_written_off })
+    }
+
+    /// A written-off node's prefix: two sandboxes, one kept with a
+    /// superseded generation, one gone; another still being written; a
+    /// snapshot; an image its manifest names and one nothing names; a blob;
+    /// a staged build; and chunks named, unnamed and recent.
+    async fn written_off_prefix() -> FleetStore {
+        let store = FleetStore::in_memory();
+        let manifest = |generation: u64| {
+            serde_json::to_vec(&serde_json::json!({
+                "generation": generation,
+                "rootfs_digest": digest(9),
+            }))
+            .unwrap()
+        };
+        let objects = [
+            ("sandboxes/sbx_kept/manifest.json".into(), manifest(2), OLD),
+            ("sandboxes/sbx_kept/1/memory.caibx".into(), index_of(1), OLD),
+            ("sandboxes/sbx_kept/2/memory.caibx".into(), index_of(2), OLD),
+            (
+                "sandboxes/sbx_kept/2/vmstate".into(),
+                b"state".to_vec(),
+                OLD,
+            ),
+            ("sandboxes/sbx_gone/manifest.json".into(), manifest(5), OLD),
+            (
+                "sandboxes/sbx_gone/5/memory.caibx".into(),
+                index_of(12),
+                OLD,
+            ),
+            ("sandboxes/sbx_busy/manifest.json".into(), manifest(7), NEW),
+            ("sandboxes/sbx_busy/6/memory.caibx".into(), index_of(3), OLD),
+            (
+                "snapshots/snap_kept/manifest.json".into(),
+                b"{}".to_vec(),
+                OLD,
+            ),
+            ("snapshots/snap_kept/memory.caibx".into(), index_of(4), OLD),
+            (format!("images/{}.caibx", digest(9)), index_of(5), OLD),
+            (format!("images/{}.caibx", digest(8)), index_of(6), OLD),
+            (format!("blobs/{}", digest(7)), b"kernel".to_vec(), OLD),
+            (format!("builds/{}.json", digest(6)), b"{}".to_vec(), OLD),
+        ];
+        let objects: Vec<(String, Vec<u8>, Duration)> = objects.into_iter().collect();
+        for (key, bytes, age) in objects {
+            store.put_aged(&format!("nodes/n1/{key}"), bytes, age).await;
+        }
+        for n in 1..=6 {
+            store.put_aged(&chunk(n), vec![n], OLD).await;
+        }
+        store.put_aged(&chunk(10), vec![10], OLD).await;
+        store.put_aged(&chunk(12), vec![12], OLD).await;
+        store.put_aged(&chunk(11), vec![11], NEW).await;
+        store
+    }
+
+    /// What a row keeps stays with its current generation and everything it
+    /// names; the rest goes once older than the grace, and a directory still
+    /// being written stays whole.
+    #[tokio::test]
+    async fn a_written_off_prefix_keeps_only_what_rows_reference() {
+        let store = written_off_prefix().await;
+        let prefix = store.list_node("n1").await.unwrap();
+        let ids: Vec<&str> = prefix.objects.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["sbx_busy", "sbx_gone", "sbx_kept", "snap_kept"]);
+        let kept = HashSet::from([
+            (Kind::Sandbox, "sbx_kept".to_string()),
+            (Kind::Snapshot, "snap_kept".to_string()),
+        ]);
+        let swept = store.sweep_node(prefix, &kept, &still(true)).await.unwrap();
+
+        let root = "nodes/n1/";
+        for gone in [
+            format!("{root}sandboxes/sbx_kept/1/memory.caibx"),
+            format!("{root}sandboxes/sbx_gone/manifest.json"),
+            format!("{root}sandboxes/sbx_gone/5/memory.caibx"),
+            format!("{root}images/{}.caibx", digest(8)),
+            format!("{root}builds/{}.json", digest(6)),
+            chunk(1),
+            chunk(10),
+            chunk(12),
+        ] {
+            assert!(!store.has(&gone).await, "{gone} should be collected");
+        }
+        for kept in [
+            format!("{root}sandboxes/sbx_kept/manifest.json"),
+            format!("{root}sandboxes/sbx_kept/2/memory.caibx"),
+            format!("{root}sandboxes/sbx_kept/2/vmstate"),
+            format!("{root}sandboxes/sbx_busy/manifest.json"),
+            format!("{root}sandboxes/sbx_busy/6/memory.caibx"),
+            format!("{root}snapshots/snap_kept/memory.caibx"),
+            format!("{root}images/{}.caibx", digest(9)),
+            format!("{root}blobs/{}", digest(7)),
+            chunk(2),
+            // Named by a directory still being written.
+            chunk(3),
+            chunk(4),
+            chunk(5),
+            // Named by the image that went, for this pass.
+            chunk(6),
+            chunk(11),
+        ] {
+            assert!(store.has(&kept).await, "{kept} should be kept");
+        }
+        assert_eq!(swept.removed, 8);
+        assert_eq!(swept.held, 15);
+
+        // The next pass takes what the image named, and nothing else.
+        let prefix = store.list_node("n1").await.unwrap();
+        let swept = store.sweep_node(prefix, &kept, &still(true)).await.unwrap();
+        assert_eq!(swept.removed, 1);
+        assert!(!store.has(&chunk(6)).await);
+    }
+
+    /// Once no row keeps anything there, everything older than the grace
+    /// goes, blobs included.
+    #[tokio::test]
+    async fn a_prefix_nothing_references_is_emptied() {
+        let store = written_off_prefix().await;
+        for _ in 0..2 {
+            let prefix = store.list_node("n1").await.unwrap();
+            store
+                .sweep_node(prefix, &HashSet::new(), &still(true))
+                .await
+                .unwrap();
+        }
+        let left: std::collections::BTreeSet<String> = store
+            .list_sized("nodes/n1/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|listed| listed.key)
+            .collect();
+        let busy = [
+            "nodes/n1/sandboxes/sbx_busy/6/memory.caibx".to_string(),
+            "nodes/n1/sandboxes/sbx_busy/manifest.json".to_string(),
+            chunk(3),
+            chunk(11),
+        ];
+        assert_eq!(left, busy.into_iter().collect());
+    }
+
+    /// A node that comes back before the sweep deletes anything keeps all
+    /// of its prefix: the sweep stops at the first batch.
+    #[tokio::test]
+    async fn a_node_that_returns_stops_the_sweep() {
+        let store = written_off_prefix().await;
+        let before = store.list_sized("nodes/n1/").await.unwrap().len();
+        let prefix = store.list_node("n1").await.unwrap();
+        let stopped = store
+            .sweep_node(prefix, &HashSet::new(), &still(false))
+            .await
+            .unwrap_err();
+        assert_eq!(stopped.code(), tonic::Code::Aborted);
+        assert_eq!(store.list_sized("nodes/n1/").await.unwrap().len(), before);
+        assert!(store.list_node("n1/../n2").await.is_err());
+    }
+
+    /// A node that comes back part way through a sweep stops it at the next
+    /// batch: what went before stays gone, nothing after is touched.
+    #[tokio::test]
+    async fn a_node_that_returns_mid_sweep_keeps_the_rest() {
+        let store = written_off_prefix().await;
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let returns = {
+            let asked = std::sync::Arc::clone(&asked);
+            move || -> futures::future::BoxFuture<'static, bool> {
+                let first = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                Box::pin(async move { first })
+            }
+        };
+        let prefix = store.list_node("n1").await.unwrap();
+        let stopped = store
+            .sweep_node(prefix, &HashSet::new(), &returns)
+            .await
+            .unwrap_err();
+        assert_eq!(stopped.code(), tonic::Code::Aborted);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!store.has("nodes/n1/sandboxes/sbx_gone/manifest.json").await);
+        assert!(store.has(&chunk(10)).await);
+        assert!(store.has(&chunk(12)).await);
     }
 }

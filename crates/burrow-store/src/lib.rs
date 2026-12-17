@@ -1639,6 +1639,17 @@ impl Store {
         Ok(row.is_some())
     }
 
+    /// Every node written off and not back since, with its last heartbeat
+    /// before the write-off.
+    pub async fn node_tombstones(&self) -> Result<Vec<(String, i64)>> {
+        let rows: Vec<(String, i64)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT node_id, last_heartbeat_ms FROM node_tombstones ORDER BY node_id",
+        )
+        .fetch_all(pool)
+        .await)?;
+        Ok(rows)
+    }
+
     /// Clears `node_id`'s tombstone, once it has registered again with its
     /// own credential.
     pub async fn clear_node_tombstone(&self, node_id: &str) -> Result<()> {
@@ -4597,6 +4608,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(store.is_node_tombstoned("n1").await.unwrap());
+        let tombstones = store.node_tombstones().await.unwrap();
+        assert_eq!(tombstones.len(), 1);
+        assert_eq!(tombstones[0].0, "n1");
         assert!(store.node_credential("n1").await.unwrap().is_some());
         assert!(store.revoke_node_credential("n1").await.unwrap());
         assert!(
@@ -4606,6 +4620,7 @@ mod tests {
                 .unwrap()
         );
         store.clear_node_tombstone("n1").await.unwrap();
+        assert!(store.node_tombstones().await.unwrap().is_empty());
         assert!(
             store
                 .claim_node_credential("n1", b"two", b"k2", 2)

@@ -97,9 +97,9 @@ spec:
             - --access-key-file
             - /etc/burrow/access.key
             # The fleet's object store, as the nodes name it. The orchestrator
-            # signs nodes' reads of each other's prefixes and publishes builds
-            # to shared/ with its own key, from the
-            # burrow-orchestrator-object-store secret.
+            # signs nodes' reads of each other's prefixes, publishes builds
+            # to shared/ and collects written-off nodes' prefixes with its own
+            # key, from the burrow-orchestrator-object-store secret.
             - --object-store
             - s3://burrow
             - --object-store-endpoint

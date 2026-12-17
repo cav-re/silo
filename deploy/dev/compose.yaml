@@ -139,7 +139,8 @@ services:
       # sslmode at its default so TLS is attempted.
       BURROW_DATABASE_URL: postgres://burrow:dev-postgres@postgres:5432/burrow?sslmode=disable
       # The committed dev store keys, which read and write the whole bucket.
-      # A real orchestrator's key reads the store and writes only shared/.
+      # A real orchestrator's key reads the store, writes only shared/ and
+      # deletes under nodes/.
       AWS_ACCESS_KEY_ID: burrow
       AWS_SECRET_ACCESS_KEY: dev-objstore-secret
 

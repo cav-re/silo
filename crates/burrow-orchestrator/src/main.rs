@@ -111,7 +111,8 @@ struct Args {
     /// and prefix every node's --object-store names. The orchestrator signs
     /// nodes' reads of each other's objects with its key, from
     /// AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, which reads the whole
-    /// prefix and writes only `shared/`.
+    /// prefix, writes only `shared/` and deletes under `nodes/`, to collect
+    /// what written-off nodes left.
     #[arg(long, env = "BURROW_OBJECT_STORE")]
     object_store: Option<String>,
     /// The store's S3 endpoint, as the nodes reach it: the reads it signs
