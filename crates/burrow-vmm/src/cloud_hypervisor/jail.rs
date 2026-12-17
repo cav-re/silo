@@ -10,10 +10,10 @@
 //!   handed over the API socket, so it needs no network of its own either;
 //! - a root that is a fresh read-only tmpfs mounted over the VM's working
 //!   directory, holding the working directory itself at [`VMM_WORKDIR`], device
-//!   nodes for `/dev/kvm` (owned by the jail uid) and `/dev/urandom`, and,
-//!   read-only at their own paths, the host files the VM config names
-//!   absolutely (the UEFI firmware). Nothing else of the
-//!   host's filesystem exists inside;
+//!   nodes for `/dev/kvm` and, where the host has one, `/dev/userfaultfd`
+//!   (both owned by the jail uid) and `/dev/urandom`, and, read-only at their
+//!   own paths, the host files the VM config names absolutely (the UEFI
+//!   firmware). Nothing else of the host's filesystem exists inside;
 //! - every capability dropped, bounding set included, then the jail's uid and
 //!   gid with no supplementary groups, `no_new_privs`, and a parent-death
 //!   signal, so the VMM does not outlive the helper;
@@ -34,6 +34,9 @@ pub const HELPER_ARG: &str = "__cloud-hypervisor-jail";
 
 /// Where the VM's working directory is inside the jail, and the VMM's cwd.
 pub const VMM_WORKDIR: &str = "/work";
+
+/// What a jailed VMM makes the userfaultfd of an on-demand restore with.
+pub(crate) const USERFAULTFD: &str = "/dev/userfaultfd";
 
 /// How Cloud Hypervisor is confined on this node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,14 +342,21 @@ mod linux {
     /// PID 1 of its namespace, still root, about to be nobody.
     fn confine(plan: &Plan) -> std::io::Result<()> {
         let root = &plan.workdir;
+        let owned = Some((plan.uid, plan.gid));
         let devices = [
-            ("kvm", 0o600, Some((plan.uid, plan.gid))),
-            ("urandom", 0o666, None),
+            ("kvm", 0o600, owned, true),
+            ("userfaultfd", 0o600, owned, false),
+            ("urandom", 0o666, None, true),
         ]
-        .map(|(name, mode, owner)| {
-            std::fs::metadata(Path::new("/dev").join(name))
-                .map(|meta| (name, meta.rdev(), mode, owner))
-        });
+        .into_iter()
+        .filter_map(|(name, mode, owner, is_required)| {
+            match std::fs::metadata(Path::new("/dev").join(name)) {
+                Ok(meta) => Some(Ok((name, meta.rdev(), mode, owner))),
+                Err(err) if !is_required && err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => Some(Err(err)),
+            }
+        })
+        .collect::<Vec<_>>();
         mount(
             None::<&str>,
             "/",

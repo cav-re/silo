@@ -11,8 +11,11 @@
 //! `memory-ranges`), packed into the two files of its [`crate::Layout`]: the
 //! config and device state together as the state half, guest memory as the
 //! other. A restore unpacks them into a directory of their own, points the
-//! config at this sandbox's tap and restores into a fresh VMM over the API,
-//! which copies guest memory in from the memory file.
+//! config at this sandbox's tap and restores into a fresh VMM over the API.
+//! Where [`CloudHypervisorConfig::is_memory_on_demand`], the VMM fills guest
+//! memory from the memory file as the guest touches it and in the background,
+//! through a userfaultfd, and the guest runs before all of it is in;
+//! otherwise it copies the whole file in first.
 //!
 //! The VMM is handed its tap as descriptors, one per queue pair, rather than
 //! opening it by name, at boot and on a restore alike: a jailed VMM lacks
@@ -61,17 +64,13 @@ const RESTORE_DIR: &str = "restore.ch";
 /// How long the VMM gets to open its API socket.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(2);
-/// How long a restore gets to load the VM's state: device state and a
-/// copy of guest memory, about a second for 512 MiB.
+/// How long a restore gets to load the VM's state: device state, and where
+/// memory is copied in, about a second for 512 MiB of it.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Reads guest memory into anonymous RAM rather than mapping the memory file
-/// copy-on-write. Mapped, every page the guest has not written since the
-/// restore is reclaimable page cache of the snapshot file, and a guest doing a
-/// few hundred MiB of I/O after a resume ended up reading corrupt memory: a
-/// soft lockup in the slab allocator freeing a vsock buffer, the agent gone,
-/// the guest spinning. Copied, guest memory is never reclaimed under it.
-#[cfg(target_os = "linux")]
-const MEMORY_RESTORE_MODE: &str = "Copy";
+/// The first Burrow build of Cloud Hypervisor whose on-demand restore fills
+/// guest memory in runs and huge pages and lets a snapshot wait for it rather
+/// than refusing (deploy/cloud-hypervisor/patches/0010).
+const ON_DEMAND_PATCHES: u32 = 10;
 /// The host port Cloud Hypervisor gives the first host-initiated vsock
 /// connection, and the next one each after it. A fresh VMM starts here again.
 const FIRST_HOST_PORT: u32 = 1 << 30;
@@ -88,6 +87,35 @@ pub struct CloudHypervisorConfig {
     /// Confines the VMM. `None` runs it as the daemon runs, root with the
     /// host's filesystem in view.
     pub jail: Option<ChJail>,
+    /// A restore fills guest memory on demand rather than copying it all in
+    /// before the guest runs: [`is_on_demand_restore_supported`].
+    pub is_memory_on_demand: bool,
+}
+
+/// Whether the Cloud Hypervisor that reports `version` can restore guest
+/// memory on demand here: Burrow's build from [`ON_DEMAND_PATCHES`] on, and,
+/// for a jailed VMM, which has no privilege to make a userfaultfd that serves
+/// KVM's faults itself, `/dev/userfaultfd` (Linux 6.1 and later) to bind in.
+pub fn is_on_demand_restore_supported(version: &str, is_jailed: bool) -> bool {
+    let patches = version
+        .rsplit_once("-burrow.")
+        .and_then(|(_, series)| series.split_once('+'))
+        .and_then(|(count, _)| count.parse::<u32>().ok());
+    patches.is_some_and(|count| count >= ON_DEMAND_PATCHES)
+        && (!is_jailed || Path::new(jail::USERFAULTFD).exists())
+}
+
+/// What the API's `vm.restore` calls each way of restoring guest memory. Both
+/// put it in anonymous RAM. `CopyOnWrite` maps the memory file instead, and a
+/// guest restored that way doing a few hundred MiB of I/O after a resume read
+/// corrupt memory: a soft lockup in the slab allocator freeing a vsock buffer,
+/// the agent gone, the guest spinning.
+#[cfg(target_os = "linux")]
+fn memory_restore_mode(is_on_demand: bool) -> &'static str {
+    match is_on_demand {
+        true => "OnDemand",
+        false => "Copy",
+    }
 }
 
 /// What a snapshot's state half holds.
@@ -214,7 +242,8 @@ impl ChVm {
         let spawned = Self::spawn(&spec, &config, read_only, &mut phases).await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
         let loaded = async {
-            vm.restore_with_taps(&source_url, &vm_config).await?;
+            vm.restore_with_taps(&source_url, &vm_config, config.is_memory_on_demand)
+                .await?;
             vm.wait_until_loaded().await?;
             phases.mark("load");
             if spec.devices.console == crate::ConsoleSpec::Interactive {
@@ -228,8 +257,8 @@ impl ChVm {
             Ok::<_, Error>(())
         }
         .await;
-        // Memory, config and state were all read in at startup, so nothing
-        // here is needed any longer.
+        // Config and state were read in at startup, and memory was too or is
+        // read through the descriptor the VMM holds until all of it is in.
         drop(grant);
         let _ = crate::beneath::Dir::open(&spec.workdir)
             .and_then(|workdir| workdir.remove_dir_all(&restore_dir));
@@ -381,7 +410,12 @@ impl ChVm {
     /// Restores into a fresh VMM, handing it the taps the unpacked config's
     /// NICs name.
     #[cfg(target_os = "linux")]
-    async fn restore_with_taps(&self, source_url: &str, vm_config: &Value) -> Result<()> {
+    async fn restore_with_taps(
+        &self,
+        source_url: &str,
+        vm_config: &Value,
+        is_memory_on_demand: bool,
+    ) -> Result<()> {
         use std::os::fd::AsRawFd as _;
         let nics: Vec<(String, Vec<std::os::fd::OwnedFd>)> = taps(vm_config)
             .into_iter()
@@ -389,7 +423,7 @@ impl ChVm {
             .collect::<std::io::Result<_>>()?;
         let body = json!({
             "source_url": source_url,
-            "memory_restore_mode": MEMORY_RESTORE_MODE,
+            "memory_restore_mode": memory_restore_mode(is_memory_on_demand),
             "net_fds": nics
                 .iter()
                 .map(|(id, fds)| json!({ "id": id, "num_fds": fds.len() }))
@@ -413,7 +447,12 @@ impl ChVm {
     }
 
     #[cfg(not(target_os = "linux"))]
-    async fn restore_with_taps(&self, _source_url: &str, _vm_config: &Value) -> Result<()> {
+    async fn restore_with_taps(
+        &self,
+        _source_url: &str,
+        _vm_config: &Value,
+        _is_memory_on_demand: bool,
+    ) -> Result<()> {
         self.add_net(Value::Null).await
     }
 
@@ -1084,12 +1123,44 @@ mod tests {
     use super::*;
 
     /// A guest restored over a copy-on-write mapping of its memory file read
-    /// corrupt memory after a resume and heavy I/O. Both ways of restoring
-    /// copy it in.
+    /// corrupt memory after a resume and heavy I/O. Neither way of restoring
+    /// maps it.
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_restore_copies_guest_memory_in() {
-        assert_eq!(MEMORY_RESTORE_MODE, "Copy");
+    fn a_restore_puts_guest_memory_in_anonymous_ram() {
+        assert_eq!(memory_restore_mode(true), "OnDemand");
+        assert_eq!(memory_restore_mode(false), "Copy");
+    }
+
+    /// Only a build carrying the patch that lets a VM restored on demand be
+    /// snapshotted is asked to restore that way; upstream's refuses the
+    /// snapshot until all of guest memory is in.
+    #[test]
+    fn on_demand_restores_need_burrows_build_from_the_patch_on() {
+        for (version, is_supported) in [
+            ("v54.1-burrow.10+0123abcd", true),
+            ("v55.0-burrow.12+0123abcd", true),
+            ("v54.1-burrow.9+0123abcd", false),
+            ("v54.1", false),
+            ("v54.1-burrow.x+0123abcd", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                is_on_demand_restore_supported(version, false),
+                is_supported,
+                "{version}"
+            );
+        }
+    }
+
+    /// A jailed VMM gets its userfaultfd from the device node bound into the
+    /// jail, so a host without one restores by copy.
+    #[test]
+    fn a_jailed_on_demand_restore_needs_the_userfaultfd_device() {
+        assert_eq!(
+            is_on_demand_restore_supported("v54.1-burrow.10+0123abcd", true),
+            Path::new("/dev/userfaultfd").exists()
+        );
     }
 
     #[test]

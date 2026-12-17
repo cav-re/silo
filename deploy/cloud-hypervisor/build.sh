@@ -3,8 +3,11 @@
 # own on each direction of a NIC, shared by all of the NIC's queue pairs, and
 # token buckets that keep the part of a token a refill computes, so a disk's
 # request limit reaches its rate, API calls that change a running disk's
-# limiter and a running NIC's, and CPUID bits a VM config hides from its guest
-# (`cpus.features.cpuid_masks`).
+# limiter and a running NIC's, CPUID bits a VM config hides from its guest
+# (`cpus.features.cpuid_masks`), and an on-demand restore that fills the
+# pages after each fault too, copies the rest in the background in runs,
+# collapses filled memory into huge pages, leaves out memory the guest gave
+# back, and lets a snapshot wait for it to finish rather than refusing.
 #
 #   build.sh SOURCE DISPLAY OUT
 #

@@ -63,10 +63,10 @@ impl HypervisorExt for Hypervisor {
                 is_nic_limited: true,
                 is_cgroup_limited: true,
             },
-            // Cloud Hypervisor copies guest memory in at restore, and its
-            // own on-demand mode cannot be pointed at burrow's page-fault
-            // handler: no chains, no prefetch plans, no memory still arriving
-            // from the object store.
+            // Cloud Hypervisor fills restored memory itself, on demand from
+            // its own handler or by copy, and cannot be pointed at burrow's
+            // page-fault handler: no chains, no prefetch plans, no memory
+            // still arriving from the object store.
             Self::CloudHypervisor => Capabilities {
                 is_diff_snapshot_supported: false,
                 is_lazy_memory_supported: false,

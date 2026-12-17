@@ -1090,6 +1090,7 @@ pub(crate) async fn manager() -> SandboxManager {
                 bin: "/nonexistent/cloud-hypervisor".into(),
                 firmware: burrow_vmm::cloud_hypervisor::DEFAULT_FIRMWARE.into(),
                 jail: None,
+                is_memory_on_demand: false,
             },
             swtpm: "swtpm".into(),
             tpm_state_dir: None,

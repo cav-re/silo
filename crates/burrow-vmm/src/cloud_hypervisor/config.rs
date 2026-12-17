@@ -452,6 +452,7 @@ mod tests {
             bin: "/usr/local/bin/cloud-hypervisor".into(),
             firmware: DEFAULT_FIRMWARE.into(),
             jail: None,
+            is_memory_on_demand: false,
         }
     }
 

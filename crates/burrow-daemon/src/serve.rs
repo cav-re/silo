@@ -871,6 +871,34 @@ async fn vmm_version(bin: &std::path::Path) -> String {
         .to_string()
 }
 
+/// How this node runs Cloud Hypervisor, whose `version` says whether it can
+/// restore guest memory on demand.
+fn cloud_hypervisor_config(
+    args: &ServeArgs,
+    version: &str,
+) -> anyhow::Result<burrow_vmm::CloudHypervisorConfig> {
+    let jail = args.cloud_hypervisor_jail()?;
+    let is_memory_on_demand =
+        burrow_vmm::cloud_hypervisor::is_on_demand_restore_supported(version, jail.is_some());
+    if !is_memory_on_demand
+        && args
+            .hypervisors
+            .contains(&burrow_vmm::Hypervisor::CloudHypervisor)
+    {
+        tracing::warn!(
+            version,
+            "cloud hypervisor restores copy guest memory in before the guest runs: on-demand \
+             restores need Burrow's build of it and, for a jailed one, /dev/userfaultfd"
+        );
+    }
+    Ok(burrow_vmm::CloudHypervisorConfig {
+        bin: args.cloud_hypervisor.clone(),
+        firmware: args.cloud_hypervisor_firmware.clone(),
+        jail,
+        is_memory_on_demand,
+    })
+}
+
 /// The hypervisors asked for whose binaries are here. One that is missing is
 /// left out rather than advertised: placement would send this node sandboxes
 /// it could only fail to start. A node offering none is refused: it could run
@@ -2690,11 +2718,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             is_resource_limits_required: !args.is_unlimited_resources_allowed,
             is_memory_lazy: args.is_memory_lazy,
             jail: args.jail(),
-            cloud_hypervisor: burrow_vmm::CloudHypervisorConfig {
-                bin: args.cloud_hypervisor.clone(),
-                firmware: args.cloud_hypervisor_firmware.clone(),
-                jail: args.cloud_hypervisor_jail()?,
-            },
+            cloud_hypervisor: cloud_hypervisor_config(&args, &cloud_hypervisor_version)?,
             swtpm: args.swtpm.clone(),
             tpm_state_dir: args.tpm_state_dir.clone(),
             tpm_uid_base: args.tpm_uid_base()?,
