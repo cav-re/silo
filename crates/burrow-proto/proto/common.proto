@@ -645,6 +645,9 @@ message Sandbox {
   string guest_os = 25;
   // "image" or "disk", its template's kind (TemplateInfo.kind).
   string template_kind = 61;
+  // "kernel", "firmware" or "macos", its template's boot method
+  // (TemplateInfo.boot).
+  string template_boot = 62;
   // Why the sandbox is in its state when nobody asked for it: set when a
   // node's recovery could not bring it back as it was, and cleared when it
   // next runs.

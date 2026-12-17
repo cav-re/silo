@@ -16,6 +16,9 @@ pub(crate) struct Guest<'a> {
     pub workdir: &'a Path,
     pub hypervisor: Hypervisor,
     pub guest_os: burrow_vmm::Guest,
+    /// The root partition of a disk booted on a kernel, by PARTUUID; empty
+    /// for any other guest.
+    pub root_partuuid: &'a str,
     pub lease: &'a Lease,
     pub tap: &'a str,
 }
@@ -89,20 +92,22 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
             path: crate::sandbox::volume_image(index),
             is_root: false,
             is_read_only: mount.is_read_only,
+            partuuid: None,
         });
     }
     spec.is_nested_virt_enabled = resources.is_nested_virt_enabled;
     boot(
         &mut spec,
+        guest.root_partuuid,
         format!(
-            "{} burrow.dns={} {} {}",
+            "{} burrow.dns={} {}",
             lease.boot_args(),
             burrow_net::ipam::GATEWAY,
             crate::sandbox::guest_mode_arg(sandbox.systemd, hypervisor, false),
-            crate::sandbox::guest_boot_args(
-                &config.extra_boot_args,
-                sandbox.is_console_verbose || config.is_console_verbose
-            )
+        ),
+        crate::sandbox::guest_boot_args(
+            &config.extra_boot_args,
+            sandbox.is_console_verbose || config.is_console_verbose,
         ),
     );
     if sandbox.is_tpm {
@@ -136,12 +141,13 @@ pub(crate) fn warm(
     let mut spec = shaped(config, guest, shape, display);
     boot(
         &mut spec,
+        guest.root_partuuid,
         format!(
-            "{} {} {}",
+            "{} {}",
             guest.lease.boot_args(),
             crate::sandbox::guest_mode_arg(systemd, guest.hypervisor, true),
-            crate::sandbox::guest_boot_args(&config.extra_boot_args, config.is_console_verbose)
         ),
+        crate::sandbox::guest_boot_args(&config.extra_boot_args, config.is_console_verbose),
     );
     spec.devices.tpm = tpm;
     spec
@@ -193,6 +199,7 @@ pub(crate) fn install(config: &NodeConfig, install: &Install) -> MachineSpec {
         path: install.media.to_string(),
         is_root: false,
         is_read_only: false,
+        partuuid: None,
     });
     spec.devices.is_vsock_enabled = true;
     spec.devices.tpm = install.tpm.clone();
@@ -273,18 +280,116 @@ fn confine(
     spec.is_limits_required = config.is_resource_limits_required;
 }
 
-/// Boots the template's kernel into its agent with `args` after the common
-/// ones, or its firmware for a guest that boots that.
-fn boot(spec: &mut MachineSpec, args: String) {
-    spec.boot = match crate::boot::file(spec.guest) {
-        crate::boot::FIRMWARE => crate::boot::firmware_boot(),
-        _ => burrow_vmm::Boot::Kernel {
-            kernel: crate::boot::KERNEL.into(),
-            cmdline: format!(
-                "{} {} init=/usr/bin/burrow-guest {args}",
-                burrow_vmm::DEFAULT_BOOT_ARGS,
-                crate::rootdisk::BOOT_ARGS,
-            ),
-        },
+/// Boots the guest as its boot method says: its firmware, or the template's
+/// kernel. On a kernel an image's root disk boots into the agent, told its
+/// network and mode by `agent_args`, and a disk's root partition,
+/// `root_partuuid`, into the image's own init; `console_args`, the node's
+/// own, go to either.
+fn boot(spec: &mut MachineSpec, root_partuuid: &str, agent_args: String, console_args: String) {
+    spec.boot = match spec.guest.boot() {
+        burrow_vmm::BootMethod::Firmware => crate::boot::firmware_boot(),
+        burrow_vmm::BootMethod::Kernel | burrow_vmm::BootMethod::MacOs => {
+            let root = match spec.guest.kind() {
+                burrow_vmm::TemplateKind::Image => format!(
+                    "{} init=/usr/bin/burrow-guest {agent_args}",
+                    crate::rootdisk::BOOT_ARGS
+                ),
+                burrow_vmm::TemplateKind::Disk => {
+                    if let Some(drive) = spec.devices.drives.iter_mut().find(|d| d.is_root) {
+                        drive.partuuid = Some(root_partuuid.to_string());
+                    }
+                    crate::rootdisk::partition_boot_args(root_partuuid)
+                }
+            };
+            burrow_vmm::Boot::Kernel {
+                kernel: crate::boot::KERNEL.into(),
+                cmdline: format!("{} {root} {console_args}", burrow_vmm::DEFAULT_BOOT_ARGS),
+            }
+        }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PARTUUID: &str = "f0a5ad09-8f2d-4c9b-9f5b-0d7a5e6b1c2d";
+
+    fn booted(guest: burrow_vmm::Guest, backend: burrow_vmm::Backend) -> MachineSpec {
+        let mut spec = MachineSpec::new("sbx", "/nonexistent", backend);
+        spec.guest = guest;
+        spec.devices.drives = crate::rootdisk::drives();
+        boot(
+            &mut spec,
+            PARTUUID,
+            "burrow.ip4=10.0.0.2/32".into(),
+            "quiet".into(),
+        );
+        spec
+    }
+
+    fn backends() -> [burrow_vmm::Backend; 2] {
+        [
+            burrow_vmm::Backend::Firecracker(burrow_vmm::FirecrackerConfig {
+                bin: "/nonexistent/firecracker".into(),
+                jail: None,
+                io_engine: Default::default(),
+                is_huge_page_fill_enabled: false,
+                is_pci_enabled: true,
+            }),
+            burrow_vmm::Backend::CloudHypervisor(burrow_vmm::CloudHypervisorConfig {
+                bin: "/nonexistent/cloud-hypervisor".into(),
+                firmware: "/nonexistent/firmware.fd".into(),
+                jail: None,
+                is_memory_on_demand: false,
+            }),
+        ]
+    }
+
+    fn cmdline(spec: &MachineSpec) -> &str {
+        match &spec.boot {
+            burrow_vmm::Boot::Kernel { cmdline, .. } => cmdline,
+            other => panic!("not a kernel boot: {other:?}"),
+        }
+    }
+
+    /// A Linux disk on a kernel boots the image's own init from its root
+    /// partition, with the same command line and root drive under either
+    /// hypervisor, and none of the agent's arguments.
+    #[test]
+    fn a_kernel_disk_boots_its_root_partition_alike_under_both_hypervisors() {
+        let [fc, ch] = backends().map(|backend| booted(burrow_vmm::Guest::LINUX_DISK, backend));
+        assert_eq!(cmdline(&fc), cmdline(&ch));
+        assert_eq!(
+            cmdline(&fc),
+            format!(
+                "{} root=PARTUUID={PARTUUID} rw net.ifnames=0 quiet",
+                burrow_vmm::DEFAULT_BOOT_ARGS
+            )
+        );
+        for spec in [&fc, &ch] {
+            assert_eq!(spec.devices.drives[0].partuuid.as_deref(), Some(PARTUUID));
+        }
+    }
+
+    /// An image boots the agent as init from the whole root disk, and a
+    /// firmware guest boots firmware with no partition named.
+    #[test]
+    fn an_image_boots_the_agent_and_firmware_names_no_partition() {
+        for backend in backends() {
+            let image = booted(burrow_vmm::Guest::LINUX, backend.clone());
+            assert_eq!(
+                cmdline(&image),
+                format!(
+                    "{} {} init=/usr/bin/burrow-guest burrow.ip4=10.0.0.2/32 quiet",
+                    burrow_vmm::DEFAULT_BOOT_ARGS,
+                    crate::rootdisk::BOOT_ARGS
+                )
+            );
+            assert_eq!(image.devices.drives[0].partuuid, None);
+            let firmware = booted(burrow_vmm::Guest::LINUX_DISK_FIRMWARE, backend);
+            assert!(matches!(firmware.boot, burrow_vmm::Boot::Firmware { .. }));
+            assert_eq!(firmware.devices.drives[0].partuuid, None);
+        }
+    }
 }

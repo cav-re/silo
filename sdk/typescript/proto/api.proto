@@ -685,9 +685,10 @@ message BuildTemplateRequest {
   // from it keeps the mode. The image has to ship systemd.
   bool is_systemd = 9;
   // "firecracker", "cloud-hypervisor" or "vz": chosen here, once, for every
-  // sandbox the template makes. Empty is the base template's, else
-  // Firecracker for a Linux image and Cloud Hypervisor for a disk import,
-  // which Firecracker cannot run. "vz" is macOS on a Mac node, built from
+  // sandbox the template makes, and refused where it does not offer the
+  // template's boot method. Empty is the base template's, else the first
+  // hypervisor offering the boot method: Firecracker for a kernel, Cloud
+  // Hypervisor for firmware. "vz" is macOS on a Mac node, built from
   // `from_ipsw` or on another vz template named by `from`.
   string hypervisor = 10;
   // macOS restore image to install as a vz template: a path on the Mac node,
@@ -706,11 +707,11 @@ message BuildTemplateRequest {
   // Hypervisor. Recorded with the template, by name and digest; every
   // sandbox and warm snapshot of it boots this kernel.
   string kernel = 13;
-  // An installed operating system's disk to import as a Cloud Hypervisor
-  // `disk` template, booted by UEFI firmware: the name of a raw GPT disk image
-  // in the `imports` directory under `node_id`'s data directory. Takes the
-  // place of `from`, `from_image`, `kits` and `from_ipsw`; `steps` must be
-  // empty, and `guest_os` names its OS.
+  // An installed operating system's disk to import as a `disk` template: the
+  // name of a raw GPT disk image in the `imports` directory under `node_id`'s
+  // data directory. Takes the place of `from`, `from_image`, `kits` and
+  // `from_ipsw`; `steps` must be empty, `guest_os` names its OS and `boot`
+  // how it boots.
   string from_disk = 14;
   // The node holding `from_disk` or `windows.iso_file`, which builds it.
   // Required with either, and only taken with them.
@@ -756,6 +757,14 @@ message BuildTemplateRequest {
   // it is published. The image's cloud-init is disabled, and a restore hook
   // gives each sandbox SSH host keys of its own.
   bool is_agent_installed = 23;
+  // How a `from_disk` import boots, the same under every hypervisor:
+  // "kernel" boots the node's kernel named by `kernel` (empty is the node's
+  // default) on the disk's root partition, the largest ext4 partition, with
+  // the image's own init; "firmware" boots UEFI firmware, which starts the
+  // disk's own bootloader and kernel and needs Cloud Hypervisor. Empty is
+  // "kernel" for a Linux disk and "firmware" for a Windows one, which boots
+  // only from firmware. Only taken with `from_disk`.
+  string boot = 25;
   // Installs Windows on the node from Microsoft's installer and imports the
   // installed disk as a Cloud Hypervisor `disk` template, as `from_disk`
   // does. Takes the place of `from`, `from_image`, `kits`, `from_ipsw` and
@@ -839,17 +848,21 @@ message TemplateInfo {
   // "linux", "windows" or "macos".
   string guest_os = 6;
   // "image": built from a container image and booted on the node's kernel
-  // with the agent as init. "disk": a whole operating system on its own
-  // disk, booted by firmware or its own bootloader (Windows, macOS, and
-  // Linux imported from a disk image).
+  // with the agent as init. "disk": a whole operating system on its own disk
+  // with the agent as a service (Windows, macOS, and Linux imported from a
+  // disk image).
   string kind = 15;
+  // How its sandboxes boot, the same under every hypervisor offering it:
+  // "kernel", the node's kernel; "firmware", UEFI firmware starting the
+  // disk's own bootloader and kernel; "macos", the macOS boot loader.
+  string boot = 16;
   // The hypervisor every sandbox from this template runs under.
   string hypervisor = 7;
   // Its warm snapshots, ready or not, by shape and, through the
   // orchestrator, by node.
   repeated burrow.common.v1.WarmShape warm_shapes = 8;
   // The kernel its sandboxes boot. Empty for a template booted from
-  // firmware or installed whole (Windows, macOS).
+  // firmware or by the macOS boot loader.
   burrow.common.v1.Kernel kernel = 9;
   // The tag this row is for; empty for a build no tag points at yet, such
   // as one still building or one that failed.
@@ -886,6 +899,8 @@ message TemplateBuild {
   string guest_os = 8;
   // "image" or "disk", as `TemplateInfo.kind`.
   string kind = 14;
+  // "kernel", "firmware" or "macos", as `TemplateInfo.boot`.
+  string boot = 15;
   // Tags that currently resolve to it.
   repeated string tags = 9;
   // Nodes that last reported holding it.

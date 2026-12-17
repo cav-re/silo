@@ -45,6 +45,14 @@ pub const DEFAULT_HEADROOM_MIB: u32 = 1024;
 /// guest's only vCPU while its first handshake and exec wait.
 pub const BOOT_ARGS: &str = "root=/dev/vda rw rootflags=noinit_itable";
 
+/// The kernel arguments that boot a disk's own init from its root partition,
+/// `partuuid`. The image's udev keeps the kernel's `eth0` for the NIC rather
+/// than a name from its PCI or MMIO address, so it is named alike under every
+/// hypervisor.
+pub fn partition_boot_args(partuuid: &str) -> String {
+    format!("root=PARTUUID={partuuid} rw net.ifnames=0")
+}
+
 /// The first guest device a volume lands on, after the root disk.
 pub const FIRST_VOLUME_DEVICE: u8 = b'b';
 

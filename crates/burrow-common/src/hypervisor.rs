@@ -33,6 +33,16 @@ impl Hypervisor {
     pub fn from_record(name: &str) -> Option<Self> {
         name.parse().ok()
     }
+
+    /// The boot methods this hypervisor offers. A guest boots the same way
+    /// under every hypervisor that offers its method.
+    pub fn boots(self) -> &'static [BootMethod] {
+        match self {
+            Self::Firecracker => &[BootMethod::Kernel],
+            Self::CloudHypervisor => &[BootMethod::Kernel, BootMethod::Firmware],
+            Self::Vz => &[BootMethod::MacOs],
+        }
+    }
 }
 
 /// The most macOS guests a Mac runs at once under vz: Apple's licence allows
@@ -122,8 +132,8 @@ pub enum TemplateKind {
     /// A container image, booted on Burrow's kernel with the agent as init.
     #[default]
     Image,
-    /// A whole operating system on its own disk, booted by firmware or the
-    /// machine's own bootloader, with the agent installed as a service.
+    /// A whole operating system on its own disk, with the agent installed as
+    /// a service.
     Disk,
 }
 
@@ -146,6 +156,45 @@ impl TemplateKind {
 }
 
 impl std::fmt::Display for TemplateKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How a guest's machine starts, the same under every hypervisor that
+/// offers it ([`Hypervisor::boots`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BootMethod {
+    /// A kernel of the node's, started directly with Burrow's command line.
+    #[default]
+    Kernel,
+    /// UEFI firmware, which starts the disk's own bootloader and kernel.
+    Firmware,
+    /// Apple's macOS boot loader, under Virtualization.framework.
+    MacOs,
+}
+
+impl BootMethod {
+    /// The method's name, as records and the API carry it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Kernel => "kernel",
+            Self::Firmware => "firmware",
+            Self::MacOs => "macos",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "kernel" => Some(Self::Kernel),
+            "firmware" => Some(Self::Firmware),
+            "macos" => Some(Self::MacOs),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for BootMethod {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -241,46 +290,72 @@ impl VolumeFilesystem {
     }
 }
 
-/// What a guest is: its OS and the kind of template it boots from. Only the
-/// pairs a node can run are made: Linux from an image or a disk, and Windows
-/// and macOS from a disk. How a node treats a guest follows from these.
+/// What a guest is: its OS, the kind of template it comes from and how it
+/// boots. Only the combinations a node can run are made: Linux from an image
+/// on a kernel, Linux from a disk on a kernel or on firmware, Windows from a
+/// disk on firmware, and macOS from a disk on its own boot loader. How a node
+/// treats a guest follows from these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Guest {
     os: GuestOs,
     kind: TemplateKind,
+    boot: BootMethod,
 }
 
 impl Guest {
     pub const LINUX: Self = Self {
         os: GuestOs::Linux,
         kind: TemplateKind::Image,
+        boot: BootMethod::Kernel,
     };
-    /// Linux from a disk template, booted by UEFI firmware.
+    /// Linux from a disk template, booted on a kernel of the node's.
     pub const LINUX_DISK: Self = Self {
         os: GuestOs::Linux,
         kind: TemplateKind::Disk,
+        boot: BootMethod::Kernel,
+    };
+    /// Linux from a disk template, booted by UEFI firmware on its own kernel.
+    pub const LINUX_DISK_FIRMWARE: Self = Self {
+        os: GuestOs::Linux,
+        kind: TemplateKind::Disk,
+        boot: BootMethod::Firmware,
     };
     pub const WINDOWS: Self = Self {
         os: GuestOs::Windows,
         kind: TemplateKind::Disk,
+        boot: BootMethod::Firmware,
     };
     pub const MACOS: Self = Self {
         os: GuestOs::MacOs,
         kind: TemplateKind::Disk,
+        boot: BootMethod::MacOs,
     };
 
-    /// The guest `os` from a template of `kind`, if a node can run one.
-    pub fn new(os: GuestOs, kind: TemplateKind) -> Option<Self> {
-        match (os, kind) {
-            (GuestOs::Linux, TemplateKind::Image | TemplateKind::Disk)
-            | (GuestOs::Windows | GuestOs::MacOs, TemplateKind::Disk) => Some(Self { os, kind }),
-            (GuestOs::Windows | GuestOs::MacOs, TemplateKind::Image) => None,
+    /// The guest `os` from a template of `kind` booted by `boot`, if a node
+    /// can run one.
+    pub fn new(os: GuestOs, kind: TemplateKind, boot: BootMethod) -> Option<Self> {
+        match (os, kind, boot) {
+            (GuestOs::Linux, TemplateKind::Image, BootMethod::Kernel)
+            | (GuestOs::Linux, TemplateKind::Disk, BootMethod::Kernel | BootMethod::Firmware)
+            | (GuestOs::Windows, TemplateKind::Disk, BootMethod::Firmware)
+            | (GuestOs::MacOs, TemplateKind::Disk, BootMethod::MacOs) => {
+                Some(Self { os, kind, boot })
+            }
+            (GuestOs::Linux, TemplateKind::Image, BootMethod::Firmware | BootMethod::MacOs)
+            | (GuestOs::Linux, TemplateKind::Disk, BootMethod::MacOs)
+            | (GuestOs::Windows | GuestOs::MacOs, TemplateKind::Image, _)
+            | (GuestOs::Windows, TemplateKind::Disk, BootMethod::Kernel | BootMethod::MacOs)
+            | (GuestOs::MacOs, TemplateKind::Disk, BootMethod::Kernel | BootMethod::Firmware) => {
+                None
+            }
         }
     }
 
-    /// The guest a record names by OS and kind. An empty OS is Linux and an
-    /// empty kind an image; Windows and macOS are always disks.
-    pub fn from_record(name: &str, kind: &str) -> Option<Self> {
+    /// The guest a record names by OS, kind and boot method. An empty OS is
+    /// Linux and an empty kind an image; Windows and macOS are always disks.
+    /// An empty boot method is the OS's own: a kernel for Linux, firmware for
+    /// Windows and the macOS boot loader for macOS.
+    pub fn from_record(name: &str, kind: &str, boot: &str) -> Option<Self> {
         let os = GuestOs::from_record(name)?;
         let kind = match (os, kind) {
             (GuestOs::Linux, "" | "image") => TemplateKind::Image,
@@ -288,7 +363,13 @@ impl Guest {
             (GuestOs::Linux, _) => return None,
             (GuestOs::Windows | GuestOs::MacOs, _) => TemplateKind::Disk,
         };
-        Self::new(os, kind)
+        let boot = match (os, boot) {
+            (GuestOs::Linux, "") => BootMethod::Kernel,
+            (GuestOs::Windows, "") => BootMethod::Firmware,
+            (GuestOs::MacOs, "") => BootMethod::MacOs,
+            (GuestOs::Linux | GuestOs::Windows | GuestOs::MacOs, name) => BootMethod::parse(name)?,
+        };
+        Self::new(os, kind, boot)
     }
 
     pub fn os(self) -> GuestOs {
@@ -297,6 +378,10 @@ impl Guest {
 
     pub fn kind(self) -> TemplateKind {
         self.kind
+    }
+
+    pub fn boot(self) -> BootMethod {
+        self.boot
     }
 
     /// The OS's name, as records and the API carry it beside the kind.
@@ -310,8 +395,9 @@ impl Guest {
     /// cache, and later than 30 s without it, so it gets four times the worst
     /// seen. macOS 27 under Virtualization.framework answered 8-17 s in on an
     /// idle Mac and up to 117 s on one swapping heavily, so it gets twice
-    /// that. A Linux disk starts its firmware, bootloader and the image's own
-    /// services before the agent's unit, so it gets what Windows does.
+    /// that. A Linux disk starts the image's own services before the agent's
+    /// unit, after firmware and a bootloader where it boots those, so it gets
+    /// what Windows does.
     pub fn agent_timeout(self) -> std::time::Duration {
         match self.os {
             GuestOs::Linux => match self.kind {
@@ -336,7 +422,7 @@ impl Guest {
                 TemplateKind::Image => GuestProfile {
                     flush_command: &["sync"],
                     warm_command: &["sh", "-c", "true"],
-                    boots_firmware: false,
+                    is_network_in_handshake: false,
                     is_root_freezable: true,
                     memory_hotplug: Some(MemoryHotplug::VirtioMem),
                     vcpu_resize: Some(VcpuResize::Online),
@@ -348,12 +434,14 @@ impl Guest {
                     is_network_clearable: true,
                     is_disk_only_snapshot: false,
                 },
-                // The image's kernel brings up only the vCPUs it boots with,
-                // and its root is a partition the host cannot resize.
+                // Its root is a partition the host cannot resize, and the
+                // image's own kernel, booted by firmware, brings up only the
+                // vCPUs it boots with. A disk on the node's kernel is treated
+                // the same, so a template keeps one behaviour.
                 TemplateKind::Disk => GuestProfile {
                     flush_command: &["sync"],
                     warm_command: &["sh", "-c", "true"],
-                    boots_firmware: true,
+                    is_network_in_handshake: true,
                     is_root_freezable: true,
                     memory_hotplug: None,
                     vcpu_resize: None,
@@ -375,7 +463,7 @@ impl Guest {
                     "Get-Volume | Where-Object FileSystem -eq NTFS | Write-VolumeCache -ErrorAction SilentlyContinue",
                 ],
                 warm_command: &["cmd.exe", "/c", "rem"],
-                boots_firmware: true,
+                is_network_in_handshake: true,
                 is_root_freezable: false,
                 memory_hotplug: Some(MemoryHotplug::Acpi),
                 vcpu_resize: Some(VcpuResize::Acpi),
@@ -387,10 +475,11 @@ impl Guest {
                 is_network_clearable: false,
                 is_disk_only_snapshot: false,
             },
+            // The node's own network stack gives it its address.
             GuestOs::MacOs => GuestProfile {
                 flush_command: &["sync"],
                 warm_command: &["sh", "-c", "true"],
-                boots_firmware: false,
+                is_network_in_handshake: false,
                 is_root_freezable: false,
                 memory_hotplug: None,
                 vcpu_resize: None,
@@ -406,15 +495,12 @@ impl Guest {
     }
 
     /// The hypervisor a template of this guest gets when its build names
-    /// none.
+    /// none: the first that offers its boot method.
     pub fn default_hypervisor(self) -> Hypervisor {
-        match self.os {
-            GuestOs::Linux => match self.kind {
-                TemplateKind::Image => Hypervisor::Firecracker,
-                TemplateKind::Disk => Hypervisor::CloudHypervisor,
-            },
-            GuestOs::Windows => Hypervisor::CloudHypervisor,
-            GuestOs::MacOs => Hypervisor::Vz,
+        match self.boot {
+            BootMethod::Kernel => Hypervisor::Firecracker,
+            BootMethod::Firmware => Hypervisor::CloudHypervisor,
+            BootMethod::MacOs => Hypervisor::Vz,
         }
     }
 }
@@ -439,9 +525,9 @@ pub struct GuestProfile {
     /// What a warm build runs once, so a clone's first exec does not fault
     /// in the agent's spawn path one page at a time.
     pub warm_command: &'static [&'static str],
-    /// Boots UEFI firmware rather than the template's kernel, so no kernel
-    /// command line carries its address: the handshake always does.
-    pub boots_firmware: bool,
+    /// Every boot's handshake carries the guest's address: its agent is not
+    /// init, and reads no kernel command line of Burrow's.
+    pub is_network_in_handshake: bool,
     /// The root filesystem can be frozen through the agent.
     pub is_root_freezable: bool,
     /// How memory reaches the running guest, if it can.
@@ -522,29 +608,91 @@ mod tests {
         );
     }
 
+    const ALL_GUESTS: [Guest; 5] = [
+        Guest::LINUX,
+        Guest::LINUX_DISK,
+        Guest::LINUX_DISK_FIRMWARE,
+        Guest::WINDOWS,
+        Guest::MACOS,
+    ];
+
     #[test]
-    fn a_guest_is_named_by_its_os_and_kind() {
-        for guest in [
-            Guest::LINUX,
-            Guest::LINUX_DISK,
-            Guest::WINDOWS,
-            Guest::MACOS,
-        ] {
+    fn a_guest_is_named_by_its_os_kind_and_boot_method() {
+        for guest in ALL_GUESTS {
             assert_eq!(
-                Guest::from_record(guest.as_str(), guest.kind().as_str()),
+                Guest::from_record(guest.as_str(), guest.kind().as_str(), guest.boot().as_str()),
                 Some(guest)
             );
-            assert_eq!(Guest::new(guest.os(), guest.kind()), Some(guest));
+            assert_eq!(
+                Guest::new(guest.os(), guest.kind(), guest.boot()),
+                Some(guest)
+            );
         }
-        assert_eq!(Guest::from_record("", ""), Some(Guest::LINUX));
-        assert_eq!(Guest::from_record("windows", ""), Some(Guest::WINDOWS));
-        assert_eq!(Guest::from_record("macos", "image"), Some(Guest::MACOS));
-        assert_eq!(Guest::from_record("linux", "iso"), None);
-        assert_eq!(Guest::from_record("plan9", ""), None);
-        assert_eq!(Guest::new(GuestOs::Windows, TemplateKind::Image), None);
-        assert_eq!(Guest::new(GuestOs::MacOs, TemplateKind::Image), None);
-        assert_eq!(Guest::LINUX_DISK.os(), GuestOs::Linux);
-        assert!(Guest::LINUX_DISK.profile().boots_firmware);
+        assert_eq!(Guest::from_record("", "", ""), Some(Guest::LINUX));
+        assert_eq!(
+            Guest::from_record("linux", "disk", ""),
+            Some(Guest::LINUX_DISK)
+        );
+        assert_eq!(Guest::from_record("windows", "", ""), Some(Guest::WINDOWS));
+        assert_eq!(Guest::from_record("macos", "image", ""), Some(Guest::MACOS));
+        assert_eq!(Guest::from_record("linux", "iso", ""), None);
+        assert_eq!(Guest::from_record("plan9", "", ""), None);
+        assert_eq!(Guest::from_record("linux", "disk", "bios"), None);
+        assert_eq!(Guest::from_record("linux", "", "firmware"), None);
+        assert_eq!(Guest::from_record("windows", "disk", "kernel"), None);
+        assert_eq!(Guest::from_record("macos", "", "firmware"), None);
+    }
+
+    /// Five combinations of OS, kind and boot method are guests, and no
+    /// others.
+    #[test]
+    fn only_the_combinations_a_node_runs_are_guests() {
+        let mut made = Vec::new();
+        for os in [GuestOs::Linux, GuestOs::Windows, GuestOs::MacOs] {
+            for kind in [TemplateKind::Image, TemplateKind::Disk] {
+                for boot in [BootMethod::Kernel, BootMethod::Firmware, BootMethod::MacOs] {
+                    made.extend(Guest::new(os, kind, boot));
+                }
+            }
+        }
+        assert_eq!(made.len(), ALL_GUESTS.len());
+        assert!(ALL_GUESTS.iter().all(|guest| made.contains(guest)));
+    }
+
+    /// Firecracker boots kernels alone, Cloud Hypervisor kernels and
+    /// firmware, and vz macOS; a guest defaults to the first hypervisor
+    /// offering its boot method.
+    #[test]
+    fn each_hypervisor_offers_its_boot_methods() {
+        assert_eq!(Hypervisor::Firecracker.boots(), &[BootMethod::Kernel]);
+        assert_eq!(
+            Hypervisor::CloudHypervisor.boots(),
+            &[BootMethod::Kernel, BootMethod::Firmware]
+        );
+        assert_eq!(Hypervisor::Vz.boots(), &[BootMethod::MacOs]);
+        for guest in ALL_GUESTS {
+            assert!(guest.default_hypervisor().boots().contains(&guest.boot()));
+        }
+        assert_eq!(
+            Guest::LINUX_DISK.default_hypervisor(),
+            Hypervisor::Firecracker
+        );
+        assert_eq!(
+            Guest::LINUX_DISK_FIRMWARE.default_hypervisor(),
+            Hypervisor::CloudHypervisor
+        );
+    }
+
+    /// A disk's agent is a service, so its address comes in the handshake
+    /// however the disk boots, and the boot method changes nothing else.
+    #[test]
+    fn a_linux_disk_is_treated_alike_on_either_boot_method() {
+        assert!(!Guest::LINUX.profile().is_network_in_handshake);
+        assert!(Guest::LINUX_DISK.profile().is_network_in_handshake);
+        assert_eq!(
+            Guest::LINUX_DISK.profile(),
+            Guest::LINUX_DISK_FIRMWARE.profile()
+        );
     }
 
     #[test]

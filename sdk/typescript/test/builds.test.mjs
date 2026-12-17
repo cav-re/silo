@@ -62,9 +62,19 @@ test("a Linux disk import can install the agent, and a listing names the kind", 
   const request = new TemplateBuilder()
     .fromDisk("noble.raw", "node_a", { guestOs: "linux", installAgent: true })
     .toRequest("noble", {});
-  assert.deepEqual([request.guestOs, request.isAgentInstalled], ["linux", true]);
-  const info = toTemplateInfo({ name: "noble", guestOs: "linux", kind: "disk" });
-  assert.deepEqual([info.guestOs, info.kind], ["linux", "disk"]);
+  assert.deepEqual(
+    [request.guestOs, request.isAgentInstalled, request.boot],
+    ["linux", true, ""],
+  );
+  const info = toTemplateInfo({ name: "noble", guestOs: "linux", kind: "disk", boot: "kernel" });
+  assert.deepEqual([info.guestOs, info.kind, info.boot], ["linux", "disk", "kernel"]);
+});
+
+test("a Linux disk import names its boot method", () => {
+  const request = new TemplateBuilder()
+    .fromDisk("noble.raw", "node_a", { guestOs: "linux", boot: "firmware" })
+    .toRequest("noble", { hypervisor: "cloud-hypervisor" });
+  assert.deepEqual([request.boot, request.hypervisor], ["firmware", "cloud-hypervisor"]);
 });
 
 test("a disk import asks for a display and a sandbox reports it", () => {

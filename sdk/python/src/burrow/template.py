@@ -57,6 +57,7 @@ def to_template_info(raw: api_pb2.TemplateInfo) -> TemplateInfo:
         systemd=raw.is_systemd,
         guest_os=raw.guest_os,
         kind=raw.kind,
+        boot=raw.boot,
         hypervisor=raw.hypervisor,
         kernel=to_kernel(raw.kernel),
         tag=raw.tag,
@@ -111,6 +112,7 @@ def build_template(
         windows=template._windows,
         guest_os=template._disk_os,
         is_agent_installed=template._install_agent,
+        boot=template._boot,
         is_tpm=template._tpm,
         display=(
             common_pb2.Display(width=template._display[0], height=template._display[1])
@@ -225,6 +227,7 @@ class TemplateBuilder:
         self._disk_node = ""
         self._disk_os = ""
         self._install_agent = False
+        self._boot = ""
         self._windows: Optional[api_pb2.WindowsBuild] = None
         self._tpm = False
         self._display: Optional[Tuple[int, int]] = None
@@ -249,24 +252,31 @@ class TemplateBuilder:
         *,
         guest_os: str,
         install_agent: bool = False,
+        boot: str = "",
         tpm: bool = False,
         display: Optional[Tuple[int, int]] = None,
     ) -> "TemplateBuilder":
-        """Imports an installed operating system's disk as a Cloud Hypervisor
-        `disk` template, booted by UEFI firmware: `disk` is the file name of a
-        raw GPT disk image in the imports directory under `node`'s data
-        directory, and `guest_os` is `"linux"` or `"windows"`.
-        `install_agent` installs the node's agent as a systemd service in a
-        Linux disk's root filesystem; without it the image must already run
-        the agent. `tpm` gives each sandbox a TPM 2.0 of its own, as Windows
-        11 expects. `display` gives each sandbox a display of that (width,
-        height), with a keyboard and a tablet. The template takes no steps,
-        and its build is distributed to other nodes like any other.
+        """Imports an installed operating system's disk as a `disk` template:
+        `disk` is the file name of a raw GPT disk image in the imports
+        directory under `node`'s data directory, and `guest_os` is `"linux"`
+        or `"windows"`. `install_agent` installs the node's agent as a systemd
+        service in a Linux disk's root filesystem; without it the image must
+        already run the agent. `boot` is how the template boots, the same
+        under every hypervisor: `"kernel"`, the default for Linux, boots the
+        node's kernel (the build's `kernel`) on the disk's root partition with
+        the image's own init; `"firmware"` boots UEFI firmware, which starts
+        the disk's own bootloader and kernel, needs Cloud Hypervisor, and is
+        the only boot method for Windows. `tpm` gives each sandbox a TPM 2.0
+        of its own, as Windows 11 expects. `display` gives each sandbox a
+        display of that (width, height), with a keyboard and a tablet. The
+        template takes no steps, and its build is distributed to other nodes
+        like any other.
         """
         self._disk = disk
         self._disk_node = node
         self._disk_os = guest_os
         self._install_agent = install_agent
+        self._boot = boot
         self._tpm = tpm
         self._display = display
         self._image = ""

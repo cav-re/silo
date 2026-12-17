@@ -1,23 +1,24 @@
 //! The file a guest boots from, kept beside its disk in its working
 //! directory and carried wherever its state goes: snapshots, forks, moves and
-//! stored state. A Linux guest boots its template's kernel. A guest booted by
-//! UEFI firmware, Windows, boots the node's firmware, copied in when the
+//! stored state. A guest booted on a kernel boots its template's. A guest
+//! booted by UEFI firmware boots the node's firmware, copied in when the
 //! sandbox is made, so that a copy of the sandbox restores and reboots with
 //! the firmware it booted, whatever the node it lands on ships.
 
 use std::collections::HashSet;
 use std::path::Path;
 
-use burrow_vmm::Guest;
+use burrow_vmm::{BootMethod, Guest};
 
 pub const KERNEL: &str = "vmlinux";
 pub const FIRMWARE: &str = "firmware.fd";
 
-/// The boot file of a `guest_os` guest.
+/// The boot file of a `guest_os` guest. A macOS guest boots from files of
+/// its own beside its disk and reads neither.
 pub fn file(guest_os: Guest) -> &'static str {
-    match guest_os.profile().boots_firmware {
-        true => FIRMWARE,
-        false => KERNEL,
+    match guest_os.boot() {
+        BootMethod::Firmware => FIRMWARE,
+        BootMethod::Kernel | BootMethod::MacOs => KERNEL,
     }
 }
 

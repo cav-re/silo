@@ -17,6 +17,9 @@ pub struct DriveSpec {
     pub path: String,
     pub is_root: bool,
     pub is_read_only: bool,
+    /// The GPT partition of a root drive the guest mounts as `/`, by its
+    /// unique partition GUID; `None` mounts the whole drive.
+    pub partuuid: Option<String>,
 }
 
 impl DriveSpec {
@@ -26,6 +29,7 @@ impl DriveSpec {
             path: path.into(),
             is_root: true,
             is_read_only: true,
+            partuuid: None,
         }
     }
 
@@ -36,6 +40,7 @@ impl DriveSpec {
             path: path.into(),
             is_root: true,
             is_read_only: false,
+            partuuid: None,
         }
     }
 
@@ -45,6 +50,7 @@ impl DriveSpec {
             path: path.into(),
             is_root: false,
             is_read_only: false,
+            partuuid: None,
         }
     }
 }

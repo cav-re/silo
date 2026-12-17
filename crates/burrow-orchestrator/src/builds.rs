@@ -17,6 +17,7 @@ use std::time::Duration;
 use tonic::Status;
 
 use burrow_common::build::{Digest, Manifest, TemplateRef};
+use burrow_common::hypervisor::{BootMethod, Guest, Hypervisor};
 use burrow_proto::api::v1 as api;
 use burrow_proto::common::v1 as common;
 use burrow_store::{BuildRow, Finished, Store, StoreError, TagRow};
@@ -147,15 +148,36 @@ pub fn is_host_cpu(manifest: &Manifest) -> bool {
     manifest.config["host_cpu"].as_bool().unwrap_or(false)
 }
 
-/// Whether a build boots its own kernel, rather than the node's firmware.
+/// Whether a build boots a kernel of the node's, rather than firmware or the
+/// macOS boot loader.
 pub fn boots_kernel(manifest: &Manifest) -> bool {
-    !guest_of(manifest).profile().boots_firmware
+    match guest_of(manifest).boot() {
+        BootMethod::Kernel => true,
+        BootMethod::Firmware | BootMethod::MacOs => false,
+    }
 }
 
-fn guest_of(manifest: &Manifest) -> burrow_common::hypervisor::Guest {
-    burrow_common::hypervisor::Guest::from_record(
+/// The hypervisor a build's sandboxes run under, refused when it does not
+/// offer the build's boot method: a template boots one way everywhere, so it
+/// is placed only where that way is offered.
+pub fn bootable_hypervisor(manifest: &Manifest) -> Result<String, Status> {
+    let name = hypervisor_of(manifest);
+    let guest = guest_of(manifest);
+    match name.parse::<Hypervisor>() {
+        Ok(hypervisor) if hypervisor.boots().contains(&guest.boot()) => Ok(name),
+        Ok(hypervisor) => Err(Status::failed_precondition(format!(
+            "the build boots by {}, which {hypervisor} does not offer",
+            guest.boot()
+        ))),
+        Err(err) => Err(Status::failed_precondition(err)),
+    }
+}
+
+fn guest_of(manifest: &Manifest) -> Guest {
+    Guest::from_record(
         manifest.config["guest_os"].as_str().unwrap_or_default(),
         manifest.config["kind"].as_str().unwrap_or_default(),
+        manifest.config["boot"].as_str().unwrap_or_default(),
     )
     .unwrap_or_default()
 }
@@ -456,6 +478,10 @@ fn info(build: &BuildRow, statuses: &[(String, common::NodeStatus)]) -> api::Tem
             true => String::new(),
             false => guest_of(&manifest).kind().as_str().to_string(),
         },
+        boot: match build.digest.is_empty() {
+            true => String::new(),
+            false => guest_of(&manifest).boot().as_str().to_string(),
+        },
         hypervisor: match build.digest.is_empty() {
             true => String::new(),
             false => hypervisor_of(&manifest),
@@ -611,6 +637,10 @@ pub async fn detail(state: &OrchestratorState, name: &str) -> Result<api::Templa
                 kind: match build.digest.is_empty() {
                     true => String::new(),
                     false => guest_of(&manifest).kind().as_str().to_string(),
+                },
+                boot: match build.digest.is_empty() {
+                    true => String::new(),
+                    false => guest_of(&manifest).boot().as_str().to_string(),
                 },
                 tags: resolved
                     .iter()
@@ -908,6 +938,41 @@ mod tests {
         assert!(!boots_kernel(&manifest(
             serde_json::json!({"guest_os": "windows"})
         )));
+        assert!(boots_kernel(&manifest(
+            serde_json::json!({"guest_os": "linux", "kind": "disk"})
+        )));
+        assert!(!boots_kernel(&manifest(
+            serde_json::json!({"guest_os": "linux", "kind": "disk", "boot": "firmware"})
+        )));
+    }
+
+    /// A build is placed under its recorded hypervisor only where that
+    /// hypervisor offers the build's boot method.
+    #[test]
+    fn a_build_is_placed_only_where_its_boot_method_is_offered() {
+        let manifest = |config: serde_json::Value| Manifest {
+            config,
+            ..Default::default()
+        };
+        let disk = |boot: &str, hypervisor: &str| {
+            bootable_hypervisor(&manifest(serde_json::json!({
+                "guest_os": "linux",
+                "kind": "disk",
+                "boot": boot,
+                "hypervisor": hypervisor,
+            })))
+        };
+        assert_eq!(disk("kernel", "firecracker").unwrap(), "firecracker");
+        assert_eq!(
+            disk("kernel", "cloud-hypervisor").unwrap(),
+            "cloud-hypervisor"
+        );
+        assert_eq!(disk("", "").unwrap(), "firecracker");
+        assert_eq!(disk("firmware", "").unwrap(), "cloud-hypervisor");
+        assert_eq!(
+            disk("firmware", "firecracker").unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
     }
 
     /// A template is warm only once a node holds a ready snapshot of it,

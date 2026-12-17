@@ -87,6 +87,7 @@ impl Resizer {
                 path: disk.into(),
                 is_root: false,
                 is_read_only: false,
+                partuuid: None,
             },
         ];
         spec.devices.net = None;

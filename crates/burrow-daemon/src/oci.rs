@@ -254,6 +254,13 @@ pub struct ImageEnvironment {
     /// template built from an image. Windows and macOS are always disks.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// "kernel", "firmware" or "macos": how its sandboxes boot. Empty is the
+    /// OS's own (see [`burrow_vmm::Guest::from_record`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub boot: String,
+    /// The PARTUUID of the root partition a disk booted on a kernel mounts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub root_partuuid: String,
     /// The kernel the template was built with: the node's name for it, and
     /// the digest of the `vmlinux` beside the image. Empty for a guest booted
     /// from firmware or installed whole.
@@ -434,11 +441,11 @@ impl ImageEnvironment {
     /// The hypervisor and guest this template's sandboxes run as.
     #[allow(clippy::result_large_err)]
     pub fn machine(&self) -> Result<(burrow_vmm::Hypervisor, burrow_vmm::Guest), tonic::Status> {
-        let guest_os =
-            burrow_vmm::Guest::from_record(&self.guest_os, &self.kind).ok_or_else(|| {
+        let guest_os = burrow_vmm::Guest::from_record(&self.guest_os, &self.kind, &self.boot)
+            .ok_or_else(|| {
                 tonic::Status::failed_precondition(format!(
-                    "unknown guest {:?} from a {:?} template",
-                    self.guest_os, self.kind
+                    "unknown guest {:?} from a {:?} template booted by {:?}",
+                    self.guest_os, self.kind, self.boot
                 ))
             })?;
         let hypervisor = match self.hypervisor.as_str() {
@@ -1066,6 +1073,8 @@ pub async fn pull(
             hypervisor: String::new(),
             guest_os: String::new(),
             kind: String::new(),
+            boot: String::new(),
+            root_partuuid: String::new(),
             kernel: String::new(),
             kernel_digest: String::new(),
             tpm: false,

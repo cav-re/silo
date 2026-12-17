@@ -46,6 +46,10 @@ pub struct Drive {
     pub drive_id: String,
     pub path_on_host: String,
     pub is_root_device: bool,
+    /// Firecracker appends `root=` for a root device to the command line:
+    /// `PARTUUID=` this partition, else the whole drive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partuuid: Option<String>,
     pub is_read_only: bool,
     /// Always sent. Firecracker's default, `Unsafe`, tells the guest the disk
     /// has no write cache, so the guest never sends a flush and its `fsync`
@@ -70,6 +74,7 @@ impl Drive {
             drive_id: spec.id.clone(),
             path_on_host: spec.path.clone(),
             is_root_device: spec.is_root,
+            partuuid: spec.is_root.then(|| spec.partuuid.clone()).flatten(),
             is_read_only: spec.is_read_only,
             cache_type: CacheType::Writeback,
             io_engine,
@@ -371,6 +376,7 @@ mod tests {
             path: "volume0.ext4".into(),
             is_root: false,
             is_read_only: false,
+            partuuid: None,
         };
         let read_only_volume = crate::DriveSpec {
             is_read_only: true,
@@ -394,7 +400,27 @@ mod tests {
             assert_eq!(body["path_on_host"], spec.path.as_str());
             assert_eq!(body["is_read_only"], spec.is_read_only);
             assert_eq!(body["is_root_device"], spec.is_root);
+            assert_eq!(body.get("partuuid"), None);
         }
+    }
+
+    /// A root on a partition has Firecracker name that partition in the
+    /// `root=` it appends, so it agrees with the command line's own.
+    #[test]
+    fn a_partition_root_names_its_partuuid() {
+        let partuuid = "0b8b2f37-2b0f-4f43-9d51-6a4b0f1e2c3d";
+        let root = crate::DriveSpec {
+            partuuid: Some(partuuid.into()),
+            ..crate::DriveSpec::root_rw("root.ext4")
+        };
+        let body = serde_json::to_value(Drive::from_spec(
+            &root,
+            super::super::IoEngine::Sync,
+            &Default::default(),
+        ))
+        .unwrap();
+        assert_eq!(body["partuuid"], partuuid);
+        assert_eq!(body["is_root_device"], true);
     }
 
     fn limited() -> burrow_common::bandwidth::Bandwidth {

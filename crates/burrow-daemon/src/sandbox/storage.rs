@@ -914,6 +914,7 @@ pub(crate) async fn attach_volumes(
             path: volume_image(index),
             is_root: false,
             is_read_only: mount.is_read_only,
+            partuuid: None,
         };
         vm.attach_drive(&drive)
             .await

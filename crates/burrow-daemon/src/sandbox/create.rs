@@ -138,8 +138,12 @@ impl SandboxManager {
     /// trust the inspection root: curl and OpenSSL tools there verify the
     /// proxy, while URLSession, Safari, Swift and Go reject it.
     fn warn_if_root_untrusted(&self, record: &common::Sandbox) {
-        let is_machine = burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind)
-            .is_some_and(|guest| guest.os().is_machine());
+        let is_machine = burrow_vmm::Guest::from_record(
+            &record.guest_os,
+            &record.template_kind,
+            &record.template_boot,
+        )
+        .is_some_and(|guest| guest.os().is_machine());
         if !is_machine || record.inspection_root_fingerprint.is_empty() {
             return;
         }
@@ -518,6 +522,7 @@ impl SandboxManager {
                     workdir: &workdir,
                     hypervisor,
                     guest_os,
+                    root_partuuid: &environment.root_partuuid,
                     lease: &lease,
                     tap: &tap_name,
                 },
@@ -976,7 +981,7 @@ impl SandboxManager {
                 &lease,
                 &[],
                 hypervisor.capabilities().is_tap_networked,
-                from_warm || guest_os.profile().boots_firmware,
+                from_warm || guest_os.profile().is_network_in_handshake,
             ),
             self.inspection_ca_for(&policy),
             self.trust_bundles_for(&template, &policy).await,
@@ -1124,6 +1129,7 @@ impl SandboxManager {
             hypervisor: hypervisor.to_string(),
             guest_os: guest_os.as_str().to_string(),
             template_kind: guest_os.kind().as_str().to_string(),
+            template_boot: guest_os.boot().as_str().to_string(),
             inspection_root_fingerprint: inspection_root,
             kernel,
             is_tpm: environment.tpm,

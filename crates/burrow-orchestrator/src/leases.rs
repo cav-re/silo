@@ -755,12 +755,14 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        for (name, digest, hypervisor) in [("linux", LINUX, "firecracker"), ("macos", MACOS, "vz")]
-        {
+        for (name, digest, hypervisor, os) in [
+            ("linux", LINUX, "firecracker", "linux"),
+            ("macos", MACOS, "vz", "macos"),
+        ] {
             let manifest = serde_json::json!({
                 "version": 1,
                 "rootfs": {"file": "rootfs.ext4", "digest": digest, "bytes": 1},
-                "config": {"hypervisor": hypervisor},
+                "config": {"hypervisor": hypervisor, "guest_os": os},
             });
             store
                 .put_ready_build(&burrow_store::BuildRow {
@@ -1149,6 +1151,7 @@ mod tests {
                 name: "windows".into(),
                 from_disk: "win.raw".into(),
                 node_id: "win".into(),
+                guest_os: "windows".into(),
                 hypervisor: "cloud-hypervisor".into(),
                 node_labels: [("role".to_string(), "build".to_string())].into(),
                 ..Default::default()
@@ -1161,6 +1164,48 @@ mod tests {
             refused.message().contains("role=build"),
             "{}",
             refused.message()
+        );
+    }
+
+    /// A disk is imported only under a hypervisor offering its boot method:
+    /// firmware boot is refused under Firecracker before any node is asked.
+    #[tokio::test]
+    async fn a_disk_import_is_refused_where_its_boot_method_is_not_offered() {
+        let api = fleet(&[("fc", &["firecracker"], plain())]).await;
+        let import = |boot: &str, os: &str| api::BuildTemplateRequest {
+            name: "bookworm".into(),
+            from_disk: "bookworm.raw".into(),
+            node_id: "fc".into(),
+            guest_os: os.into(),
+            boot: boot.into(),
+            hypervisor: "firecracker".into(),
+            ..Default::default()
+        };
+        let refused = api
+            .build_template(Request::new(import("firmware", "linux")))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refused.message().contains("firmware"),
+            "{}",
+            refused.message()
+        );
+        let refused = api
+            .build_template(Request::new(import("kernel", "windows")))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert!(super::super::require_disk_boot(&import("", "linux")).is_ok());
+        assert_eq!(
+            super::super::build_placement(&api::BuildTemplateRequest {
+                hypervisor: String::new(),
+                ..import("firmware", "linux")
+            })
+            .hypervisor,
+            "cloud-hypervisor"
         );
     }
 

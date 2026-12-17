@@ -50,9 +50,23 @@ def test_a_linux_disk_import_can_install_the_agent():
         "noble",
     )
     request = recorder.requests[0]
-    assert (request.guest_os, request.is_agent_installed) == ("linux", True)
-    info = to_template_info(api_pb2.TemplateInfo(name="noble", guest_os="linux", kind="disk"))
-    assert (info.guest_os, info.kind) == ("linux", "disk")
+    assert (request.guest_os, request.is_agent_installed, request.boot) == ("linux", True, "")
+    info = to_template_info(
+        api_pb2.TemplateInfo(name="noble", guest_os="linux", kind="disk", boot="kernel")
+    )
+    assert (info.guest_os, info.kind, info.boot) == ("linux", "disk", "kernel")
+
+
+def test_a_linux_disk_import_names_its_boot_method():
+    recorder = Recorder()
+    build_template(
+        recorder,
+        TemplateBuilder().from_disk("noble.raw", "node_a", guest_os="linux", boot="firmware"),
+        "noble",
+        hypervisor="cloud-hypervisor",
+    )
+    request = recorder.requests[0]
+    assert (request.boot, request.hypervisor) == ("firmware", "cloud-hypervisor")
 
 
 def test_a_disk_import_asks_for_a_display_and_a_sandbox_reports_it():

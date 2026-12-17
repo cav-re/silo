@@ -40,8 +40,12 @@ impl NodeApi {
     async fn require_windows(&self, id: &str) -> Result<(), Status> {
         let sandbox = self.sandboxes.get(id).await?;
         let record = sandbox.record();
-        if !burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind)
-            .is_some_and(|guest| guest.os().sets_up_remote_desktop())
+        if !burrow_vmm::Guest::from_record(
+            &record.guest_os,
+            &record.template_kind,
+            &record.template_boot,
+        )
+        .is_some_and(|guest| guest.os().sets_up_remote_desktop())
         {
             return Err(Status::invalid_argument(
                 "remote desktop and activation are for windows guests",

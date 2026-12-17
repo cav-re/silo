@@ -1,7 +1,9 @@
 //! What each backend can do, and the files its snapshots are made of.
 
 use crate::error::{Error, Result};
-use crate::{Guest, Hypervisor, MachineSpec, RestoreSpec, cloud_hypervisor, firecracker};
+use crate::{
+    BootMethod, Guest, GuestOs, Hypervisor, MachineSpec, RestoreSpec, cloud_hypervisor, firecracker,
+};
 
 /// The framework's save file, device state and memory in one: both halves of
 /// the vz backend's [`Layout`]. Named here so every build knows the layout
@@ -43,7 +45,8 @@ impl HypervisorExt for Hypervisor {
                 is_lazy_memory_supported: true,
                 is_drive_hotplug_supported: true,
                 is_jailable: true,
-                guests: &[Guest::LINUX],
+                oses: &[GuestOs::Linux],
+                boots: Hypervisor::Firecracker.boots(),
                 is_warm_pool_supported: true,
                 is_standby_supported: true,
                 is_tap_networked: true,
@@ -74,11 +77,12 @@ impl HypervisorExt for Hypervisor {
                 is_jailable: true,
                 // Windows on arm64 needs a vPMU, which KVM on the hosts tried
                 // could not give it.
-                guests: if cfg!(target_arch = "x86_64") {
-                    &[Guest::LINUX, Guest::LINUX_DISK, Guest::WINDOWS]
+                oses: if cfg!(target_arch = "x86_64") {
+                    &[GuestOs::Linux, GuestOs::Windows]
                 } else {
-                    &[Guest::LINUX, Guest::LINUX_DISK]
+                    &[GuestOs::Linux]
                 },
+                boots: Hypervisor::CloudHypervisor.boots(),
                 is_warm_pool_supported: true,
                 is_standby_supported: true,
                 is_tap_networked: true,
@@ -108,7 +112,8 @@ impl HypervisorExt for Hypervisor {
                 is_lazy_memory_supported: false,
                 is_drive_hotplug_supported: false,
                 is_jailable: false,
-                guests: &[Guest::MACOS],
+                oses: &[GuestOs::MacOs],
+                boots: Hypervisor::Vz.boots(),
                 // A restore takes longer than a cold boot, and a saved state
                 // restores into only one running machine at a time.
                 is_warm_pool_supported: false,
@@ -178,8 +183,10 @@ pub struct Capabilities {
     /// builds for it. A backend without it keeps its files in the ordinary
     /// sandbox directory and runs as the daemon does.
     pub is_jailable: bool,
-    /// Guests it can boot.
-    pub guests: &'static [Guest],
+    /// Operating systems it can run.
+    pub oses: &'static [GuestOs],
+    /// How it can boot them ([`Hypervisor::boots`]).
+    pub boots: &'static [BootMethod],
     /// Restoring a template's warm snapshot beats booting it, and one
     /// snapshot can be restored into many sandboxes at once.
     pub is_warm_pool_supported: bool,
@@ -248,8 +255,9 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    /// It runs `guest`'s OS and offers its boot method.
     pub fn runs(&self, guest: Guest) -> bool {
-        self.guests.contains(&guest)
+        self.oses.contains(&guest.os()) && self.boots.contains(&guest.boot())
     }
 
     /// Refuses a machine, or a restore of one, this backend cannot run.
@@ -353,7 +361,26 @@ mod tests {
         }
         assert_eq!(Hypervisor::from_record(""), None);
         assert_eq!(Hypervisor::from_record("kvmtool"), None);
-        assert_eq!(Guest::from_record("", ""), Some(Guest::LINUX));
+        assert_eq!(Guest::from_record("", "", ""), Some(Guest::LINUX));
+    }
+
+    /// A Linux disk on a kernel runs under both Linux backends alike, and one
+    /// on firmware only where firmware boot is offered.
+    #[test]
+    fn a_backend_runs_a_guest_whose_boot_method_it_offers() {
+        let (fc, ch, vz) = (
+            Hypervisor::Firecracker.capabilities(),
+            Hypervisor::CloudHypervisor.capabilities(),
+            Hypervisor::Vz.capabilities(),
+        );
+        for guest in [Guest::LINUX, Guest::LINUX_DISK] {
+            assert!(fc.runs(guest) && ch.runs(guest) && !vz.runs(guest));
+        }
+        assert!(!fc.runs(Guest::LINUX_DISK_FIRMWARE));
+        assert!(ch.runs(Guest::LINUX_DISK_FIRMWARE));
+        assert!(!fc.runs(Guest::WINDOWS));
+        assert_eq!(ch.runs(Guest::WINDOWS), cfg!(target_arch = "x86_64"));
+        assert!(vz.runs(Guest::MACOS) && !fc.runs(Guest::MACOS) && !ch.runs(Guest::MACOS));
     }
 
     /// A Windows template has no Firecracker to fall back on, and a Linux one

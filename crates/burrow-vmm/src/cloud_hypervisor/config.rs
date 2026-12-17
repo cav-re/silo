@@ -9,7 +9,7 @@ use burrow_common::hypervisor::VcpuResize;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
-use crate::{Boot, GUEST_CID, Guest, GuestOs, Hypervisor, MachineSpec, TemplateKind, VSOCK_UDS};
+use crate::{Boot, BootMethod, GUEST_CID, Guest, GuestOs, Hypervisor, MachineSpec, VSOCK_UDS};
 
 use super::{CONSOLE_PIPE, CloudHypervisorConfig};
 
@@ -201,49 +201,42 @@ pub(crate) fn vm_config(
     arch: &str,
 ) -> Result<Value> {
     let (mut serial, mut console, console_arg) = console(arch)?;
-    let payload = match spec.guest.os() {
-        GuestOs::Linux => match (&spec.boot, spec.guest.kind()) {
-            (Boot::Kernel { kernel, cmdline }, TemplateKind::Image) => json!({
-                "kernel": kernel,
-                "cmdline": match spec.cpu.boot_arg() {
-                    Some(arg) => format!("{cmdline} {arg}{console_arg}"),
-                    None => format!("{cmdline}{console_arg}"),
-                },
-            }),
-            (Boot::Firmware { .. }, TemplateKind::Image) => {
-                json!({ "firmware": firmware(&spec.boot, config) })
-            }
-            // A disk's own kernel takes its console from the firmware's UART.
-            (Boot::Kernel { .. } | Boot::Firmware { .. }, TemplateKind::Disk) => {
-                serial = json!({ "mode": "File", "file": CONSOLE_PIPE });
-                console = json!({ "mode": "Off" });
-                json!({ "firmware": firmware(&spec.boot, config) })
-            }
-            #[cfg(target_os = "macos")]
-            (Boot::MacOs(_), TemplateKind::Image | TemplateKind::Disk) => {
-                return Err(boots_macos());
-            }
-        },
-        // UEFI firmware boots Windows from the first disk. The firmware,
-        // bootmgr and EMS all write to the UART (a PL011 on aarch64), and
+    let payload = match (spec.guest.boot(), &spec.boot) {
+        (BootMethod::Kernel, Boot::Kernel { kernel, cmdline }) => json!({
+            "kernel": kernel,
+            "cmdline": match spec.cpu.boot_arg() {
+                Some(arg) => format!("{cmdline} {arg}{console_arg}"),
+                None => format!("{cmdline}{console_arg}"),
+            },
+        }),
+        (BootMethod::Kernel, Boot::Firmware { .. }) => {
+            return Err(Error::Unsupported {
+                hypervisor: Hypervisor::CloudHypervisor,
+                what: "boot a kernel guest from firmware",
+            });
+        }
+        // UEFI firmware boots the first disk. The firmware, its bootloaders
+        // and Windows' EMS all write to the UART (a PL011 on aarch64), and
         // Windows has no virtio-console driver.
-        GuestOs::Windows => match &spec.boot {
-            Boot::Kernel { .. } | Boot::Firmware { .. } => {
-                let (min_vcpus, min_mem_mib) = GuestOs::Windows.min_machine();
-                if spec.cpu.vcpus < min_vcpus || spec.memory.mib < min_mem_mib {
-                    return Err(Error::Unsupported {
-                        hypervisor: Hypervisor::CloudHypervisor,
-                        what: "boot windows with fewer than 2 vcpus or 4096 MiB",
-                    });
-                }
-                serial = json!({ "mode": "File", "file": CONSOLE_PIPE });
-                console = json!({ "mode": "Off" });
-                json!({ "firmware": firmware(&spec.boot, config) })
+        (BootMethod::Firmware, Boot::Kernel { .. } | Boot::Firmware { .. }) => {
+            let (min_vcpus, min_mem_mib) = spec.guest.os().min_machine();
+            if spec.cpu.vcpus < min_vcpus || spec.memory.mib < min_mem_mib {
+                return Err(Error::Unsupported {
+                    hypervisor: Hypervisor::CloudHypervisor,
+                    what: "boot windows with fewer than 2 vcpus or 4096 MiB",
+                });
             }
-            #[cfg(target_os = "macos")]
-            Boot::MacOs(_) => return Err(boots_macos()),
-        },
-        GuestOs::MacOs => return Err(boots_macos()),
+            serial = json!({ "mode": "File", "file": CONSOLE_PIPE });
+            console = json!({ "mode": "Off" });
+            json!({ "firmware": firmware(&spec.boot, config) })
+        }
+        #[cfg(target_os = "macos")]
+        (BootMethod::Kernel | BootMethod::Firmware | BootMethod::MacOs, Boot::MacOs(_)) => {
+            return Err(boots_macos());
+        }
+        (BootMethod::MacOs, Boot::Kernel { .. } | Boot::Firmware { .. }) => {
+            return Err(boots_macos());
+        }
     };
     let disks: Vec<Value> = spec
         .devices
@@ -496,6 +489,7 @@ mod tests {
                 path: "volume0.ext4".into(),
                 is_root: false,
                 is_read_only: true,
+                partuuid: None,
             },
         ];
         spec.devices.net = Some(NetSpec {
@@ -662,12 +656,13 @@ mod tests {
         assert_eq!(x86["console"]["mode"], "Off");
     }
 
-    /// A Linux disk boots the firmware, not a kernel, whatever boot it is
-    /// given, and its own kernel's console is the UART the firmware uses.
+    /// A Linux disk on the firmware boot method boots the firmware, whatever
+    /// boot it is given, and its own kernel's console is the UART the
+    /// firmware uses.
     #[test]
-    fn a_linux_disk_boots_firmware_on_the_uart() {
+    fn a_firmware_linux_disk_boots_firmware_on_the_uart() {
         let mut disk = spec();
-        disk.guest = Guest::LINUX_DISK;
+        disk.guest = Guest::LINUX_DISK_FIRMWARE;
         disk.cpu.vcpus = 2;
         let vm = vm_config(&disk, &config(), "aarch64").unwrap();
         assert_eq!(vm["payload"], json!({ "firmware": DEFAULT_FIRMWARE }));
@@ -688,6 +683,21 @@ mod tests {
         let x86 = vm_config(&disk, &config(), "x86_64").unwrap();
         assert_eq!(x86["cpus"], json!({ "boot_vcpus": 2, "max_vcpus": 8 }));
         assert_eq!(x86["memory"]["hotplug_method"], "VirtioMem");
+    }
+
+    /// A Linux disk on the kernel boot method boots the kernel it is given
+    /// on the console an image's guest has, and is never given firmware.
+    #[test]
+    fn a_kernel_linux_disk_boots_its_kernel_like_an_image() {
+        let mut disk = spec();
+        disk.guest = Guest::LINUX_DISK;
+        let image = vm_config(&spec(), &config(), "aarch64").unwrap();
+        let vm = vm_config(&disk, &config(), "aarch64").unwrap();
+        assert_eq!(vm["payload"], image["payload"]);
+        assert_eq!(vm["console"], image["console"]);
+        assert_eq!(vm["serial"], image["serial"]);
+        disk.boot = Boot::Firmware { firmware: None };
+        assert!(vm_config(&disk, &config(), "aarch64").is_err());
     }
 
     #[test]
@@ -770,6 +780,7 @@ mod tests {
     #[test]
     fn a_named_firmware_replaces_the_nodes() {
         let mut uefi = spec();
+        uefi.guest = Guest::LINUX_DISK_FIRMWARE;
         uefi.boot = Boot::Firmware {
             firmware: Some("/opt/OVMF.fd".into()),
         };

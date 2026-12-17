@@ -3502,12 +3502,14 @@ async fn a_suspend_syncs_state_memory_and_writable_disks_then_the_directory() {
             path: volume_image(0),
             is_root: false,
             is_read_only: false,
+            partuuid: None,
         },
         DriveSpec {
             id: "volume1".into(),
             path: volume_image(1),
             is_root: false,
             is_read_only: true,
+            partuuid: None,
         },
     ];
     let diff = Layout::diff(1);

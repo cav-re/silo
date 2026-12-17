@@ -449,11 +449,12 @@ async fn scan(data_dir: &Path) -> Vec<(api::TemplateInfo, bool)> {
         // Listed even when this build cannot read what it runs on, so an
         // operator can see it and delete it; the names it recorded are shown
         // as they are.
-        let (hypervisor, guest_os, kind, is_bootable) = match environment.machine() {
+        let (hypervisor, guest_os, kind, boot, is_bootable) = match environment.machine() {
             Ok((hypervisor, guest_os)) => (
                 hypervisor.to_string(),
                 guest_os.as_str().to_string(),
                 guest_os.kind().as_str().to_string(),
+                guest_os.boot().as_str().to_string(),
                 true,
             ),
             Err(err) => {
@@ -466,6 +467,7 @@ async fn scan(data_dir: &Path) -> Vec<(api::TemplateInfo, bool)> {
                     format!("unknown ({})", environment.hypervisor),
                     environment.guest_os.clone(),
                     environment.kind.clone(),
+                    environment.boot.clone(),
                     false,
                 )
             }
@@ -485,6 +487,7 @@ async fn scan(data_dir: &Path) -> Vec<(api::TemplateInfo, bool)> {
             is_host_cpu: environment.host_cpu,
             guest_os,
             kind,
+            boot,
             hypervisor,
             kernel,
             status: burrow_store::READY.to_string(),
@@ -604,14 +607,15 @@ impl Built {
 /// Importing an installed operating system's disk as a `disk` build.
 ///
 /// A Windows disk is one installed as [`crate::winbuild`] installs it: a GPT
-/// disk with the system partition last and the agent installed as a service.
-/// A Linux disk is a UEFI GPT image, such as a distribution's cloud image,
-/// whose agent runs as a systemd service, installed by the import where
-/// asked. The node takes the disk from its `imports` directory, never from an
-/// arbitrary path, clones it as the build's image (a reflink where the
-/// filesystem has them) and records the image config every sandbox of the
-/// build boots with.
-/// The disk is left where it was.
+/// disk with the system partition last and the agent installed as a service,
+/// booted by firmware. A Linux disk is a GPT image, such as a distribution's
+/// cloud image, whose agent runs as a systemd service, installed by the
+/// import where asked. It boots the node's kernel on its root partition, the
+/// largest ext4 partition, whose PARTUUID the import records, or by firmware
+/// its own bootloader and kernel. The node takes the disk from its `imports`
+/// directory, never from an arbitrary path, clones it as the build's image (a
+/// reflink where the filesystem has them) and records the image config every
+/// sandbox of the build boots with. The disk is left where it was.
 pub mod from_disk {
     use std::path::Path;
 
@@ -646,9 +650,9 @@ pub mod from_disk {
                 request.from_disk
             )));
         }
-        let (guest_os, cmd) = match request.guest_os.as_str() {
-            "linux" => (burrow_vmm::Guest::LINUX_DISK, "/bin/sh"),
-            "windows" => (burrow_vmm::Guest::WINDOWS, "cmd.exe"),
+        let (os, cmd) = match request.guest_os.as_str() {
+            "linux" => (burrow_vmm::GuestOs::Linux, "/bin/sh"),
+            "windows" => (burrow_vmm::GuestOs::Windows, "cmd.exe"),
             os => {
                 return Err(Status::invalid_argument(format!(
                     "a disk import names the OS on the disk as guest_os \"linux\" or \
@@ -656,6 +660,28 @@ pub mod from_disk {
                 )));
             }
         };
+        let guest_os = burrow_vmm::Guest::from_record(
+            os.as_str(),
+            burrow_vmm::TemplateKind::Disk.as_str(),
+            &request.boot,
+        )
+        .ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "a {os} disk does not boot by {:?}; a Linux disk boots by \"kernel\" or \
+                 \"firmware\", and a Windows disk by \"firmware\"",
+                request.boot
+            ))
+        })?;
+        let takes_kernel = match guest_os.boot() {
+            burrow_vmm::BootMethod::Kernel => true,
+            burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::MacOs => false,
+        };
+        if !request.kernel.is_empty() && !takes_kernel {
+            return Err(Status::invalid_argument(
+                "a disk booted by firmware boots its own kernel; kernel is taken only with \
+                 the kernel boot method",
+            ));
+        }
         let installs_agent = match guest_os.os() {
             burrow_vmm::GuestOs::Linux => true,
             burrow_vmm::GuestOs::Windows | burrow_vmm::GuestOs::MacOs => false,
@@ -682,6 +708,7 @@ pub mod from_disk {
             hypervisor: hypervisor.to_string(),
             guest_os: guest_os.as_str().to_string(),
             kind: guest_os.kind().as_str().to_string(),
+            boot: guest_os.boot().as_str().to_string(),
             tpm: request.is_tpm,
             display: request
                 .display
@@ -694,8 +721,9 @@ pub mod from_disk {
         let (hypervisor, guest_os) = environment.machine()?;
         if !hypervisor.capabilities().runs(guest_os) {
             return Err(Status::failed_precondition(format!(
-                "{hypervisor} on this node cannot run {guest_os} {} templates",
-                guest_os.kind()
+                "{hypervisor} on this node cannot run {guest_os} {} templates booted by {}",
+                guest_os.kind(),
+                guest_os.boot()
             )));
         }
         if environment.display.is_some() && !hypervisor.capabilities().is_display_supported {
@@ -715,22 +743,31 @@ pub mod from_disk {
         agent: &Path,
         tx: &LogTx,
     ) -> Result<Built, Status> {
-        let hypervisor = super::chosen_hypervisor(
-            manager,
-            &request.hypervisor,
-            burrow_vmm::Hypervisor::CloudHypervisor.as_str(),
-        )?;
+        let environment = plan(request, "")?;
+        let (default, guest_os) = environment.machine()?;
+        let hypervisor = super::chosen_hypervisor(manager, &request.hypervisor, default.as_str())?;
         let environment = plan(request, &hypervisor)?;
+        let kernel = match guest_os.boot() {
+            burrow_vmm::BootMethod::Kernel => Some(super::chosen_kernel(
+                manager,
+                &hypervisor,
+                &request.kernel,
+                environment.display.is_some(),
+            )?),
+            burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::MacOs => None,
+        };
         let agent = request.is_agent_installed.then_some(agent);
-        stage(data_dir, request, &environment, agent, tx).await
+        stage(data_dir, request, &environment, kernel.as_ref(), agent, tx).await
     }
 
     /// Clones `request.from_disk`, installs `agent` in it if given, and
-    /// publishes it with `environment`.
+    /// publishes it with `environment`, booting `kernel` on its root
+    /// partition where given.
     async fn stage(
         data_dir: &Path,
         request: &api::BuildTemplateRequest,
         environment: &crate::oci::ImageEnvironment,
+        kernel: Option<&super::KernelSource>,
         agent: Option<&Path>,
         tx: &LogTx,
     ) -> Result<Built, Status> {
@@ -769,7 +806,23 @@ pub mod from_disk {
                 crate::diskagent::install(&image, agent, &scratch).await?;
                 let _ = tokio::fs::remove_dir_all(&scratch).await;
             }
-            let manifest = super::manifest_for(&staging, environment, String::new()).await?;
+            let environment = match kernel {
+                Some(kernel) => {
+                    let root = crate::diskagent::root_partition(&image).await?;
+                    let _ = tx.try_send(event(api::build_log::Event::Step(format!(
+                        "booting kernel {} on partition {}",
+                        kernel.name, root.partuuid
+                    ))));
+                    crate::oci::ImageEnvironment {
+                        kernel: kernel.name.clone(),
+                        kernel_digest: super::link_kernel(&staging, kernel).await?,
+                        root_partuuid: root.partuuid,
+                        ..environment.clone()
+                    }
+                }
+                None => environment.clone(),
+            };
+            let manifest = super::manifest_for(&staging, &environment, String::new()).await?;
             let key = super::publish(data_dir, &staging, &manifest).await?;
             Ok::<_, Status>((key, manifest))
         }
@@ -816,8 +869,12 @@ pub mod from_disk {
             };
             let environment = plan(&linux, "cloud-hypervisor").unwrap();
             assert_eq!(
-                (environment.guest_os.as_str(), environment.kind.as_str()),
-                ("linux", "disk")
+                (
+                    environment.guest_os.as_str(),
+                    environment.kind.as_str(),
+                    environment.boot.as_str()
+                ),
+                ("linux", "disk", "kernel")
             );
             assert_eq!(
                 environment.machine().unwrap(),
@@ -827,8 +884,56 @@ pub mod from_disk {
                 )
             );
             assert_eq!(
-                plan(&linux, "firecracker").unwrap_err().code(),
+                plan(&linux, "").unwrap().machine().unwrap(),
+                (
+                    burrow_vmm::Hypervisor::Firecracker,
+                    burrow_vmm::Guest::LINUX_DISK
+                )
+            );
+            let firmware = api::BuildTemplateRequest {
+                boot: "firmware".into(),
+                ..linux.clone()
+            };
+            assert_eq!(
+                plan(&firmware, "").unwrap().machine().unwrap(),
+                (
+                    burrow_vmm::Hypervisor::CloudHypervisor,
+                    burrow_vmm::Guest::LINUX_DISK_FIRMWARE
+                )
+            );
+            assert_eq!(
+                plan(&firmware, "firecracker").unwrap_err().code(),
                 tonic::Code::FailedPrecondition
+            );
+            let firmware_kernel = api::BuildTemplateRequest {
+                kernel: "burrow-linux".into(),
+                ..firmware.clone()
+            };
+            assert_eq!(
+                plan(&firmware_kernel, "cloud-hypervisor")
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+            for boot in ["bios", "macos"] {
+                let unknown = api::BuildTemplateRequest {
+                    boot: boot.into(),
+                    ..linux.clone()
+                };
+                assert_eq!(
+                    plan(&unknown, "").unwrap_err().code(),
+                    tonic::Code::InvalidArgument
+                );
+            }
+            let windows_on_a_kernel = api::BuildTemplateRequest {
+                boot: "kernel".into(),
+                ..request("win.raw")
+            };
+            assert_eq!(
+                plan(&windows_on_a_kernel, "cloud-hypervisor")
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::InvalidArgument
             );
             let unnamed = api::BuildTemplateRequest {
                 guest_os: String::new(),
@@ -940,7 +1045,7 @@ pub mod from_disk {
                 ..Default::default()
             };
             let (tx, _rx) = tokio::sync::mpsc::channel(8);
-            let built = stage(&a, &request("win.raw"), &environment, None, &tx)
+            let built = stage(&a, &request("win.raw"), &environment, None, None, &tx)
                 .await
                 .unwrap();
             let (store, _, objects) = crate::objstore::fake::controlled().await;

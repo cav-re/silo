@@ -104,6 +104,12 @@ export interface TemplateInfo {
    * the agent as init. `disk`: a whole operating system on its own disk.
    */
   kind: string;
+  /**
+   * How its sandboxes boot, the same under every hypervisor: `kernel`, the
+   * node's kernel; `firmware`, UEFI firmware starting the disk's own
+   * bootloader and kernel; `macos`, the macOS boot loader.
+   */
+  boot: string;
   /** The hypervisor every sandbox from this template runs under. */
   hypervisor: string;
   /**
@@ -178,6 +184,7 @@ export class TemplateBuilder {
   private diskNode = "";
   private diskOs = "";
   private installAgent = false;
+  private boot = "";
   private windows: WindowsBuild | undefined;
   private tpm = false;
   private display: DisplayResolution | undefined;
@@ -200,15 +207,20 @@ export class TemplateBuilder {
   }
 
   /**
-   * Imports an installed operating system's disk as a Cloud Hypervisor `disk`
-   * template, booted by UEFI firmware: `disk` is the file name of a raw GPT
-   * disk image in the imports directory under `node`'s data directory, and
-   * `guestOs` is `"linux"` or `"windows"`. `installAgent` installs the node's
-   * agent as a systemd service in a Linux disk's root filesystem; without it
-   * the image must already run the agent. `tpm` gives each sandbox a TPM 2.0
-   * of its own, as Windows 11 expects. `display` gives each sandbox a display
-   * of that resolution, with a keyboard and a tablet. The template takes no
-   * steps, and its build is distributed to other nodes like any other.
+   * Imports an installed operating system's disk as a `disk` template: `disk`
+   * is the file name of a raw GPT disk image in the imports directory under
+   * `node`'s data directory, and `guestOs` is `"linux"` or `"windows"`.
+   * `installAgent` installs the node's agent as a systemd service in a Linux
+   * disk's root filesystem; without it the image must already run the agent.
+   * `boot` is how the template boots, the same under every hypervisor:
+   * `"kernel"`, the default for Linux, boots the node's kernel (the build's
+   * `kernel`) on the disk's root partition with the image's own init;
+   * `"firmware"` boots UEFI firmware, which starts the disk's own bootloader
+   * and kernel, needs Cloud Hypervisor, and is the only boot method for
+   * Windows. `tpm` gives each sandbox a TPM 2.0 of its own, as Windows 11
+   * expects. `display` gives each sandbox a display of that resolution, with
+   * a keyboard and a tablet. The template takes no steps, and its build is
+   * distributed to other nodes like any other.
    */
   fromDisk(
     disk: string,
@@ -216,6 +228,7 @@ export class TemplateBuilder {
     options: {
       guestOs: "linux" | "windows";
       installAgent?: boolean;
+      boot?: "kernel" | "firmware";
       tpm?: boolean;
       display?: DisplayResolution;
     },
@@ -224,6 +237,7 @@ export class TemplateBuilder {
     this.diskNode = node;
     this.diskOs = options.guestOs;
     this.installAgent = options.installAgent ?? false;
+    this.boot = options.boot ?? "";
     this.tpm = options.tpm ?? false;
     this.display = options.display;
     this.image = "";
@@ -405,6 +419,7 @@ export class TemplateBuilder {
       windows: this.windows,
       guestOs: this.diskOs,
       isAgentInstalled: this.installAgent,
+      boot: this.boot,
       isTpm: this.tpm,
       display: this.display,
       steps: this.steps,
@@ -453,6 +468,7 @@ export function toTemplateInfo(raw: any): TemplateInfo {
     systemd: Boolean(raw.isSystemd),
     guestOs: raw.guestOs ?? "",
     kind: raw.kind ?? "",
+    boot: raw.boot ?? "",
     hypervisor: raw.hypervisor ?? "",
     kernel: toKernelInfo(raw.kernel),
     tag: raw.tag ?? "",

@@ -238,8 +238,12 @@ impl SandboxManager {
             None
         };
         let record = sandbox.record();
-        let guest_os = burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind)
-            .unwrap_or_default();
+        let guest_os = burrow_vmm::Guest::from_record(
+            &record.guest_os,
+            &record.template_kind,
+            &record.template_boot,
+        )
+        .unwrap_or_default();
         let _slot = self.hold_slot(id, &sandbox.hypervisor.to_string()).await?;
         // Sent again, so a guest given another root before this node's
         // changed has the one its leaves now chain to. A guest that already
@@ -485,8 +489,12 @@ impl SandboxManager {
         } else {
             None
         };
-        let guest_os = burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind)
-            .unwrap_or_default();
+        let guest_os = burrow_vmm::Guest::from_record(
+            &record.guest_os,
+            &record.template_kind,
+            &record.template_boot,
+        )
+        .unwrap_or_default();
         let _slot = self.hold_slot(id, &sandbox.hypervisor.to_string()).await?;
         match (&take, &named) {
             (KernelTake::Build, _) => self.take_template_kernel(&sandbox).await?,
@@ -557,6 +565,7 @@ impl SandboxManager {
                 workdir: &sandbox.workdir,
                 hypervisor: sandbox.hypervisor,
                 guest_os,
+                root_partuuid: &environment.root_partuuid,
                 lease: &sandbox.lease,
                 tap: &sandbox.tap,
             },
@@ -584,7 +593,7 @@ impl SandboxManager {
                 &sandbox.lease,
                 &sandbox.record().public_ips,
                 sandbox.hypervisor.capabilities().is_tap_networked,
-                guest_os.profile().boots_firmware,
+                guest_os.profile().is_network_in_handshake,
             ),
             self.inspection_ca_for(&policy),
             self.trust_bundles_in(&environment, &policy),

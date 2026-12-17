@@ -176,6 +176,8 @@ impl KitTemplate {
             hypervisor: String::new(),
             guest_os: String::new(),
             kind: String::new(),
+            boot: String::new(),
+            root_partuuid: String::new(),
             kernel: String::new(),
             kernel_digest: String::new(),
             tpm: false,

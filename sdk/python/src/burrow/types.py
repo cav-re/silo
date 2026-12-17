@@ -895,6 +895,10 @@ class TemplateInfo:
     # "image": built from a container image, booted on the node's kernel with
     # the agent as init. "disk": a whole operating system on its own disk.
     kind: str = ""
+    # How its sandboxes boot, the same under every hypervisor: "kernel", the
+    # node's kernel; "firmware", UEFI firmware starting the disk's own
+    # bootloader and kernel; "macos", the macOS boot loader.
+    boot: str = ""
     hypervisor: str = ""
     # The kernel its sandboxes boot. None for a template booted from firmware
     # or installed whole (Windows, macOS).

@@ -1,7 +1,7 @@
-//! Puts the node's agent into a Linux disk image as a systemd service, for a
-//! disk import that asks for it. The root filesystem, the largest ext4
-//! partition on the GPT disk, is edited with debugfs at the partition's
-//! offset, so nothing is mounted.
+//! Finds a Linux disk image's root filesystem, the largest ext4 partition on
+//! the GPT disk, and puts the node's agent into it as a systemd service for a
+//! disk import that asks for it. The filesystem is edited with debugfs at the
+//! partition's offset, so nothing is mounted.
 
 use std::path::Path;
 
@@ -27,23 +27,46 @@ WantedBy=multi-user.target
 const GPT_BYTES: usize = 512 * 34;
 const EXT4_MAGIC: u16 = 0xef53;
 
+/// A partition of a GPT disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Partition {
+    /// Its first byte, and its length in bytes.
+    pub offset: u64,
+    pub bytes: u64,
+    /// Its unique partition GUID, as the kernel's `root=PARTUUID=` takes it.
+    pub partuuid: String,
+}
+
+/// The root filesystem of the disk image at `image`: its largest ext4
+/// partition.
+pub async fn root_partition(image: &Path) -> Result<Partition, Status> {
+    let refuse = |why: &str| {
+        Status::failed_precondition(format!("finding the disk's root partition: {why}"))
+    };
+    let io = |err: std::io::Error| Status::internal(format!("reading the disk: {err}"));
+    let disk = read_at(image, 0, GPT_BYTES).await.map_err(io)?;
+    let mut root: Option<Partition> = None;
+    for partition in partitions(&disk).ok_or_else(|| refuse("the disk has no GPT"))? {
+        let superblock = read_at(image, partition.offset + 1024, 1024)
+            .await
+            .map_err(io)?;
+        if u16::from_le_bytes([superblock[0x38], superblock[0x39]]) == EXT4_MAGIC
+            && root
+                .as_ref()
+                .is_none_or(|largest| partition.bytes > largest.bytes)
+        {
+            root = Some(partition);
+        }
+    }
+    root.ok_or_else(|| refuse("the disk has no ext4 partition"))
+}
+
 /// Installs the agent at `agent` into the disk image at `image`, using
 /// `scratch` for the files debugfs copies in.
 pub async fn install(image: &Path, agent: &Path, scratch: &Path) -> Result<(), Status> {
     let refuse = |why: String| Status::failed_precondition(format!("installing the agent: {why}"));
     let io = |err: std::io::Error| Status::internal(format!("installing the agent: {err}"));
-    let disk = read_at(image, 0, GPT_BYTES).await.map_err(io)?;
-    let partitions = partitions(&disk).ok_or_else(|| refuse("the disk has no GPT".into()))?;
-    let mut root = None;
-    for (offset, bytes) in partitions {
-        let superblock = read_at(image, offset + 1024, 1024).await.map_err(io)?;
-        if u16::from_le_bytes([superblock[0x38], superblock[0x39]]) == EXT4_MAGIC
-            && root.is_none_or(|(_, largest)| bytes > largest)
-        {
-            root = Some((offset, bytes));
-        }
-    }
-    let (offset, _) = root.ok_or_else(|| refuse("the disk has no ext4 partition".into()))?;
+    let offset = root_partition(image).await?.offset;
     tokio::fs::create_dir_all(scratch).await.map_err(io)?;
     let (unit, empty) = (scratch.join("unit"), scratch.join("empty"));
     for (path, text) in [(&unit, UNIT), (&empty, "")] {
@@ -109,8 +132,8 @@ fn mkdirs(dir: &str) -> String {
         .collect()
 }
 
-/// Each partition's offset and length in bytes.
-fn partitions(disk: &[u8]) -> Option<Vec<(u64, u64)>> {
+/// Each partition in the GPT at the start of `disk`.
+fn partitions(disk: &[u8]) -> Option<Vec<Partition>> {
     let header = disk.get(512..512 + 92)?;
     if &header[..8] != b"EFI PART" {
         return None;
@@ -125,9 +148,32 @@ fn partitions(disk: &[u8]) -> Option<Vec<(u64, u64)>> {
             .filter(|entry| entry[..16] != [0; 16])
             .map(|entry| {
                 let lba = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().unwrap());
-                (lba(32) * 512, (lba(40) + 1).saturating_sub(lba(32)) * 512)
+                Partition {
+                    offset: lba(32) * 512,
+                    bytes: (lba(40) + 1).saturating_sub(lba(32)) * 512,
+                    partuuid: guid(entry[16..32].try_into().unwrap()),
+                }
             })
             .collect(),
+    )
+}
+
+/// A GUID as GPT stores it, its first three fields little-endian, in the
+/// lowercase form the kernel names partitions by.
+fn guid(bytes: [u8; 16]) -> String {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let reversed = |range: std::ops::Range<usize>| {
+        let mut field = bytes[range].to_vec();
+        field.reverse();
+        hex(&field)
+    };
+    format!(
+        "{}-{}-{}-{}-{}",
+        reversed(0..4),
+        reversed(4..6),
+        reversed(6..8),
+        hex(&bytes[8..10]),
+        hex(&bytes[10..16])
     )
 }
 
@@ -179,6 +225,8 @@ mod tests {
         for (index, (first, last)) in partitions.iter().enumerate() {
             let entry = 1024 + index * 128;
             disk[entry] = 0xaf;
+            disk[entry + 16..entry + 32].copy_from_slice(&GUID);
+            disk[entry + 16] = index as u8;
             disk[entry + 32..entry + 40].copy_from_slice(&first.to_le_bytes());
             disk[entry + 40..entry + 48].copy_from_slice(&last.to_le_bytes());
         }
@@ -190,13 +238,33 @@ mod tests {
         assert_eq!(mkdirs("/a/b/c"), "mkdir /a\nmkdir /a/b\nmkdir /a/b/c\n");
     }
 
+    /// A partition GUID as GPT stores it, which [`gpt`] gives each partition
+    /// with its index as the first byte.
+    const GUID: [u8; 16] = [
+        0x09, 0xad, 0xa5, 0xf0, 0x2d, 0x8f, 0x9b, 0x4c, 0x9f, 0x5b, 0x0d, 0x7a, 0x5e, 0x6b, 0x1c,
+        0x2d,
+    ];
+
     #[test]
     fn partitions_are_read_from_the_gpt() {
+        let partition = |offset, bytes, last: &str| Partition {
+            offset,
+            bytes,
+            partuuid: format!("f0a5ad{last}-8f2d-4c9b-9f5b-0d7a5e6b1c2d"),
+        };
         assert_eq!(
             partitions(&gpt(&[(2048, 4095), (4096, 4096 + 2047)])),
-            Some(vec![(2048 * 512, 2048 * 512), (4096 * 512, 2048 * 512)])
+            Some(vec![
+                partition(2048 * 512, 2048 * 512, "00"),
+                partition(4096 * 512, 2048 * 512, "01"),
+            ])
         );
         assert_eq!(partitions(&vec![0; GPT_BYTES]), None);
+    }
+
+    #[test]
+    fn a_guid_is_named_with_its_first_fields_little_endian() {
+        assert_eq!(guid(GUID), "f0a5ad09-8f2d-4c9b-9f5b-0d7a5e6b1c2d");
     }
 
     /// Against a real ext4 partition where the node's tools are installed.
@@ -225,6 +293,9 @@ mod tests {
         std::fs::write(&disk, &image).unwrap();
         let agent = dir.join("agent");
         std::fs::write(&agent, b"#!/bin/sh\n").unwrap();
+        let root = root_partition(&disk).await.unwrap();
+        assert_eq!(root.offset, (2048 + 8192) * 512);
+        assert_eq!(root.partuuid, "f0a5ad01-8f2d-4c9b-9f5b-0d7a5e6b1c2d");
         install(&disk, &agent, &dir.join("scratch")).await.unwrap();
         let listing = std::process::Command::new("debugfs")
             .args(["-R", "ls -l /usr/local/bin"])

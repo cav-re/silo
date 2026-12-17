@@ -367,6 +367,7 @@ impl SandboxManager {
         record.hypervisor = hypervisor.to_string();
         record.guest_os = guest_os.as_str().to_string();
         record.template_kind = guest_os.kind().as_str().to_string();
+        record.template_boot = guest_os.boot().as_str().to_string();
         record.kernel = kernel;
         record.policy = Some(policy);
         record.state = common::SandboxState::Stopped as i32;

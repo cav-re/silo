@@ -140,10 +140,12 @@ pub struct Manifest {
     /// blob under its digest.
     pub kernel: String,
     pub kernel_digest: String,
-    /// The guest's OS and its template's kind, which say what it boots
-    /// from; empty is Linux from an image.
+    /// The guest's OS, its template's kind and its boot method, which say
+    /// what it boots from; empty is Linux from an image on a kernel. A
+    /// restore boots the same way.
     pub guest_os: String,
     pub kind: String,
+    pub boot: String,
     /// The UEFI firmware a firmware guest booted, by digest, filled in when
     /// uploaded: the blob it is in the store under, as `kernel_digest` is for a
     /// kernel.
@@ -187,7 +189,7 @@ impl Manifest {
     }
 
     pub fn guest_os(&self) -> burrow_vmm::Guest {
-        burrow_vmm::Guest::from_record(&self.guest_os, &self.kind).unwrap_or_default()
+        burrow_vmm::Guest::from_record(&self.guest_os, &self.kind, &self.boot).unwrap_or_default()
     }
 
     /// The file the guest boots beside its disk.
@@ -560,6 +562,7 @@ impl SnapshotStore {
             kernel_digest: staged.kernel.map(|k| k.digest).unwrap_or_default(),
             guest_os: staged.guest_os.as_str().to_string(),
             kind: staged.guest_os.kind().as_str().to_string(),
+            boot: staged.guest_os.boot().as_str().to_string(),
             firmware_digest: String::new(),
             tpm_digest: String::new(),
             rootfs_digest: String::new(),
@@ -1823,6 +1826,7 @@ pub(crate) mod tests {
             kernel_digest: String::new(),
             guest_os: String::new(),
             kind: String::new(),
+            boot: String::new(),
             firmware_digest: String::new(),
             tpm_digest: String::new(),
             rootfs_digest: String::new(),

@@ -181,7 +181,12 @@ impl RunningSandbox {
 
     pub(super) fn guest_os(&self) -> burrow_vmm::Guest {
         let record = self.base_record.lock().unwrap();
-        burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind).unwrap_or_default()
+        burrow_vmm::Guest::from_record(
+            &record.guest_os,
+            &record.template_kind,
+            &record.template_boot,
+        )
+        .unwrap_or_default()
     }
 
     /// The size of this sandbox's disk in MiB. A macOS guest's is the size

@@ -186,6 +186,7 @@ pub fn root_drive() -> DriveSpec {
         path: crate::VZ_DISK_FILE.into(),
         is_root: true,
         is_read_only: false,
+        partuuid: None,
     }
 }
 

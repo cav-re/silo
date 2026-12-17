@@ -1355,13 +1355,16 @@ impl ApiService {
         &self,
         manifest: &Result<Arc<burrow_common::build::Manifest>, Status>,
     ) -> Result<String, Status> {
-        if self.0.nodes.is_uniform_in_hypervisors() {
-            return Ok(String::new());
+        let is_uniform = self.0.nodes.is_uniform_in_hypervisors();
+        let hypervisor = match manifest.as_deref() {
+            Ok(manifest) => crate::builds::bootable_hypervisor(manifest)?,
+            Err(_) if is_uniform => return Ok(String::new()),
+            Err(err) => return Err(err.clone()),
+        };
+        match is_uniform {
+            true => Ok(String::new()),
+            false => Ok(hypervisor),
         }
-        manifest
-            .as_deref()
-            .map(crate::builds::hypervisor_of)
-            .map_err(Clone::clone)
     }
 
     /// The bound secrets for the credential services a Kit template's
@@ -4513,6 +4516,7 @@ impl Burrow for ApiService {
             false => crate::builds::target(&req.name)?,
         };
         req.name = name.clone();
+        require_disk_boot(&req)?;
         let is_on_base = req.from_image.is_empty()
             && req.kits.is_empty()
             && req.from_ipsw.is_empty()
@@ -4587,9 +4591,11 @@ impl Burrow for ApiService {
                      are placed",
                 ));
             }
-            (None, true) if !req.guest_os.is_empty() || req.is_agent_installed => {
+            (None, true)
+                if !req.guest_os.is_empty() || req.is_agent_installed || !req.boot.is_empty() =>
+            {
                 return Err(Status::invalid_argument(
-                    "guest_os and is_agent_installed are taken only with from_disk",
+                    "guest_os, boot and is_agent_installed are taken only with from_disk",
                 ));
             }
             (None, true) => self
@@ -5246,6 +5252,9 @@ fn build_placement(req: &api::BuildTemplateRequest) -> crate::registry::Placemen
     let hypervisor = match (req.hypervisor.as_str(), req.from_ipsw.is_empty()) {
         ("", false) => Hypervisor::Vz.as_str(),
         ("", true) if req.windows.is_some() => Hypervisor::CloudHypervisor.as_str(),
+        ("", true) if !req.from_disk.is_empty() => {
+            disk_guest(req).map_or("", |guest| guest.default_hypervisor().as_str())
+        }
         (hypervisor, _) => hypervisor,
     };
     let is_on_base = req.from_image.is_empty() && req.kits.is_empty() && req.from_ipsw.is_empty();
@@ -5283,6 +5292,43 @@ fn build_placement(req: &api::BuildTemplateRequest) -> crate::registry::Placemen
         }
         None => placement,
     }
+}
+
+/// The guest a `from_disk` import makes, if its OS and boot method name one.
+fn disk_guest(req: &api::BuildTemplateRequest) -> Option<burrow_common::hypervisor::Guest> {
+    burrow_common::hypervisor::Guest::from_record(
+        &req.guest_os,
+        burrow_common::hypervisor::TemplateKind::Disk.as_str(),
+        &req.boot,
+    )
+}
+
+/// Refuses a `from_disk` import whose boot method its hypervisor does not
+/// offer, before a node is asked: a template boots one way everywhere.
+fn require_disk_boot(req: &api::BuildTemplateRequest) -> Result<(), Status> {
+    if req.from_disk.is_empty() {
+        return Ok(());
+    }
+    let guest = disk_guest(req).ok_or_else(|| {
+        Status::invalid_argument(format!(
+            "a {:?} disk does not boot by {:?}; a Linux disk boots by \"kernel\" or \
+             \"firmware\", and a Windows disk by \"firmware\"",
+            req.guest_os, req.boot
+        ))
+    })?;
+    let hypervisor = match req.hypervisor.as_str() {
+        "" => guest.default_hypervisor(),
+        name => name.parse().map_err(Status::invalid_argument)?,
+    };
+    if !hypervisor.boots().contains(&guest.boot()) {
+        return Err(Status::failed_precondition(format!(
+            "{hypervisor} does not offer the {} boot method; a disk booted by {} needs {}",
+            guest.boot(),
+            guest.boot(),
+            guest.default_hypervisor()
+        )));
+    }
+    Ok(())
 }
 
 fn names_of(networks: &[common::NetworkMembership]) -> std::collections::BTreeSet<String> {

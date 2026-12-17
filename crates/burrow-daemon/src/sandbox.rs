@@ -4119,8 +4119,8 @@ pub(crate) fn guest_mode_arg(
 }
 
 /// Refuses nested virtualization from a template whose kernel could not
-/// give the guest a usable /dev/kvm. A firmware-booted guest brings its own
-/// hypervisor, so only a kernel-booted one is judged.
+/// give the guest a usable /dev/kvm. A guest booted otherwise brings its own
+/// kernel, so only one booted on a kernel of the node's is judged.
 #[allow(clippy::result_large_err)]
 fn require_nested_kernel(
     template: &str,
@@ -4128,7 +4128,11 @@ fn require_nested_kernel(
     kernel: Option<&common::Kernel>,
     resources: &common::ResourcePolicy,
 ) -> Result<(), Status> {
-    if !resources.is_nested_virt_enabled || guest_os.profile().boots_firmware {
+    let is_judged = match guest_os.boot() {
+        burrow_vmm::BootMethod::Kernel => resources.is_nested_virt_enabled,
+        burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::MacOs => false,
+    };
+    if !is_judged {
         return Ok(());
     }
     let is_kvm = kernel

@@ -2400,11 +2400,11 @@ enum TemplatesCommand {
         #[arg(long = "registry-secret")]
         registry_secrets: Vec<String>,
     },
-    /// Import an installed operating system's disk as a `disk` template,
-    /// booted by UEFI firmware under Cloud Hypervisor: a raw GPT disk image
-    /// placed in the node's imports directory (`<data-dir>/imports`), such as
-    /// a Linux cloud image or an installed Windows disk. The
-    /// build is distributed to other nodes as any other is.
+    /// Import an installed operating system's disk as a `disk` template: a
+    /// raw GPT disk image placed in the node's imports directory
+    /// (`<data-dir>/imports`), such as a Linux cloud image or an installed
+    /// Windows disk. The template boots the same way under every
+    /// hypervisor. The build is distributed to other nodes as any other is.
     ImportDisk {
         /// Template to publish the build under, `name` or `name:tag`.
         name: String,
@@ -2423,6 +2423,23 @@ enum TemplatesCommand {
         /// agent as a service.
         #[arg(long)]
         install_agent: bool,
+        /// How the template boots. `kernel`, the default for Linux, boots
+        /// the node's kernel on the disk's root partition, the largest ext4
+        /// partition, with the image's own init, under Firecracker or Cloud
+        /// Hypervisor. `firmware` boots UEFI firmware, which starts the
+        /// disk's own bootloader and kernel, and needs Cloud Hypervisor; it
+        /// is the only boot method for Windows.
+        #[arg(long, value_enum)]
+        boot: Option<DiskBoot>,
+        /// Guest kernel a `kernel` boot runs, by the node's name for it
+        /// (`burrow nodes kernels`). Defaults to the hypervisor's default.
+        #[arg(long)]
+        kernel: Option<String>,
+        /// Hypervisor every sandbox from the template runs under:
+        /// `firecracker` or `cloud-hypervisor`. Defaults to Firecracker for
+        /// the `kernel` boot method and Cloud Hypervisor for `firmware`.
+        #[arg(long)]
+        hypervisor: Option<String>,
         /// Give each sandbox of the template a TPM 2.0 of its own, as
         /// Windows 11 expects.
         #[arg(long)]
@@ -3074,6 +3091,22 @@ impl DiskOs {
         match self {
             Self::Linux => "linux",
             Self::Windows => "windows",
+        }
+    }
+}
+
+/// How a disk template boots.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DiskBoot {
+    Kernel,
+    Firmware,
+}
+
+impl DiskBoot {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Kernel => "kernel",
+            Self::Firmware => "firmware",
         }
     }
 }
@@ -4369,6 +4402,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
             node,
             os,
             install_agent,
+            boot,
+            kernel,
+            hypervisor,
             tpm,
             display,
             cpu_baseline,
@@ -4379,6 +4415,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 node_id: node,
                 guest_os: os.as_str().to_string(),
                 is_agent_installed: install_agent,
+                boot: boot.map(DiskBoot::as_str).unwrap_or_default().to_string(),
+                kernel: kernel.unwrap_or_default(),
+                hypervisor: hypervisor.unwrap_or_default(),
                 is_tpm: tpm,
                 display,
                 is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
@@ -6895,18 +6934,19 @@ async fn list_templates(client: &mut Client) -> anyhow::Result<()> {
         return Ok(());
     }
     println!(
-        "{:<24} {:<16} {:<19}  {:<8} {:<5}  {:>10}  {:<7}  {:<16}  WARM",
-        "TEMPLATE", "TAG", "BUILD", "STATUS", "KIND", "SIZE", "INIT", "HYPERVISOR"
+        "{:<24} {:<16} {:<19}  {:<8} {:<5}  {:<8}  {:>10}  {:<7}  {:<16}  WARM",
+        "TEMPLATE", "TAG", "BUILD", "STATUS", "KIND", "BOOT", "SIZE", "INIT", "HYPERVISOR"
     );
     for template in resp.templates {
         let warm = warm_column(&template.warm_shapes);
         println!(
-            "{:<24} {:<16} {:<19}  {:<8} {:<5}  {:>9}M  {:<7}  {:<16}  {}",
+            "{:<24} {:<16} {:<19}  {:<8} {:<5}  {:<8}  {:>9}M  {:<7}  {:<16}  {}",
             truncate(&template.name, 24),
             or_dash(&template.tag),
             or_dash(&short_digest(&template.digest)),
             template.status,
             or_dash(&template.kind),
+            or_dash(&template.boot),
             template.size_bytes / (1024 * 1024),
             init_column(&template),
             or_dash(&template.hypervisor),
@@ -6995,19 +7035,20 @@ async fn show_template(client: &mut Client, name: String) -> anyhow::Result<()> 
     println!("template {}", detail.name);
     println!();
     println!(
-        "{:<19}  {:<8} {:<20} {:<24} {:<5}  {:>10}  {:<16}  NODES",
-        "BUILD", "STATUS", "TAGS", "CREATED", "KIND", "SIZE", "HYPERVISOR"
+        "{:<19}  {:<8} {:<20} {:<24} {:<5}  {:<8}  {:>10}  {:<16}  NODES",
+        "BUILD", "STATUS", "TAGS", "CREATED", "KIND", "BOOT", "SIZE", "HYPERVISOR"
     );
     for build in &detail.builds {
         let tags = build.tags.join(",");
         let nodes = build.node_ids.join(",");
         println!(
-            "{:<19}  {:<8} {:<20} {:<24} {:<5}  {:>9}M  {:<16}  {}",
+            "{:<19}  {:<8} {:<20} {:<24} {:<5}  {:<8}  {:>9}M  {:<16}  {}",
             or_dash(&short_digest(&build.digest)),
             build.status,
             or_dash(&tags),
             rfc3339_from_unix_ms(build.created_at_unix_ms),
             or_dash(&build.kind),
+            or_dash(&build.boot),
             build.size_bytes / (1024 * 1024),
             or_dash(&build.hypervisor),
             or_dash(&nodes),

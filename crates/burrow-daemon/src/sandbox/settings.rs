@@ -983,8 +983,12 @@ impl SandboxManager {
     ) -> Result<(ResourceChange, u64, String), Status> {
         let id = sandbox.id();
         let record = sandbox.record();
-        let guest_os = burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind)
-            .unwrap_or_default();
+        let guest_os = burrow_vmm::Guest::from_record(
+            &record.guest_os,
+            &record.template_kind,
+            &record.template_boot,
+        )
+        .unwrap_or_default();
         let current = sandbox.disk_mib();
         if mib == current {
             return Ok((ResourceChange::Unchanged, 0, String::new()));
