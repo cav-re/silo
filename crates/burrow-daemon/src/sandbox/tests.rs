@@ -1,5 +1,5 @@
 use super::*;
-use burrow_net::Ipam;
+use burrow_net::{Ipam, tap};
 use burrow_vmm::DriveSpec;
 
 /// A boot keeps the kernel it last ran, names one, or takes its build's,
