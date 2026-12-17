@@ -1423,14 +1423,15 @@ async fn exercise_agent(
         Vec::new(),
         "",
     );
-    let (mut agent, response) = crate::guestconn::handshake_upgrading(
-        agent,
-        vm.guest(),
-        crate::guestconn::desktop(request, environment),
-        upgrade,
-        agent_timeout,
-    )
-    .await?;
+    // Host keys for an image that has none, so that its SSH server is up in
+    // the snapshot; every restore replaces them with its own.
+    let request = burrow_proto::guest::v1::HandshakeRequest {
+        ssh_host_keys: crate::hostkeys::take(),
+        ..crate::guestconn::desktop(request, environment)
+    };
+    let (mut agent, response) =
+        crate::guestconn::handshake_upgrading(agent, vm.guest(), request, upgrade, agent_timeout)
+            .await?;
     if let Err(err) = warm_up(&mut agent, guest_os).await {
         // Not fatal: a snapshot without the warm-up is slower, not wrong.
         tracing::warn!(%err, "could not pre-warm the guest before snapshotting");

@@ -506,6 +506,7 @@ dependencies = [
  "reqsign-aws-v4",
  "reqsign-core",
  "reqwest",
+ "ring",
  "rustls",
  "ruzstd",
  "serde",

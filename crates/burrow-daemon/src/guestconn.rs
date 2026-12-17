@@ -240,6 +240,10 @@ pub fn handshake_full(
         hostname: hostname(sandbox_id),
         agent_digest: String::new(),
         sandbox_id: sandbox_id.to_string(),
+        ssh_host_keys: match sandbox_id {
+            "" => Vec::new(),
+            _ => crate::hostkeys::take(),
+        },
         trim_interval_secs: TRIM_INTERVAL_SECS.load(std::sync::atomic::Ordering::Relaxed),
         is_display_attached: false,
     }

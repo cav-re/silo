@@ -22,15 +22,6 @@ KillMode=process
 [Install]
 WantedBy=multi-user.target
 ";
-/// A restore hook giving each sandbox SSH host keys of its own.
-const SSH_HOOK: &str = "\
-#!/bin/sh
-command -v ssh-keygen >/dev/null || exit 0
-rm -f /etc/ssh/ssh_host_*
-ssh-keygen -A
-systemctl try-restart ssh.service sshd.service 2>/dev/null
-exit 0
-";
 
 /// The protective MBR, the GPT header and the first 128 entries.
 const GPT_BYTES: usize = 512 * 34;
@@ -54,12 +45,8 @@ pub async fn install(image: &Path, agent: &Path, scratch: &Path) -> Result<(), S
     }
     let (offset, _) = root.ok_or_else(|| refuse("the disk has no ext4 partition".into()))?;
     tokio::fs::create_dir_all(scratch).await.map_err(io)?;
-    let (unit, hook, empty) = (
-        scratch.join("unit"),
-        scratch.join("hook"),
-        scratch.join("empty"),
-    );
-    for (path, text) in [(&unit, UNIT), (&hook, SSH_HOOK), (&empty, "")] {
+    let (unit, empty) = (scratch.join("unit"), scratch.join("empty"));
+    for (path, text) in [(&unit, UNIT), (&empty, "")] {
         tokio::fs::write(path, text).await.map_err(io)?;
     }
     let device = format!("{}?offset={offset}", argument(image)?);
@@ -86,7 +73,6 @@ pub async fn install(image: &Path, agent: &Path, scratch: &Path) -> Result<(), S
             mkdirs(wants)
         ),
         put("/etc/cloud", "cloud-init.disabled", &empty, "0100644")?,
-        put("/etc/burrow/restore.d", "ssh-host-keys", &hook, "0100755")?,
     ]
     .concat();
     debugfs(&["-w", "-f", "-", &device], Some(commands))

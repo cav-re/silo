@@ -492,6 +492,20 @@ message HandshakeRequest {
   // The sandbox has a display. A Windows guest then asks for no
   // Ctrl+Alt+Del before logon.
   bool is_display_attached = 12;
+  // SSH host keys, one per kind, made by the node for this guest alone. A
+  // Linux guest with an SSH server writes them in place of its image's when
+  // it takes a new identity, and a warm snapshot's own build writes them
+  // where the image has none; any other guest ignores them.
+  repeated SshHostKey ssh_host_keys = 13;
+}
+
+message SshHostKey {
+  // As ssh-keygen names the kind: "ed25519" or "ecdsa".
+  string kind = 1;
+  // The private key, in OpenSSH's unencrypted format.
+  string private_key = 2;
+  // The public key line, without a comment.
+  string public_key = 3;
 }
 
 // Deliberately not burrow.common.v1.VolumeMount: the guest protocol versions
@@ -659,6 +673,10 @@ message GuestResumeTiming {
   uint64 trust_read_us = 8;
   uint64 trust_scan_us = 9;
   uint64 trust_write_us = 10;
+  // Taking a new identity, part of `network_us`: the machine ID, the SSH
+  // host keys and any restore hooks, with systemd's re-execution where a hook
+  // waits for it.
+  uint64 identity_us = 11;
 }
 
 message SyncClockRequest {

@@ -6,12 +6,13 @@
 //! takes its network from the handshake.
 
 mod cpus;
-mod identity;
+pub mod identity;
 mod init;
 mod netconf;
 pub mod oom;
 mod resume;
 mod rootdisk;
+mod sshkeys;
 pub mod systemd;
 pub mod users;
 pub mod vsock;
@@ -262,7 +263,9 @@ pub async fn handshake(
     // A clone, a sandbox made from a snapshot or a first boot is another
     // machine than the one this guest last answered as. After the volumes, so
     // a restore hook finds them, and before systemd starts on a cold boot.
-    identity::assume(&req.sandbox_id).await;
+    let unidentified = started.elapsed();
+    identity::assume(&req.sandbox_id, &req.ssh_host_keys).await;
+    let identified = started.elapsed();
     // Last, so systemd boots with the guest's clock, name and volumes in
     // place, and because waiting for it can take as long as its boot. A warm
     // snapshot is taken when this returns, so its clones restore with systemd
@@ -284,6 +287,7 @@ pub async fn handshake(
         trust_read_us: trust.read.as_micros() as u64,
         trust_scan_us: trust.scan.as_micros() as u64,
         trust_write_us: trust.write.as_micros() as u64,
+        identity_us: (identified - unidentified).as_micros() as u64,
         network_us: (total - trusted).as_micros() as u64,
         total_us: total.as_micros() as u64,
     };
@@ -298,6 +302,7 @@ pub async fn handshake(
         clock_us = timing.clock_us,
         trust_us = timing.trust_us,
         network_us = timing.network_us,
+        identity_us = timing.identity_us,
         total_us = timing.total_us,
         "handshake timing"
     );
@@ -367,6 +372,8 @@ pub async fn upgrade(
     if let Err(err) = commands::save(COMMANDS_STATE) {
         tracing::warn!(%err, "command history will not survive the upgrade");
     }
+    // What a new identity left running in the background would be cut off.
+    identity::settled().await;
     tracing::warn!(digest = actual, "agent upgrading; re-executing");
     // After the response has gone out, from a plain thread: `execve`
     // replaces the whole process and must not run under the runtime that

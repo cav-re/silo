@@ -1739,6 +1739,7 @@ fn spawn_handshake(
                     guest_clock_us = guest.clock_us,
                     guest_trust_us = guest.trust_us,
                     guest_network_us = guest.network_us,
+                    guest_identity_us = guest.identity_us,
                     guest_handshake_us = guest.total_us,
                     "handshake timing"
                 );

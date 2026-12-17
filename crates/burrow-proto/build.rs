@@ -4,7 +4,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::set_var("PROTOC", protoc_bin_vendored::protoc_bin_path()?);
     }
     tonic_prost_build::configure()
-        .skip_debug([".burrow.node.v1.NodeRegistryCredential"])
+        .skip_debug([
+            ".burrow.node.v1.NodeRegistryCredential",
+            ".burrow.guest.v1.SshHostKey",
+        ])
         .compile_protos(
             &[
                 "proto/common.proto",

@@ -28,6 +28,7 @@ mod fsync;
 mod guestconn;
 mod h264;
 mod health;
+mod hostkeys;
 mod input;
 mod ipsw;
 mod journal;

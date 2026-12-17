@@ -39,6 +39,14 @@ impl std::fmt::Debug for node::v1::NodeRegistryCredential {
     }
 }
 
+impl std::fmt::Debug for guest::v1::SshHostKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshHostKey")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 impl common::v1::EventKind {
     /// The name the event log and the CLI show.
     pub fn label(self) -> &'static str {

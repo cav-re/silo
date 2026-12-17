@@ -1168,6 +1168,7 @@ impl SandboxManager {
             guest_trust_scan_us = guest_timing.trust_scan_us,
             guest_trust_write_us = guest_timing.trust_write_us,
             guest_network_us = guest_timing.network_us,
+            guest_identity_us = guest_timing.identity_us,
             guest_handshake_us = guest_timing.total_us,
             handshake_ms = handshake_ms.as_millis() as u64,
             "create breakdown"
