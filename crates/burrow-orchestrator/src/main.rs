@@ -8,6 +8,7 @@ mod events;
 mod health;
 mod leader;
 mod ledger;
+mod migrate_0_4;
 mod nodeauth;
 mod objstore;
 mod refuse_0_3;
@@ -1679,6 +1680,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 })?,
         )),
     };
+    let mut is_addressed_by_0_4 = false;
     if let Some(store) = &store {
         // Before migrating, so a refused start leaves the database 0.4 can
         // still open.
@@ -1687,6 +1689,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         {
             refuse_0_3::refuse_old_layout(store, fleet).await?;
         }
+        is_addressed_by_0_4 = store.is_addressed_by_0_4().await;
         store.migrate().await.context("migrating the database")?;
     }
     let pool = burrow_net::ipam::AddressPool::new(
@@ -1696,6 +1699,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
     )
     .map_err(|err| anyhow::anyhow!("--sandbox-pool: {err}"))?;
     if let Some(store) = &store {
+        if is_addressed_by_0_4 {
+            migrate_0_4::adopt_address_pool(store, pool).await?;
+        }
         adopt_address_pool(store, pool).await?;
     }
     let sandboxes = match &store {

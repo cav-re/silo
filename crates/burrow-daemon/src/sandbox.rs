@@ -28,6 +28,7 @@ mod create;
 mod fork;
 mod leases;
 mod lifecycle;
+pub(crate) mod migrate_0_4;
 pub(crate) mod net;
 pub(crate) mod reclaim;
 mod recreate;

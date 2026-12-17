@@ -18,6 +18,8 @@ use netlink_packet_route::link::LinkFlags;
 use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteScope};
 use rtnetlink::{Handle, LinkMessageBuilder, LinkUnspec, RouteMessageBuilder};
 
+mod migrate_0_4;
+
 const INTERFACE: &str = "eth0";
 /// The loopback's index, which the kernel gives it before any other device.
 const LOOPBACK_INDEX: u32 = 1;
@@ -94,9 +96,11 @@ pub async fn boot(network: Option<&Network>, is_fresh: bool) -> anyhow::Result<(
     let _applying = APPLYING.lock().await;
     let (current, routes, addresses) = match is_fresh {
         true => Default::default(),
-        false => current(handle, netlink.index).await?,
+        false => migrate_0_4::current(handle, netlink.index).await?,
     };
-    if current.addresses.iter().any(|held| held.address.is_ipv4()) {
+    if current.addresses.iter().any(|held| held.address.is_ipv4())
+        && !migrate_0_4::is_unrouted(&current, network)
+    {
         return Ok(());
     }
     execute(

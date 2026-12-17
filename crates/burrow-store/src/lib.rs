@@ -539,8 +539,8 @@ pub struct Store {
 
 mod builds;
 mod leases;
+pub mod migrate_0_4;
 mod refuse_0_3;
-mod refuse_0_4;
 pub use builds::{BUILDING, DROPPED, FAILED, READY};
 pub use builds::{BuildRow, Finished, TagRow, TemplateRow};
 pub use leases::{
@@ -704,7 +704,7 @@ impl Store {
     /// refuses.
     pub async fn migrate(&self) -> Result<()> {
         self.refuse_unmigrated_0_3().await?;
-        self.refuse_0_4_leases().await?;
+        self.mark_0_4_leases().await?;
         match &self.db {
             Db::Sqlite(pool) => SQLITE_MIGRATIONS.run(pool).await?,
             // The migrator holds a Postgres advisory lock while it runs, so

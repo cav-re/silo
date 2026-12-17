@@ -15,7 +15,7 @@ use burrow_vmm::GuestAddr;
 use tokio_stream::StreamExt;
 use tonic::Status;
 
-use crate::sandbox::RunningSandbox;
+use crate::sandbox::{RunningSandbox, migrate_0_4};
 
 /// vsock port the agent listens on inside the guest.
 pub const AGENT_PORT: u32 = 1024;
@@ -263,7 +263,7 @@ pub fn hostname(sandbox_id: &str) -> String {
 
 /// The request with the host clock read now, as it goes out: the guest steps
 /// to it, and a request assembled before a slow boot would set it back.
-fn stamped(request: &guestpb::HandshakeRequest) -> guestpb::HandshakeRequest {
+pub(crate) fn stamped(request: &guestpb::HandshakeRequest) -> guestpb::HandshakeRequest {
     guestpb::HandshakeRequest {
         host_time_unix_nanos: unix_nanos_now(),
         ..request.clone()
@@ -510,7 +510,7 @@ fn restart_grace(guest_os: burrow_vmm::GuestOs) -> std::time::Duration {
 /// on Linux nothing listens on it any more, so no agent will ever answer there
 /// again. macOS refuses a connection to a listener whose backlog is full too,
 /// so there only a missing socket counts.
-async fn is_vmm_gone(guest: &GuestAddr) -> bool {
+pub(crate) async fn is_vmm_gone(guest: &GuestAddr) -> bool {
     let connect = tokio::net::UnixStream::connect(guest.socket_path());
     let Ok(Err(err)) = tokio::time::timeout(std::time::Duration::from_millis(500), connect).await
     else {
@@ -621,17 +621,25 @@ async fn handshake_upgrading_once(
     timeout: std::time::Duration,
 ) -> Result<(GuestClient<Channel>, guestpb::HandshakeResponse), tonic::Status> {
     let Some(upgrade) = upgrade else {
-        let response = agent.handshake(stamped(&request)).await?.into_inner();
+        let response = match agent.handshake(stamped(&request)).await {
+            Ok(response) => response.into_inner(),
+            Err(err) => migrate_0_4::handshake(&mut agent, &request, err, None).await?,
+        };
         return Ok((agent, response));
     };
     let expecting = |digest: &str| guestpb::HandshakeRequest {
         agent_digest: digest.to_string(),
         ..request.clone()
     };
-    let response = agent
-        .handshake(stamped(&expecting(&upgrade.digest)))
-        .await?
-        .into_inner();
+    let (response, is_0_4) = match agent.handshake(stamped(&expecting(&upgrade.digest))).await {
+        Ok(response) => (response.into_inner(), false),
+        Err(err) => {
+            let request = expecting(&upgrade.digest);
+            let shipped = Some(upgrade.digest.as_str());
+            let response = migrate_0_4::handshake(&mut agent, &request, err, shipped).await?;
+            (response, true)
+        }
+    };
     if response.agent_digest == upgrade.digest || response.is_restarting {
         return Ok((agent, response));
     }
@@ -677,6 +685,9 @@ async fn handshake_upgrading_once(
         Ok(resp) => resp.into_inner().is_restarting,
         Err(err) if err.code() == tonic::Code::FailedPrecondition => {
             tracing::warn!(%err, "guest agent busy; upgrading it on its next handshake");
+            if is_0_4 {
+                migrate_0_4::upgrade_when_idle(guest, expecting(&digest), upgrade.clone(), timeout);
+            }
             return kept(agent, response).await;
         }
         // The agent answers and then re-executes, and a loaded guest can be

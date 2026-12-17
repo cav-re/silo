@@ -1584,6 +1584,7 @@ async fn registration_loop(
             ?interval,
             "registered with orchestrator"
         );
+        sandboxes.readdress_0_4().await;
         // Placement needs the node's free resources, which only a heartbeat
         // carries, so the first goes at once: waiting out the interval
         // refused every create for 5 s after the node started.

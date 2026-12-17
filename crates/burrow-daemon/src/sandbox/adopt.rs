@@ -84,6 +84,7 @@ impl SandboxManager {
                 return;
             }
         };
+        let (rows, leased_by_0_4) = super::migrate_0_4::set_aside(rows);
         crate::health::recovery_started(rows.len());
         // A VMM does not survive its parent, so every session still open
         // belongs to a VM that is already gone. Closed here rather than left
@@ -107,7 +108,7 @@ impl SandboxManager {
             crate::health::recovered_one();
         }
 
-        self.collect_orphan_workdirs().await;
+        self.collect_orphan_workdirs(leased_by_0_4).await;
         if let Some(root) = self.config.cgroup_root.clone() {
             let _ =
                 tokio::task::spawn_blocking(move || burrow_vmm::sweep_empty_cgroups(&root)).await;
@@ -126,7 +127,7 @@ impl SandboxManager {
         crate::health::recovery_finished();
     }
 
-    async fn recover_one(&self, mut row: burrow_store::SandboxRow) -> Recovery {
+    pub(super) async fn recover_one(&self, mut row: burrow_store::SandboxRow) -> Recovery {
         // Read before anything else, because it decides where the sandbox's
         // files are. Secrets are sealed field by field, so the record decodes
         // without them.
@@ -383,7 +384,8 @@ impl SandboxManager {
     ///
     /// These accumulate from crashes. Each holds a root disk and possibly
     /// a memory snapshot, so left alone they quietly consume the node's disk.
-    async fn collect_orphan_workdirs(&self) {
+    /// `kept` are sandboxes recorded but not yet recovered.
+    async fn collect_orphan_workdirs(&self, kept: Vec<String>) {
         let workdirs: Vec<PathBuf> = self
             .sandboxes
             .lock()
@@ -394,6 +396,7 @@ impl SandboxManager {
         let mut known: std::collections::HashSet<String> =
             self.sandboxes.lock().await.keys().cloned().collect();
         known.extend(self.held.lock().unwrap().keys().cloned());
+        known.extend(kept);
 
         let journaled = self.journaled_dirs().await;
         self.storage

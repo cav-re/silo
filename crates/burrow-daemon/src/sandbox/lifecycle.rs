@@ -260,6 +260,7 @@ impl SandboxManager {
                 is_address_kept: true,
                 ..network
             });
+        self.readdress_resume(&sandbox, &record, &mut request);
         request.inspection_ca_pem = self.inspection_ca_for(&policy);
         let environment = self.environment_of(&sandbox).await;
         request.extra_trust_bundles = self.trust_bundles_in(&environment, &policy);
@@ -305,6 +306,7 @@ impl SandboxManager {
             self.persist(&sandbox).await;
             return Err(err);
         }
+        self.readdress_resumed(&sandbox).await;
         sandbox
             .base_record
             .lock()
