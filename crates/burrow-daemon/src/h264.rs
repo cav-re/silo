@@ -14,6 +14,10 @@
 //! - `0x03` cursor: width u16, height u16, hot x u16, hot y u16, then RGBA.
 //!   0 x 0 hides the cursor.
 //! - `0x04` cursor position: x u16, y u16, visible u8.
+//! - `0x05` WebRTC answer: SDP, UTF-8.
+//! - `0x06` transport: u8, 0 when video comes as `0x02` messages, 1 when it
+//!   comes over the WebRTC peer. Sent when that changes, and as 0 in reply to
+//!   an offer the node does not take.
 //!
 //! From the browser:
 //! - `0x81` key: Linux input code u16, down u8.
@@ -25,6 +29,8 @@
 //! - `0x85` keyframe request.
 //! - `0x86` ack: the last frame u32 shown.
 //! - `0x87` bitrate: kilobits per second u32, 0 to adapt.
+//! - `0x88` WebRTC offer: SDP, UTF-8, for a peer that receives one video
+//!   track. A later offer replaces the peer.
 //!
 //! Frames are encoded only when part of the display changed, at most 60 a
 //! second, and only while few enough are unacknowledged, so a slow link or a
@@ -33,6 +39,13 @@
 //! encoder skips a frame rather than overshoot it. A short while after the
 //! screen goes still, one more frame refines it, and carries any change a
 //! skipped frame left out.
+//!
+//! On a node with display media enabled, a browser may offer a WebRTC peer.
+//! Once it connects, video goes out as RTP instead, without waiting for
+//! acknowledgements, at the bitrate the peer's congestion control estimates,
+//! and a keyframe follows each one the browser asks for. Everything else
+//! stays on the call. A peer that does not connect in a few seconds, or
+//! goes away, leaves video on the call.
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -60,11 +73,14 @@ use tonic::Status;
 
 use crate::display::{Event, Viewer};
 use crate::rfb::Access;
+use crate::webrtc::{Happening, Hub, Link};
 
 const MODE: u8 = 0x01;
 const VIDEO: u8 = 0x02;
 const CURSOR: u8 = 0x03;
 const CURSOR_AT: u8 = 0x04;
+const ANSWER: u8 = 0x05;
+const TRANSPORT: u8 = 0x06;
 const KEY: u8 = 0x81;
 const POINTER: u8 = 0x82;
 const WHEEL: u8 = 0x83;
@@ -72,6 +88,7 @@ const RESIZE: u8 = 0x84;
 const KEYFRAME: u8 = 0x85;
 const ACK: u8 = 0x86;
 const BITRATE: u8 = 0x87;
+const OFFER: u8 = 0x88;
 
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// Frames sent and not yet shown before encoding waits, until a round trip
@@ -82,6 +99,9 @@ const MAX_IN_FLIGHT: usize = 32;
 const REFINE_AFTER: Duration = Duration::from_millis(300);
 const MIN_BITRATE: u32 = 250_000;
 const MAX_DIRTY: usize = burrow_h264::MAX_DAMAGE;
+/// The shortest time between offers, and between keyframes a peer asks for.
+const OFFER_EVERY: Duration = Duration::from_secs(1);
+const KEY_EVERY: Duration = Duration::from_millis(500);
 
 /// The node's H.264 encoder, and how many encodes may run at once: the
 /// helper process on Linux, VideoToolbox in this process on a Mac.
@@ -307,10 +327,12 @@ pub async fn serve(
     viewer: Viewer,
     access: Access,
     helper: Helper,
+    hub: Option<Arc<Hub>>,
     mut inbound: mpsc::Receiver<Vec<u8>>,
     outbound: mpsc::Sender<Vec<u8>>,
 ) -> io::Result<()> {
     let mut session = Session::new(viewer, access, helper, outbound);
+    session.hub = hub;
     let result = session.run(&mut inbound).await;
     session.release().await;
     result
@@ -336,6 +358,12 @@ struct Session {
     buttons: u8,
     pressed: HashSet<u16>,
     is_input_dropped: bool,
+    hub: Option<Arc<Hub>>,
+    peer: Option<Link>,
+    last_offer: Option<Instant>,
+    last_peer_key: Option<Instant>,
+    /// The peer's bandwidth estimate, less headroom.
+    estimate: u32,
 }
 
 impl Session {
@@ -355,6 +383,11 @@ impl Session {
             buttons: 0,
             pressed: HashSet::new(),
             is_input_dropped: false,
+            hub: None,
+            peer: None,
+            last_offer: None,
+            last_peer_key: None,
+            estimate: 2_000_000,
             viewer,
             access,
             helper,
@@ -379,7 +412,7 @@ impl Session {
             let has_work = !self.dirty.is_empty() || self.wants_key;
             let can_encode = !self.is_encoding
                 && self.frame.is_some()
-                && self.in_flight.len() < self.rate.window();
+                && (self.is_on_peer() || self.in_flight.len() < self.rate.window());
             let encode_at = self.last_encode + FRAME_INTERVAL;
             let refine_at = self.last_encode + REFINE_AFTER;
             tokio::select! {
@@ -403,8 +436,73 @@ impl Session {
                 _ = tokio::time::sleep_until(refine_at), if can_encode && !has_work && self.wants_refine => {
                     self.encode(true);
                 }
+                happening = told_by_peer(&mut self.peer) => {
+                    self.on_peer(happening.unwrap_or(Happening::Closed)).await?;
+                }
             }
         }
+    }
+
+    fn is_on_peer(&self) -> bool {
+        self.peer.as_ref().is_some_and(|peer| peer.is_connected)
+    }
+
+    async fn offer(&mut self, sdp: &[u8]) -> io::Result<()> {
+        let now = Instant::now();
+        let answer = match &self.hub {
+            Some(hub) => offer_sdp(sdp, self.last_offer, now)
+                .map_err(str::to_string)
+                .and_then(|sdp| hub.answer(sdp)),
+            None => Err("display media is off on this node".to_string()),
+        };
+        self.last_offer = Some(now);
+        let was_on_peer = self.is_on_peer();
+        self.peer = None;
+        match answer {
+            Ok((peer, answer)) => {
+                self.peer = Some(peer);
+                let mut message = vec![ANSWER];
+                message.extend_from_slice(answer.as_bytes());
+                self.send(message).await?;
+            }
+            Err(why) => {
+                tracing::debug!(why, "refused a display's WebRTC offer");
+                self.send(vec![TRANSPORT, 0]).await?;
+            }
+        }
+        if was_on_peer {
+            self.wants_key = true;
+        }
+        Ok(())
+    }
+
+    async fn on_peer(&mut self, happening: Happening) -> io::Result<()> {
+        match happening {
+            Happening::Connected => {
+                self.in_flight.clear();
+                self.wants_key = true;
+                self.last_peer_key = Some(Instant::now());
+                if let Some(peer) = &mut self.peer {
+                    peer.is_connected = true;
+                    peer.set_bitrate(MIN_BITRATE, self.rate.max).await;
+                }
+                self.send(vec![TRANSPORT, 1]).await?;
+            }
+            Happening::Closed => {
+                self.wants_key |= self.is_on_peer();
+                self.peer = None;
+                self.send(vec![TRANSPORT, 0]).await?;
+            }
+            Happening::Keyframe => {
+                let now = Instant::now();
+                if self.last_peer_key.is_none_or(|at| now - at >= KEY_EVERY) {
+                    self.last_peer_key = Some(now);
+                    self.wants_key = true;
+                }
+            }
+            Happening::Bitrate(bps) => self.estimate = bps / 20 * 17,
+        }
+        Ok(())
     }
 
     fn encode(&mut self, is_refine: bool) {
@@ -413,11 +511,18 @@ impl Session {
             return;
         };
         let now = Instant::now();
-        let is_full = self.in_flight.len() + 1 >= self.rate.window();
-        self.rate.adapt(now, is_full);
+        let bitrate = match (self.rate.fixed, self.is_on_peer()) {
+            (Some(fixed), _) => fixed,
+            (None, true) => self.estimate.clamp(MIN_BITRATE, self.rate.max),
+            (None, false) => {
+                let is_full = self.in_flight.len() + 1 >= self.rate.window();
+                self.rate.adapt(now, is_full);
+                self.rate.current
+            }
+        };
         let request = Request::Encode {
             is_key: std::mem::take(&mut self.wants_key),
-            bitrate: self.rate.current,
+            bitrate,
             damage: std::mem::take(&mut self.dirty),
         };
         if self
@@ -436,6 +541,10 @@ impl Session {
         if encoded.data.is_empty() {
             // Rate control skipped the frame: what changed still has to go out.
             self.wants_refine = true;
+            return Ok(());
+        }
+        if let Some(peer) = self.peer.as_ref().filter(|peer| peer.is_connected) {
+            peer.write(encoded.data, std::time::Instant::now()).await;
             return Ok(());
         }
         self.seq = self.seq.wrapping_add(1);
@@ -557,6 +666,7 @@ impl Session {
                 }
             }
             KEYFRAME => self.wants_key = true,
+            OFFER => self.offer(body).await?,
             ACK => {
                 if let Some(seq) = u32_at(0) {
                     let now = Instant::now();
@@ -667,6 +777,22 @@ impl Session {
         if !events.is_empty() {
             self.viewer.input(events).await;
         }
+    }
+}
+
+/// The SDP of an offer a session takes, or why it does not.
+fn offer_sdp(sdp: &[u8], last: Option<Instant>, now: Instant) -> Result<&str, &'static str> {
+    if last.is_some_and(|at| now - at < OFFER_EVERY) {
+        return Err("offers came too fast");
+    }
+    std::str::from_utf8(sdp).map_err(|_| "the offer is not UTF-8")
+}
+
+/// What the peer, if any, tells the stream next; None when its task ended.
+async fn told_by_peer(peer: &mut Option<Link>) -> Option<Happening> {
+    match peer {
+        Some(peer) => peer.happenings.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -794,6 +920,15 @@ mod tests {
         assert_eq!(&message[..9], &[CURSOR, 0, 64, 0, 64, 0, 3, 0, 63]);
         assert_eq!(&message[9..13], &[30, 20, 10, 40]);
         assert_eq!(message.len(), 9 + 64 * 64 * 4);
+    }
+
+    #[test]
+    fn an_offer_is_utf8_and_not_too_soon() {
+        let now = Instant::now();
+        assert_eq!(offer_sdp(b"v=0", None, now), Ok("v=0"));
+        assert!(offer_sdp(&[0xff, 0xfe], None, now).is_err());
+        assert!(offer_sdp(b"v=0", Some(now), now + OFFER_EVERY / 2).is_err());
+        assert_eq!(offer_sdp(b"v=0", Some(now), now + OFFER_EVERY), Ok("v=0"));
     }
 
     #[test]

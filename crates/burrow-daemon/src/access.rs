@@ -274,6 +274,8 @@ pub struct AccessApi {
     pub keys: SharedKeys,
     pub sessions: Arc<Sessions>,
     pub encoders: Arc<crate::h264::Encoders>,
+    /// The display media socket, when browsers may take video over WebRTC.
+    pub display_media: Option<Arc<crate::webrtc::Hub>>,
     pub recordings: Arc<crate::record::Recordings>,
 }
 
@@ -797,7 +799,7 @@ impl Access for AccessApi {
         }));
         if let Some(helper) = helper {
             return Ok(Response::new(Box::pin(until_ended(
-                relay_h264(inbound, viewer, access, helper),
+                relay_h264(inbound, viewer, access, helper, self.display_media.clone()),
                 held,
             ))));
         }
@@ -981,6 +983,7 @@ fn relay_h264(
     viewer: crate::display::Viewer,
     access: crate::rfb::Access,
     helper: crate::h264::Helper,
+    hub: Option<Arc<crate::webrtc::Hub>>,
 ) -> impl Stream<Item = Result<api::DisplayOutput, Status>> + Send + 'static {
     let (to_session, from_client) = tokio::sync::mpsc::channel(256);
     let (to_client, from_session) = tokio::sync::mpsc::channel(8);
@@ -995,7 +998,9 @@ fn relay_h264(
         }
     });
     tokio::spawn(async move {
-        if let Err(err) = crate::h264::serve(viewer, access, helper, from_client, to_client).await {
+        if let Err(err) =
+            crate::h264::serve(viewer, access, helper, hub, from_client, to_client).await
+        {
             tracing::debug!(%err, "display session ended");
         }
     });

@@ -638,6 +638,21 @@ pub struct ServeArgs {
     /// names one. OpenH264 takes over from a GPU encoder that fails.
     #[arg(long, default_value = "auto", env = "BURROWD_H264_BACKEND")]
     pub h264_backend: burrow_h264::Choice,
+    /// UDP address that browsers send a display's WebRTC traffic to, e.g.
+    /// `0.0.0.0:7074`, so its video reaches them as RTP instead of over the
+    /// Access stream. Off by default.
+    #[arg(long, value_name = "ADDR", env = "BURROWD_DISPLAY_UDP_LISTEN")]
+    pub display_udp_listen: Option<std::net::SocketAddr>,
+    /// IP address and port browsers reach --display-udp-listen at. Defaults
+    /// to --display-udp-listen when it names an address, and otherwise to
+    /// --advertise's host, which must then be an IP address, on its port.
+    #[arg(
+        long,
+        value_name = "ADDR",
+        env = "BURROWD_DISPLAY_UDP_ADVERTISE",
+        requires = "display_udp_listen"
+    )]
+    pub display_udp_advertise: Option<std::net::SocketAddr>,
     /// URL clients reach --access-listen at, scheme included, e.g.
     /// `https://node-a.example.com:7073`. Handed out with every token for
     /// this node. Defaults to --advertise's host on --access-listen's port,
@@ -772,6 +787,36 @@ impl ServeArgs {
             );
         }
         Ok(base)
+    }
+
+    /// Where display media is received and the address browsers are given
+    /// for it, when it is on.
+    fn display_media(
+        &self,
+    ) -> anyhow::Result<Option<(std::net::SocketAddr, std::net::SocketAddr)>> {
+        let Some(listen) = self.display_udp_listen else {
+            return Ok(None);
+        };
+        let advertised_ip = self
+            .advertise
+            .as_deref()
+            .map(|advertised| advertised.rsplit_once(':').map_or(advertised, |(h, _)| h))
+            .and_then(|host| host.trim_matches(['[', ']']).parse().ok());
+        let advertise = match (self.display_udp_advertise, advertised_ip) {
+            (Some(advertise), _) => advertise,
+            (None, _) if !listen.ip().is_unspecified() => listen,
+            (None, Some(ip)) => std::net::SocketAddr::new(ip, listen.port()),
+            (None, None) => anyhow::bail!(
+                "--display-udp-listen {listen} names no address browsers can reach: give \
+                 --display-udp-advertise, or an IP address in --advertise"
+            ),
+        };
+        if advertise.ip().is_unspecified() || advertise.port() == 0 {
+            anyhow::bail!(
+                "--display-udp-advertise {advertise} is not an address browsers can reach"
+            );
+        }
+        Ok(Some((listen, advertise)))
     }
 
     fn access_listen(&self) -> std::net::SocketAddr {
@@ -3014,6 +3059,16 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     }
 
     let api = Arc::new(api);
+    let display_media = match args.display_media()? {
+        Some((listen, advertise)) => {
+            let hub = crate::webrtc::Hub::bind(listen, advertise)
+                .await
+                .map_err(|err| anyhow::anyhow!("--display-udp-listen {listen}: {err}"))?;
+            tracing::info!(%listen, %advertise, "display media listening");
+            Some(hub)
+        }
+        None => None,
+    };
     let access_keys = crate::access::SharedKeys::default();
     let access = crate::access::AccessApi {
         sessions: Arc::clone(&api.access_sessions),
@@ -3028,6 +3083,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             args.openh264.clone(),
             args.h264_backend,
         )),
+        display_media,
         recordings: Arc::default(),
     };
     let access_server = serve_access(&args, args.access_listen(), access)?;

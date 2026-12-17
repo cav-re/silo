@@ -60,6 +60,7 @@ mod volume;
 #[cfg(target_os = "macos")]
 mod vtenc;
 mod warm;
+mod webrtc;
 
 use clap::{Parser, Subcommand};
 

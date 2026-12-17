@@ -8,7 +8,8 @@
 :root { color-scheme: dark; }
 html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 body { display: flex; align-items: center; justify-content: center; font: 14px system-ui, sans-serif; color: #ddd; }
-canvas { display: block; outline: none; touch-action: none; }
+canvas, video { display: block; outline: none; touch-action: none; }
+video { display: none; }
 #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; text-align: center; pointer-events: none; }
 #stats { position: fixed; top: 8px; left: 8px; padding: 4px 8px; background: #000a; font: 12px ui-monospace, monospace; white-space: pre; display: none; pointer-events: none; }
 #pointer { position: fixed; pointer-events: none; display: none; }
@@ -16,6 +17,7 @@ canvas { display: block; outline: none; touch-action: none; }
 </head>
 <body>
 <canvas id="screen" tabindex="0"></canvas>
+<video id="video" tabindex="0" autoplay muted playsinline disablepictureinpicture></video>
 <img id="pointer" alt="">
 <div id="status">Connecting</div>
 <div id="stats"></div>
@@ -23,8 +25,11 @@ canvas { display: block; outline: none; touch-action: none; }
 "use strict";
 // The display stream protocol is described in burrowd's h264 module. A
 // page served elsewhere can pass the stream's WebSocket URL as ?ws=.
+// ?transport=ws or ?transport=webrtc takes video one way only.
 const params = new URLSearchParams(location.search);
 const canvas = document.getElementById("screen");
+const video = document.getElementById("video");
+const transport = params.get("transport") || "auto";
 const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
 const statusEl = document.getElementById("status");
 const statsEl = document.getElementById("stats");
@@ -56,8 +61,13 @@ let lastKeyRequest = 0;
 let width = 0, height = 0, control = false, isSized = false;
 let buttons = 0;
 const pressed = new Set();
-const stats = { frames: 0, bytes: 0, since: performance.now(), latency: 0 };
+const stats = { frames: 0, bytes: 0, since: performance.now(), latency: 0, decoded: 0, freezes: 0, lastFrame: 0, interval: 0, disconnects: 0 };
 const sentAt = new Map();
+let pc = null;
+let pcTimer = 0;
+let onPeer = false;
+let lastRtc = null;
+let surface = canvas;
 
 function send(type, ...fields) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -108,6 +118,7 @@ function makeDecoder(wanted) {
       frame.close();
       send(0x86, [4, seq]);
       stats.frames++;
+      countFrame(performance.now());
       const at = sentAt.get(seq);
       if (at !== undefined) {
         stats.latency = performance.now() - at;
@@ -124,7 +135,20 @@ function makeDecoder(wanted) {
   return made;
 }
 
+// A freeze is a gap between frames longer than three times, and 150 ms
+// more than, the recent average: what WebRTC's freezeCount counts.
+function countFrame(now) {
+  stats.decoded++;
+  if (stats.lastFrame) {
+    const gap = now - stats.lastFrame;
+    if (stats.interval && gap > Math.max(3 * stats.interval, stats.interval + 150)) stats.freezes++;
+    stats.interval = stats.interval ? stats.interval * 0.9 + gap * 0.1 : gap;
+  }
+  stats.lastFrame = now;
+}
+
 function onVideo(view, data) {
+  if (transport === "webrtc" || !("VideoDecoder" in window)) return;
   const isKey = (view.getUint8(1) & 1) === 1;
   const seq = view.getUint32(2);
   const payload = data.subarray(6);
@@ -172,7 +196,7 @@ function onCursor(view, data) {
   const w = view.getUint16(1), h = view.getUint16(3);
   const hx = view.getUint16(5), hy = view.getUint16(7);
   if (!w || !h) {
-    canvas.style.cursor = "none";
+    canvas.style.cursor = video.style.cursor = "none";
     pointerEl.removeAttribute("src");
     return;
   }
@@ -181,7 +205,7 @@ function onCursor(view, data) {
   image.height = h;
   image.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset + 9, w * h * 4), w, h), 0, 0);
   const url = image.toDataURL("image/png");
-  canvas.style.cursor = control ? `url(${url}) ${hx} ${hy}, default` : "default";
+  canvas.style.cursor = video.style.cursor = control ? `url(${url}) ${hx} ${hy}, default` : "default";
   pointerEl.src = url;
   pointerEl.dataset.hx = hx;
   pointerEl.dataset.hy = hy;
@@ -191,10 +215,81 @@ function onCursorAt(view) {
   if (control) return;
   const visible = view.getUint8(5) === 1 && pointerEl.getAttribute("src");
   pointerEl.style.display = visible ? "block" : "none";
-  const rect = canvas.getBoundingClientRect();
+  const rect = surface.getBoundingClientRect();
   const scale = rect.width / (width || 1);
   pointerEl.style.left = `${rect.left + view.getUint16(1) * scale - (pointerEl.dataset.hx || 0)}px`;
   pointerEl.style.top = `${rect.top + view.getUint16(3) * scale - (pointerEl.dataset.hy || 0)}px`;
+}
+
+function show(element) {
+  surface = element;
+  canvas.style.display = element === canvas ? "block" : "none";
+  video.style.display = element === video ? "block" : "none";
+  layout();
+}
+
+function closePeer() {
+  clearTimeout(pcTimer);
+  if (pc) pc.close();
+  pc = null;
+  onPeer = false;
+  show(canvas);
+}
+
+async function openPeer() {
+  if (transport === "ws" || !("RTCPeerConnection" in window)) return;
+  closePeer();
+  const peer = new RTCPeerConnection({ bundlePolicy: "max-bundle" });
+  pc = peer;
+  const receiver = peer.addTransceiver("video", { direction: "recvonly" }).receiver;
+  if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
+  else receiver.playoutDelayHint = 0;
+  peer.ontrack = (event) => {
+    video.srcObject = new MediaStream([event.track]);
+  };
+  peer.onconnectionstatechange = () => {
+    if (pc === peer && ["failed", "closed"].includes(peer.connectionState)) peerFailed();
+  };
+  const offer = await peer.createOffer();
+  await peer.setLocalDescription(offer);
+  if (pc !== peer) return;
+  ws.send(new Uint8Array([0x88, ...new TextEncoder().encode(offer.sdp)]));
+  pcTimer = setTimeout(() => {
+    if (pc === peer && !onPeer) peerFailed();
+  }, 10000);
+}
+
+function peerFailed() {
+  const wasOnPeer = onPeer;
+  closePeer();
+  if (wasOnPeer) stats.disconnects++;
+  if (transport === "webrtc") {
+    statusEl.textContent = "WebRTC did not connect: the node may not offer it, or UDP to the node is blocked";
+    statusEl.style.display = "";
+  } else {
+    requestKeyframe();
+  }
+}
+
+function onAnswer(data) {
+  if (!pc) return;
+  const sdp = new TextDecoder().decode(data.subarray(1));
+  pc.setRemoteDescription({ type: "answer", sdp }).catch((err) => {
+    console.warn("answer:", err);
+    peerFailed();
+  });
+}
+
+function onTransport(view) {
+  if (view.getUint8(1) === 1 && pc) {
+    onPeer = true;
+    clearTimeout(pcTimer);
+    resetDecoder();
+    show(video);
+    video.play().catch(() => {});
+  } else if (pc) {
+    peerFailed();
+  }
 }
 
 function connect() {
@@ -209,6 +304,10 @@ function connect() {
   ws.onopen = () => {
     const kbps = Number(params.get("bitrate"));
     if (kbps > 0) send(0x87, [4, kbps]);
+    openPeer().catch((err) => {
+      console.warn("peer:", err);
+      peerFailed();
+    });
   };
   ws.onmessage = (event) => {
     const data = new Uint8Array(event.data);
@@ -218,9 +317,13 @@ function connect() {
       case 0x02: return onVideo(view, data);
       case 0x03: return onCursor(view, data);
       case 0x04: return onCursorAt(view);
+      case 0x05: return onAnswer(data);
+      case 0x06: return onTransport(view);
     }
   };
   ws.onclose = (event) => {
+    stats.disconnects++;
+    closePeer();
     isSized = false;
     resetDecoder();
     width = height = 0;
@@ -237,8 +340,10 @@ function connect() {
 function layout() {
   if (!width) return;
   const scale = Math.min(innerWidth / width, innerHeight / height);
-  canvas.style.width = `${Math.floor(width * scale)}px`;
-  canvas.style.height = `${Math.floor(height * scale)}px`;
+  for (const element of [canvas, video]) {
+    element.style.width = `${Math.floor(width * scale)}px`;
+    element.style.height = `${Math.floor(height * scale)}px`;
+  }
 }
 
 // For a session with control, the display follows the window: one guest
@@ -265,7 +370,7 @@ addEventListener("resize", () => {
 });
 
 function framePoint(event) {
-  const rect = canvas.getBoundingClientRect();
+  const rect = surface.getBoundingClientRect();
   const x = Math.round(((event.clientX - rect.left) / rect.width) * width);
   const y = Math.round(((event.clientY - rect.top) / rect.height) * height);
   return [Math.min(Math.max(x, 0), width - 1), Math.min(Math.max(y, 0), height - 1)];
@@ -281,17 +386,17 @@ function onPointer(event) {
   const [x, y] = framePoint(event);
   send(0x82, [2, x], [2, y], [1, buttons]);
 }
-canvas.addEventListener("pointermove", onPointer);
-canvas.addEventListener("pointerdown", (event) => {
-  canvas.focus();
-  canvas.setPointerCapture(event.pointerId);
+let wheelX = 0, wheelY = 0;
+for (const element of [canvas, video]) {
+element.addEventListener("pointermove", onPointer);
+element.addEventListener("pointerdown", (event) => {
+  element.focus();
+  element.setPointerCapture(event.pointerId);
   onPointer(event);
 });
-canvas.addEventListener("pointerup", onPointer);
-canvas.addEventListener("contextmenu", (event) => event.preventDefault());
-
-let wheelX = 0, wheelY = 0;
-canvas.addEventListener("wheel", (event) => {
+element.addEventListener("pointerup", onPointer);
+element.addEventListener("contextmenu", (event) => event.preventDefault());
+element.addEventListener("wheel", (event) => {
   if (!control) return;
   event.preventDefault();
   const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 400 : 1;
@@ -304,6 +409,7 @@ canvas.addEventListener("wheel", (event) => {
     send(0x83, [2, dx], [2, -dy]);
   }
 }, { passive: false });
+}
 
 function onKey(event, down) {
   if (!control) return;
@@ -321,14 +427,49 @@ addEventListener("blur", () => {
   pressed.clear();
 });
 
-setInterval(() => {
+// The page's numbers, also as window.burrowStats; ?stats shows them.
+async function peerStats() {
+  if (!onPeer || !pc) return null;
+  const report = await pc.getStats();
+  let rtp = null;
+  report.forEach((entry) => {
+    if (entry.type === "inbound-rtp" && entry.kind === "video") rtp = entry;
+  });
+  if (!rtp) return null;
+  const last = lastRtc && lastRtc.id === rtp.id ? lastRtc : rtp;
+  const seconds = Math.max((rtp.timestamp - last.timestamp) / 1000, 0.001);
+  const lost = (rtp.packetsLost || 0) - (last.packetsLost || 0);
+  const received = (rtp.packetsReceived || 0) - (last.packetsReceived || 0);
+  const emitted = (rtp.jitterBufferEmittedCount || 0) - (last.jitterBufferEmittedCount || 0);
+  lastRtc = rtp;
+  return {
+    fps: rtp === last ? rtp.framesPerSecond || 0 : ((rtp.framesDecoded || 0) - (last.framesDecoded || 0)) / seconds,
+    kbps: (((rtp.bytesReceived || 0) - (last.bytesReceived || 0)) * 8) / 1000 / seconds,
+    loss: lost + received > 0 ? (100 * lost) / (lost + received) : 0,
+    jitterMs: emitted > 0 ? (1000 * ((rtp.jitterBufferDelay || 0) - (last.jitterBufferDelay || 0))) / emitted : 0,
+    framesDecoded: rtp.framesDecoded || 0,
+    framesDropped: rtp.framesDropped || 0,
+    freezes: rtp.freezeCount || 0,
+    codec: rtp.decoderImplementation || "",
+  };
+}
+
+setInterval(async () => {
   const now = performance.now();
   const seconds = (now - stats.since) / 1000;
+  const peer = await peerStats().catch(() => null);
   window.burrowStats = {
-    fps: stats.frames / seconds,
-    kbps: (stats.bytes * 8) / 1000 / seconds,
+    transport: peer ? "webrtc" : "ws",
+    fps: peer ? peer.fps : stats.frames / seconds,
+    kbps: peer ? peer.kbps : (stats.bytes * 8) / 1000 / seconds,
+    lossPercent: peer ? peer.loss : 0,
+    jitterBufferMs: peer ? peer.jitterMs : 0,
     decodeMs: stats.latency,
-    codec,
+    framesDecoded: stats.decoded + (peer ? peer.framesDecoded : 0),
+    framesDropped: peer ? peer.framesDropped : 0,
+    freezes: stats.freezes + (peer ? peer.freezes : 0),
+    disconnects: stats.disconnects,
+    codec: peer ? peer.codec : codec,
     width,
     height,
     control,
@@ -336,14 +477,16 @@ setInterval(() => {
   if (params.has("stats")) {
     statsEl.style.display = "block";
     const s = window.burrowStats;
-    statsEl.textContent = `${width}x${height} ${codec}\n${s.fps.toFixed(1)} fps  ${(s.kbps / 1000).toFixed(2)} Mbps  decode ${s.decodeMs.toFixed(1)} ms`;
+    statsEl.textContent = `${s.transport} ${width}x${height} ${s.codec}\n${s.fps.toFixed(1)} fps  ${(s.kbps / 1000).toFixed(2)} Mbps  ` +
+      (peer ? `loss ${s.lossPercent.toFixed(1)}%  jitter buffer ${s.jitterBufferMs.toFixed(0)} ms` : `decode ${s.decodeMs.toFixed(1)} ms`) +
+      `\nfreezes ${s.freezes}  dropped ${s.framesDropped}  disconnects ${s.disconnects}`;
   }
   stats.frames = 0;
   stats.bytes = 0;
   stats.since = now;
 }, 1000);
 
-if (!("VideoDecoder" in window)) {
+if (!("VideoDecoder" in window) && (transport === "ws" || !("RTCPeerConnection" in window))) {
   statusEl.textContent = "This browser cannot decode H.264 here: WebCodecs needs a recent browser and a page served from localhost or over HTTPS.";
 } else {
   connect();
