@@ -484,7 +484,7 @@ fn isolate(procs: &CString) -> std::io::Result<()> {
             libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV,
             std::ptr::null(),
         ))?;
-        // The agent's /run holds its upgrade binary and state.
+        // The agent's /run holds the state it hands across an upgrade.
         check(libc::mount(
             c"tmpfs".as_ptr(),
             c"/run".as_ptr(),

@@ -22,7 +22,6 @@ pub use resume::{is_clock_disciplined, set_clock};
 pub use systemd::Namespaces;
 pub use vsock::Arrival;
 
-use std::os::unix::fs::PermissionsExt as _;
 use tonic::{Status, transport::Server};
 
 use burrow_proto::guest::v1 as guestpb;
@@ -62,13 +61,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Set in the environment of an agent that replaced itself, so the new
 /// process skips the one-time init a fresh PID 1 does: the root is already
 /// pivoted and the pseudo-filesystems are mounted, and mounting a second tmpfs
-/// over `/run` would hide the very binary it is running from.
+/// over `/run` would hide the state the old process handed over.
 const REEXEC_MARK: &str = "BURROW_GUEST_REEXEC";
 
-/// Where an upgraded agent binary is written. tmpfs, so it costs memory
-/// rather than the read-only root, and survives a snapshot with the rest of
-/// the guest's memory.
-const UPGRADE_PATH: &str = "/run/burrow-guest";
+/// Where a disk template's unit starts the agent from.
+const INSTALLED: &str = "/usr/local/bin/burrow-guest";
 /// Where the finished-command table is handed across the re-exec.
 const COMMANDS_STATE: &str = "/run/burrow-guest.commands";
 /// Where open file handles are handed across the re-exec.
@@ -319,20 +316,26 @@ pub async fn handshake(
 
 /// Replaces this agent with the binary streamed in.
 ///
-/// Written to tmpfs and verified against the digest before anything
-/// changes, then the process re-executes itself: PID 1 survives an
-/// `execve`, so the kernel sees the same init, and the host reconnects to
-/// the listener the new process binds. The caller has refused it while a
-/// command is running.
+/// Held in a sealed memory file and verified against the digest before
+/// anything changes, then the process re-executes itself from that file, so
+/// no filesystem has to allow execution: PID 1 survives an `execve`, so the
+/// kernel sees the same init, and the host reconnects to the listener the new
+/// process binds. An agent that is a disk template's service also installs
+/// the binary where its unit starts it, for the next boot. The caller has
+/// refused it while a command is running.
 pub async fn upgrade(
     mut stream: tonic::Streaming<guestpb::UpgradeChunk>,
 ) -> Result<guestpb::UpgradeResponse, Status> {
+    use nix::fcntl::{FcntlArg, SealFlag};
+    use nix::sys::memfd::{MFdFlags, memfd_create};
     use sha2::Digest as _;
-    use tokio::io::AsyncWriteExt as _;
-    let temp = format!("{UPGRADE_PATH}.{}.new", std::process::id());
-    let mut file = tokio::fs::File::create(&temp)
-        .await
-        .map_err(|err| Status::internal(format!("creating {temp}: {err}")))?;
+    use std::io::Write as _;
+    let memfd = memfd_create(
+        c"burrow-guest",
+        MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+    )
+    .map_err(|err| Status::internal(format!("memfd_create: {err}")))?;
+    let mut binary = std::fs::File::from(memfd);
     let mut hasher = sha2::Sha256::new();
     let mut expected = String::new();
     let mut written = 0usize;
@@ -341,34 +344,40 @@ pub async fn upgrade(
             expected = chunk.digest;
         }
         hasher.update(&chunk.data);
-        file.write_all(&chunk.data)
-            .await
-            .map_err(|err| Status::internal(format!("writing {temp}: {err}")))?;
+        binary
+            .write_all(&chunk.data)
+            .map_err(|err| Status::internal(format!("writing the upgrade: {err}")))?;
         written += chunk.data.len();
     }
-    file.sync_all()
-        .await
-        .map_err(|err| Status::internal(format!("syncing {temp}: {err}")))?;
-    drop(file);
     let actual = hex_lower(&hasher.finalize());
     if written == 0 || expected.is_empty() || actual != expected {
-        let _ = tokio::fs::remove_file(&temp).await;
         return Err(Status::invalid_argument(format!(
             "upgrade binary hashed as {actual}, expected {expected}"
         )));
     }
     if actual == self_digest() {
-        let _ = tokio::fs::remove_file(&temp).await;
         return Ok(guestpb::UpgradeResponse {
             is_restarting: false,
         });
     }
-    tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))
+    let seals = SealFlag::F_SEAL_SHRINK
+        | SealFlag::F_SEAL_GROW
+        | SealFlag::F_SEAL_WRITE
+        | SealFlag::F_SEAL_SEAL;
+    nix::fcntl::fcntl(&binary, FcntlArg::F_ADD_SEALS(seals))
+        .map_err(|err| Status::internal(format!("sealing the upgrade: {err}")))?;
+    let binary = if std::process::id() == 1 {
+        binary
+    } else {
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = install(&binary) {
+                tracing::warn!(%err, "the next boot starts the old agent");
+            }
+            binary
+        })
         .await
-        .map_err(|err| Status::internal(format!("chmod {temp}: {err}")))?;
-    tokio::fs::rename(&temp, UPGRADE_PATH)
-        .await
-        .map_err(|err| Status::internal(format!("installing {UPGRADE_PATH}: {err}")))?;
+        .map_err(|err| Status::internal(format!("installing the upgrade: {err}")))?
+    };
     if let Err(err) = commands::save(COMMANDS_STATE) {
         tracing::warn!(%err, "command history will not survive the upgrade");
     }
@@ -378,9 +387,8 @@ pub async fn upgrade(
     // After the response has gone out, from a plain thread: `execve`
     // replaces the whole process and must not run under the runtime that
     // is still writing the reply.
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let path = std::ffi::CString::new(UPGRADE_PATH).expect("static path");
         // SAFETY: setting an environment variable before exec, from a
         // thread that does nothing else.
         unsafe {
@@ -392,12 +400,43 @@ pub async fn upgrade(
         if let Err(err) = fs::save(FS_STATE) {
             tracing::warn!(%err, "open file handles will not survive the upgrade");
         }
-        let Err(err) = nix::unistd::execv(&path, &[path.as_c_str()]);
+        let env: Vec<_> = std::env::vars_os()
+            .filter_map(|(key, value)| {
+                let mut pair = key.into_encoded_bytes();
+                pair.push(b'=');
+                pair.extend(value.into_encoded_bytes());
+                std::ffi::CString::new(pair).ok()
+            })
+            .collect();
+        let Err(err) = nix::unistd::fexecve(&binary, &[c"burrow-guest"], &env);
         tracing::error!(%err, "re-exec failed; the old agent keeps serving");
     });
     Ok(guestpb::UpgradeResponse {
         is_restarting: true,
     })
+}
+
+/// Replaces the binary a disk template's unit starts with `binary`, whole or
+/// not at all.
+fn install(binary: &std::fs::File) -> std::io::Result<()> {
+    use std::io::Seek as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let temp = format!("{INSTALLED}.new");
+    let mut source = binary.try_clone()?;
+    source.rewind()?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o755)
+        .open(&temp)?;
+    std::io::copy(&mut source, &mut file)?;
+    file.sync_all()?;
+    std::fs::rename(&temp, INSTALLED)?;
+    let dir = std::path::Path::new(INSTALLED)
+        .parent()
+        .expect("absolute path");
+    std::fs::File::open(dir)?.sync_all()
 }
 
 async fn serve() -> anyhow::Result<()> {
