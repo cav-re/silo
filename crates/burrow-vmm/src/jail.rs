@@ -10,7 +10,7 @@ pub struct JailLayout {
     pub chroot_base: PathBuf,
 }
 
-/// The uids jailed VMMs run as, one per address block, so no two VMs on a
+/// The uids jailed VMMs run as, one per sandbox address, so no two VMs on a
 /// node share one. Each VMM's gid is its uid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UidRange {
@@ -19,10 +19,10 @@ pub struct UidRange {
 }
 
 impl UidRange {
-    /// The uid and gid of the VM holding address block `block`. Every block
+    /// The uid and gid of the VM holding the lease at `index`. Every index
     /// of a pool the node accepts is below `count`.
-    pub fn owner(&self, block: u32) -> (u32, u32) {
-        let uid = self.base + block.min(self.count.saturating_sub(1));
+    pub fn owner(&self, index: u32) -> (u32, u32) {
+        let uid = self.base + index.min(self.count.saturating_sub(1));
         (uid, uid)
     }
 
@@ -179,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn each_block_has_a_uid_of_its_own() {
+    fn each_lease_has_a_uid_of_its_own() {
         let range = UidRange {
             base: 1_400_000,
             count: 1 << 20,

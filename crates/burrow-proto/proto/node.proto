@@ -512,13 +512,13 @@ message RegisterResponse {
   bool is_cpu_baseline_pending = 9;
 }
 
-// The fleet's sandbox addresses: one /30 per sandbox out of `v4`, one /64 per
-// sandbox out of `v6` indexed by the same block, `blocks_per_node` blocks to
-// each node's slice.
+// The fleet's sandbox addresses: one address per sandbox out of `v4`, one /64
+// per sandbox out of `v6` indexed by the same index, `addresses_per_node`
+// addresses to each node's slice.
 message AddressPool {
   string v4 = 1;
   string v6 = 2;
-  uint32 blocks_per_node = 3;
+  uint32 addresses_per_node = 3;
 }
 
 // An orchestrator's public key for Access tokens, named by the `kid` in the

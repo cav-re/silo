@@ -451,7 +451,6 @@ mod tests {
         let rule = |tap: &str, id: &str| firewall::SandboxRules {
             sandbox_id: id.into(),
             tap: tap.into(),
-            host_ip: "10.99.0.5".parse().unwrap(),
             guest_ip: "10.99.0.6".parse().unwrap(),
             host_ip6: "fd99::1".parse().unwrap(),
             guest_ip6: "fd99::2".parse().unwrap(),

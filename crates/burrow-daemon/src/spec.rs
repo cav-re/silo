@@ -97,7 +97,7 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
         format!(
             "{} burrow.dns={} {} {}",
             lease.boot_args(),
-            lease.host_ip,
+            burrow_net::ipam::GATEWAY,
             crate::sandbox::guest_mode_arg(sandbox.systemd, hypervisor, false),
             crate::sandbox::guest_boot_args(
                 &config.extra_boot_args,
@@ -106,7 +106,7 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
         ),
     );
     if sandbox.is_tpm {
-        spec.devices.tpm = Some(config.tpm(id, lease.block));
+        spec.devices.tpm = Some(config.tpm(id, lease.index));
     }
     if crate::macnode::is_macos(guest_os)
         && let Err(err) = crate::macnode::apply(&mut spec, resources)
@@ -170,7 +170,7 @@ fn base(config: &NodeConfig, guest: &Guest) -> MachineSpec {
     let mut spec = MachineSpec::new(
         guest.id.to_string(),
         guest.workdir,
-        config.backend(guest.hypervisor, guest.lease.block),
+        config.backend(guest.hypervisor, guest.lease.index),
     );
     spec.guest_os = guest.guest_os;
     spec.devices.drives = crate::rootdisk::drives();

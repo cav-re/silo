@@ -23,7 +23,7 @@ use crate::policy::{Member, Transport, Verdict};
 
 const MAC: [u8; 6] = [0x02, 0x00, 0x0a, 0x63, 0x00, 0x06];
 const GUEST: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 6);
-const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 5);
+const GATEWAY: Ipv4Addr = crate::ipam::GATEWAY;
 /// Where tests pretend the internet is. Dialled at a local listener instead.
 const REMOTE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
 const WAIT: Duration = Duration::from_secs(3);
@@ -34,7 +34,6 @@ fn net() -> SandboxNet {
         mac: MAC,
         guest_ip: GUEST,
         gateway_ip: GATEWAY,
-        prefix: 30,
         dns_ip: GATEWAY,
         mtu: 1500,
     }
@@ -534,11 +533,19 @@ async fn dhcp_hands_out_the_sandbox_address() {
     let (from, port, offer) = guest.recv_udp(WAIT).await.expect("an offer");
     assert_eq!((from, port), (SocketAddr::from((GATEWAY, 67)), 68));
     let offer = DhcpPacket::new_checked(&offer[..]).unwrap();
+    let routes = offer
+        .options()
+        .find(|option| option.kind == 121)
+        .map(|option| option.data.to_vec());
+    assert_eq!(
+        routes,
+        Some(vec![32, 169, 254, 0, 1, 0, 0, 0, 0, 0, 169, 254, 0, 1])
+    );
     let offer = DhcpRepr::parse(&offer).unwrap();
     assert_eq!(offer.message_type, DhcpMessageType::Offer);
     assert_eq!(offer.your_ip, GUEST);
     assert_eq!(offer.router, Some(GATEWAY));
-    assert_eq!(offer.subnet_mask, Some(Ipv4Addr::new(255, 255, 255, 252)));
+    assert_eq!(offer.subnet_mask, Some(Ipv4Addr::BROADCAST));
     assert_eq!(offer.server_identifier, Some(GATEWAY));
     assert!(!guest.handle.is_leased());
 
@@ -1142,14 +1149,13 @@ async fn a_published_port_reaches_the_guest() {
     );
 }
 
-/// Another guest's link, at `.{guest}` with its gateway one below.
+/// Another guest's link, at `.{guest}` behind the shared gateway.
 fn net_at(guest: u8) -> SandboxNet {
     SandboxNet {
         mac: [0x02, 0x00, 10, 99, 0, guest],
         guest_ip: Ipv4Addr::new(10, 99, 0, guest),
-        gateway_ip: Ipv4Addr::new(10, 99, 0, guest - 1),
-        prefix: 30,
-        dns_ip: Ipv4Addr::new(10, 99, 0, guest - 1),
+        gateway_ip: GATEWAY,
+        dns_ip: GATEWAY,
         mtu: 1500,
     }
 }
@@ -1894,9 +1900,8 @@ async fn sandboxes_on_two_nodes_reach_each_other_over_the_mesh() {
     let b = SandboxNet {
         mac: [0x02, 0x00, 10, 99, 4, 6],
         guest_ip: Ipv4Addr::new(10, 99, 4, 6),
-        gateway_ip: Ipv4Addr::new(10, 99, 4, 5),
-        prefix: 30,
-        dns_ip: Ipv4Addr::new(10, 99, 4, 5),
+        gateway_ip: GATEWAY,
+        dns_ip: GATEWAY,
         mtu: 1500,
     };
     let mut alpha = Guest::attach_to(

@@ -943,8 +943,8 @@ mod tests {
     use super::*;
     use crate::firewall::{DropLog, SandboxRules, render_with};
 
-    const HOST: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 5);
-    const GUEST: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 6);
+    const HOST: Ipv4Addr = crate::ipam::GATEWAY;
+    const GUEST: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 6);
     const NODE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
     const CONTROL: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
 
@@ -952,7 +952,6 @@ mod tests {
         SandboxRules {
             sandbox_id: "sbx_test".into(),
             tap: "bt1".into(),
-            host_ip: HOST,
             guest_ip: GUEST,
             host_ip6: "fd99:b070:0:1::1".parse().unwrap(),
             guest_ip6: "fd99:b070:0:1::2".parse().unwrap(),
@@ -1111,8 +1110,8 @@ mod tests {
         let public = Ipv4Addr::new(93, 184, 216, 34);
         let lan = Ipv4Addr::new(10, 2, 3, 4);
         let denied_in_lan = Ipv4Addr::new(10, 2, 9, 9);
-        let peer = Ipv4Addr::new(10, 99, 4, 6);
-        let neighbour = Ipv4Addr::new(10, 99, 0, 10);
+        let peer = Ipv4Addr::new(10, 64, 4, 6);
+        let neighbour = Ipv4Addr::new(10, 64, 0, 10);
         let metadata = Ipv4Addr::new(169, 254, 169, 254);
         let control = match CONTROL {
             IpAddr::V4(v4) => v4,
@@ -1182,7 +1181,7 @@ mod tests {
             inbound: Reach::Open,
         }];
         let mut allow_pool = sandbox(Mode::Allowlist);
-        allow_pool.allow_cidrs = vec!["10.99.0.0/16".into()];
+        allow_pool.allow_cidrs = vec!["10.64.0.0/10".into()];
         allow_pool.peers = vec![Peering {
             address: peer,
             outbound: Reach::Closed,
@@ -1337,9 +1336,9 @@ mod tests {
     /// half of a flow crossing the mesh.
     #[test]
     fn the_ruleset_and_the_peer_decision_agree() {
-        let local = (Ipv4Addr::new(10, 99, 0, 5), Ipv4Addr::new(10, 99, 0, 6));
-        let neighbour = (Ipv4Addr::new(10, 99, 0, 9), Ipv4Addr::new(10, 99, 0, 10));
-        let remote = Ipv4Addr::new(10, 99, 4, 6);
+        let local = Ipv4Addr::new(10, 64, 0, 6);
+        let neighbour = Ipv4Addr::new(10, 64, 0, 10);
+        let remote = Ipv4Addr::new(10, 64, 4, 6);
         // The sender's egress, the receiver's ingress and the ports it
         // accepts on; `None` shares no network.
         let memberships: [Option<(bool, bool, &[u32])>; 6] = [
@@ -1377,10 +1376,9 @@ mod tests {
                 ],
             )
         };
-        let member = |(host, guest): (Ipv4Addr, Ipv4Addr), mode, peers: Vec<Peering>| {
+        let member = |guest: Ipv4Addr, mode, peers: Vec<Peering>| {
             let mut s = sandbox(mode);
             s.sandbox_id = format!("sbx_{guest}");
-            s.host_ip = host;
             s.guest_ip = guest;
             s.peers = peers;
             s
@@ -1408,7 +1406,7 @@ mod tests {
                             let is_denied = denial.is_some();
                             let deny = |sandbox: &mut SandboxRules, cidr: &str| {
                                 if is_pool_allowed {
-                                    sandbox.allow_cidrs = vec!["10.99.0.0/16".into()];
+                                    sandbox.allow_cidrs = vec!["10.64.0.0/10".into()];
                                 }
                                 match denial {
                                     Some(false) => sandbox.deny_cidrs = vec![cidr.into()],
@@ -1440,13 +1438,13 @@ mod tests {
                                 let mut sender = member(
                                     local,
                                     sender_mode,
-                                    peers_of(local.1, local.1, neighbour.1, membership),
+                                    peers_of(local, local, neighbour, membership),
                                 );
-                                deny(&mut sender, "10.99.0.8/29");
+                                deny(&mut sender, "10.64.0.8/29");
                                 let receiver = member(
                                     neighbour,
                                     receiver_mode,
-                                    peers_of(neighbour.1, local.1, neighbour.1, membership),
+                                    peers_of(neighbour, local, neighbour, membership),
                                 );
                                 let ruleset = render_with(
                                     &[sender.clone(), receiver.clone()],
@@ -1456,24 +1454,19 @@ mod tests {
                                 let decided = decide_peer(
                                     Some(decide(
                                         &rules_of(&sender),
-                                        local.0,
+                                        HOST,
                                         &NodeDenials::default(),
-                                        IpAddr::V4(neighbour.1),
+                                        IpAddr::V4(neighbour),
                                         transport,
                                         port,
                                     )),
                                     Some(&rules_of(&receiver)),
-                                    local.1,
+                                    local,
                                     transport,
                                     port,
                                 );
-                                let rendered = evaluate_between(
-                                    &ruleset,
-                                    local.1,
-                                    neighbour.1,
-                                    transport,
-                                    port,
-                                );
+                                let rendered =
+                                    evaluate_between(&ruleset, local, neighbour, transport, port);
                                 assert!(
                                     same_kind(decided, rendered),
                                     "local {case} {transport:?}/{port}: {decided:?} vs {rendered:?}"
@@ -1483,27 +1476,27 @@ mod tests {
                                 let mut sender = member(
                                     local,
                                     sender_mode,
-                                    peers_of(local.1, local.1, remote, membership),
+                                    peers_of(local, local, remote, membership),
                                 );
-                                deny(&mut sender, "10.99.4.0/24");
+                                deny(&mut sender, "10.64.4.0/24");
                                 let ruleset =
                                     render_with(std::slice::from_ref(&sender), &[], DropLog::Off);
                                 let decided = decide_peer(
                                     Some(decide(
                                         &rules_of(&sender),
-                                        local.0,
+                                        HOST,
                                         &NodeDenials::default(),
                                         IpAddr::V4(remote),
                                         transport,
                                         port,
                                     )),
                                     None,
-                                    local.1,
+                                    local,
                                     transport,
                                     port,
                                 );
                                 let rendered =
-                                    evaluate_between(&ruleset, local.1, remote, transport, port);
+                                    evaluate_between(&ruleset, local, remote, transport, port);
                                 assert!(
                                     same_kind(decided, rendered),
                                     "outbound {case} {transport:?}/{port}: {decided:?} vs {rendered:?}"
@@ -1513,9 +1506,9 @@ mod tests {
                                 let mut receiver = member(
                                     neighbour,
                                     receiver_mode,
-                                    peers_of(neighbour.1, remote, neighbour.1, membership),
+                                    peers_of(neighbour, remote, neighbour, membership),
                                 );
-                                deny(&mut receiver, "10.99.4.0/24");
+                                deny(&mut receiver, "10.64.4.0/24");
                                 let ruleset =
                                     render_with(std::slice::from_ref(&receiver), &[], DropLog::Off);
                                 let decided = decide_peer(
@@ -1525,13 +1518,8 @@ mod tests {
                                     transport,
                                     port,
                                 );
-                                let rendered = evaluate_between(
-                                    &ruleset,
-                                    remote,
-                                    neighbour.1,
-                                    transport,
-                                    port,
-                                );
+                                let rendered =
+                                    evaluate_between(&ruleset, remote, neighbour, transport, port);
                                 assert!(
                                     same_kind(decided, rendered),
                                     "inbound {case} {transport:?}/{port}: {decided:?} vs {rendered:?}"
@@ -1546,8 +1534,8 @@ mod tests {
         assert_eq!(checked, 3 * 2 * 3 * 6 * 3 * 7 * 3);
     }
 
-    const API: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 6);
-    const WORKER: Ipv4Addr = Ipv4Addr::new(10, 99, 4, 6);
+    const API: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 6);
+    const WORKER: Ipv4Addr = Ipv4Addr::new(10, 64, 4, 6);
 
     fn joined(address: Ipv4Addr, network: &str) -> Member {
         Member {
@@ -1747,35 +1735,35 @@ mod tests {
             inbound,
         };
         let before = [
-            peer([10, 99, 0, 10], Reach::Open, Reach::Open),
-            peer([10, 99, 0, 14], Reach::Open, Reach::Ports(vec![80])),
-            peer([10, 99, 0, 18], Reach::Open, Reach::Open),
-            peer([10, 99, 0, 22], Reach::Ports(vec![80]), Reach::Open),
+            peer([10, 64, 0, 10], Reach::Open, Reach::Open),
+            peer([10, 64, 0, 14], Reach::Open, Reach::Ports(vec![80])),
+            peer([10, 64, 0, 18], Reach::Open, Reach::Open),
+            peer([10, 64, 0, 22], Reach::Ports(vec![80]), Reach::Open),
         ];
         let after = [
-            peer([10, 99, 0, 10], Reach::Open, Reach::Ports(vec![8080])),
-            peer([10, 99, 0, 14], Reach::Open, Reach::Ports(vec![80, 443])),
-            peer([10, 99, 0, 22], Reach::Ports(vec![80]), Reach::Open),
-            peer([10, 99, 0, 26], Reach::Closed, Reach::Closed),
+            peer([10, 64, 0, 10], Reach::Open, Reach::Ports(vec![8080])),
+            peer([10, 64, 0, 14], Reach::Open, Reach::Ports(vec![80, 443])),
+            peer([10, 64, 0, 22], Reach::Ports(vec![80]), Reach::Open),
+            peer([10, 64, 0, 26], Reach::Closed, Reach::Closed),
         ];
         // Narrowed, widened, gone and new; never unchanged.
         assert_eq!(
             changed(Some(&before), &after),
             vec![
-                Ipv4Addr::new(10, 99, 0, 10),
-                Ipv4Addr::new(10, 99, 0, 14),
-                Ipv4Addr::new(10, 99, 0, 18),
-                Ipv4Addr::new(10, 99, 0, 26),
+                Ipv4Addr::new(10, 64, 0, 10),
+                Ipv4Addr::new(10, 64, 0, 14),
+                Ipv4Addr::new(10, 64, 0, 18),
+                Ipv4Addr::new(10, 64, 0, 26),
             ]
         );
         // Unknown before: every peer.
         assert_eq!(
             changed(None, &after),
             vec![
-                Ipv4Addr::new(10, 99, 0, 10),
-                Ipv4Addr::new(10, 99, 0, 14),
-                Ipv4Addr::new(10, 99, 0, 22),
-                Ipv4Addr::new(10, 99, 0, 26),
+                Ipv4Addr::new(10, 64, 0, 10),
+                Ipv4Addr::new(10, 64, 0, 14),
+                Ipv4Addr::new(10, 64, 0, 22),
+                Ipv4Addr::new(10, 64, 0, 26),
             ]
         );
     }
@@ -1796,7 +1784,7 @@ mod tests {
         let rules = Rules::new(
             "sbx",
             Mode::Allowlist,
-            &["10.99.0.0/16".into()],
+            &["10.64.0.0/10".into()],
             &[],
             Deny::default(),
             &[Peering {
@@ -1806,7 +1794,7 @@ mod tests {
             }],
         );
         let node = NodeDenials::default();
-        for to in [WORKER, Ipv4Addr::new(10, 99, 8, 6)] {
+        for to in [WORKER, Ipv4Addr::new(10, 64, 8, 6)] {
             assert!(matches!(
                 decide(&rules, HOST, &node, IpAddr::V4(to), Transport::Tcp, 5432),
                 Verdict::Deny(_)
@@ -1949,7 +1937,7 @@ mod tests {
 
     #[test]
     fn a_denied_port_beats_open_mode_and_peers_in_both_families() {
-        let peer = Ipv4Addr::new(10, 99, 4, 6);
+        let peer = Ipv4Addr::new(10, 64, 4, 6);
         let rules = Rules::new(
             "sbx",
             Mode::Open,

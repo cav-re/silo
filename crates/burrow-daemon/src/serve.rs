@@ -125,9 +125,10 @@ pub struct ServeArgs {
     #[arg(long)]
     pub tpm_state_dir: Option<PathBuf>,
     /// The first of the uids sandboxes' TPM emulators run as, each its
-    /// sandbox's own: this plus its address block, up to 2^20 more. The range
-    /// must hold no other user, the VMMs' from `--jail-uid-base` among them.
-    #[arg(long, default_value_t = 300_000)]
+    /// sandbox's own: this plus its address's index in the pool, up to 2^22
+    /// more. The range must hold no other user, the VMMs' from
+    /// `--jail-uid-base` among them.
+    #[arg(long, default_value_t = 5_600_000)]
     pub tpm_uid_base: u32,
     /// Suspend every running sandbox once the orchestrator has not confirmed
     /// what this node holds for this many seconds, and resume none until it
@@ -524,13 +525,14 @@ pub struct ServeArgs {
     #[arg(long)]
     pub jailer: Option<PathBuf>,
     /// The first of the uids jailed VMMs run as under `--jailer`, each VM's
-    /// its own: this plus its address block. Each VMM's gid is its uid. The
-    /// range must hold no other user or group, the TPM emulators' among them.
+    /// its own: this plus its address's index in the pool. Each VMM's gid is
+    /// its uid. The range must hold no other user or group, the TPM
+    /// emulators' among them.
     #[arg(long, default_value_t = 1_400_000)]
     pub jail_uid_base: u32,
     /// How many uids from `--jail-uid-base` are reserved for VMMs. At least
-    /// as many as the fleet's address pool has blocks.
-    #[arg(long, default_value_t = 1 << 20)]
+    /// as many as the fleet's address pool has addresses.
+    #[arg(long, default_value_t = burrow_net::ipam::MAX_ADDRESSES)]
     pub jail_uid_count: u32,
     /// Base directory jailed VMs run under, each in
     /// `<base>/<hypervisor>/<id>/root`.
@@ -767,8 +769,11 @@ impl ServeArgs {
     /// the VMMs' uids.
     fn tpm_uid_base(&self) -> anyhow::Result<u32> {
         let base = self.tpm_uid_base;
-        let Some(end) = base.checked_add(1 << 20).filter(|end| *end < u32::MAX) else {
-            anyhow::bail!("--tpm-uid-base {base} leaves no room for 2^20 uids");
+        let Some(end) = base
+            .checked_add(burrow_net::ipam::MAX_ADDRESSES)
+            .filter(|end| *end < u32::MAX)
+        else {
+            anyhow::bail!("--tpm-uid-base {base} leaves no room for 2^22 uids");
         };
         let jail = self.jail_uids();
         if jail.count == 0 || jail.end() >= u64::from(u32::MAX) || jail.base == 0 {
@@ -1539,7 +1544,7 @@ async fn registration_loop(
         // is created, so no address can collide with another node's.
         let assigned = match &resp.address_pool {
             Some(pool) => {
-                burrow_net::ipam::AddressPool::new(&pool.v4, &pool.v6, pool.blocks_per_node)
+                burrow_net::ipam::AddressPool::new(&pool.v4, &pool.v6, pool.addresses_per_node)
             }
             None => Err("the orchestrator gave no address pool".to_string()),
         };
@@ -3657,15 +3662,16 @@ mod tests {
             defaults.jail_uids(),
             burrow_vmm::UidRange {
                 base: 1_400_000,
-                count: 1 << 20
+                count: 1 << 22
             }
         );
-        assert_eq!(defaults.tpm_uid_base().unwrap(), 300_000);
+        assert_eq!(defaults.tpm_uid_base().unwrap(), 5_600_000);
         assert!(
-            parse(&["--jail-uid-base", "1000000"])
+            parse(&["--jail-uid-base", "2000000"])
                 .tpm_uid_base()
                 .is_err()
         );
+        assert!(parse(&["--tpm-uid-base", "300000"]).tpm_uid_base().is_err());
         assert!(parse(&["--jail-uid-base", "0"]).tpm_uid_base().is_err());
         assert!(parse(&["--jail-uid-count", "0"]).tpm_uid_base().is_err());
         assert!(

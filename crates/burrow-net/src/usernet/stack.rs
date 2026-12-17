@@ -782,9 +782,15 @@ pub(super) fn attach(
     let mut iface = Interface::new(config, &mut device, SmolInstant::from_micros(0));
     iface.update_ip_addrs(|addrs| {
         addrs
-            .push(IpCidr::new(IpAddress::from(net.gateway_ip), net.prefix))
+            .push(IpCidr::new(IpAddress::from(net.gateway_ip), 32))
             .expect("one address fits");
     });
+    // The guest is off the gateway's /32, and reached through the gateway
+    // itself as a link of one.
+    iface
+        .routes_mut()
+        .add_default_ipv4_route(net.gateway_ip)
+        .expect("one route fits");
     // Every destination is answered here: a flow is terminated in the stack
     // and carried onward by a host socket, whatever address the guest used.
     iface.set_any_ip(true);

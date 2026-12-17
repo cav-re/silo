@@ -14,7 +14,7 @@
 //! codesign --force --sign - --entitlements scripts/macos/vz.entitlements target/vz-signed/vz-usernet
 //! ```
 //!
-//! The guest gets 10.99.0.6/30 behind gateway 10.99.0.5, which resolves
+//! The guest gets 10.99.0.6/32 behind gateway 169.254.0.1, which resolves
 //! through 1.1.1.1. Its port 22 is published on `127.0.0.1:<ssh-port>`
 //! (default 2222). The policy starts as `none` and is replaced by writing one
 //! line to `<dir>/usernet.sock`:
@@ -100,9 +100,8 @@ mod macos {
         let net = SandboxNet {
             mac,
             guest_ip: Ipv4Addr::new(10, 99, 0, 6),
-            gateway_ip: Ipv4Addr::new(10, 99, 0, 5),
-            prefix: 30,
-            dns_ip: Ipv4Addr::new(10, 99, 0, 5),
+            gateway_ip: burrow_net::ipam::GATEWAY,
+            dns_ip: burrow_net::ipam::GATEWAY,
             mtu: 1500,
         };
         let audit = AuditLog::new(dir.join("egress.jsonl"), None).observed(Arc::new(

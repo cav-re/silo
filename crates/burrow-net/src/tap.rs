@@ -7,16 +7,16 @@ use crate::error::Result;
 use crate::ipam::Lease;
 
 /// Interface names are capped at 15 characters, so the name is derived from
-/// the compact block index rather than the sandbox id. It is stable for the
+/// the lease's index rather than the sandbox id. It is stable for the
 /// lifetime of a lease, which snapshot restore depends on: Firecracker
 /// requires the same host device name it was snapshotted with.
 pub fn tap_name(lease: &Lease) -> String {
-    format!("bt{}", lease.block)
+    format!("bt{}", lease.index)
 }
 
-/// Creates the tap and gives the host side of the /30 to it. A multi-queue
-/// tap takes a descriptor per queue pair, and only a VMM that opens it with
-/// `IFF_MULTI_QUEUE` can attach to it.
+/// Creates the tap, gives it the shared gateway address and routes the
+/// guest's /32 and /64 to it. A multi-queue tap takes a descriptor per queue
+/// pair, and only a VMM that opens it with `IFF_MULTI_QUEUE` can attach to it.
 ///
 /// Any pre-existing device with the same name is removed first: a leftover
 /// from an unclean shutdown would otherwise fail creation and, worse, might
@@ -130,10 +130,12 @@ mod ifreq {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::net::IpAddr;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::os::fd::AsRawFd as _;
 
-    use rtnetlink::{Handle, LinkUnspec};
+    use rtnetlink::packet_route::address::AddressScope;
+    use rtnetlink::packet_route::route::RouteScope;
+    use rtnetlink::{Handle, LinkUnspec, RouteMessageBuilder};
 
     use super::ifreq::{new_tap, settle};
     use crate::error::Result;
@@ -238,12 +240,13 @@ mod linux {
     }
 
     async fn address(handle: &Handle, name: &str, index: u32, lease: &Lease) -> Result<()> {
-        handle
+        // Link scope, so the kernel never picks the gateway as the source of
+        // anything that leaves another interface.
+        let mut gateway = handle
             .address()
-            .add(index, IpAddr::V4(lease.host_ip), lease.prefix_len)
-            .execute()
-            .await
-            .map_err(netlink)?;
+            .add(index, IpAddr::V4(crate::ipam::GATEWAY), 32);
+        gateway.message_mut().header.scope = AddressScope::Link;
+        gateway.execute().await.map_err(netlink)?;
 
         // Non-fatal: a host with IPv6 compiled out still runs sandboxes, they
         // just have no v6 link. Failing the create would take the v4 sandbox
@@ -261,6 +264,19 @@ mod linux {
         handle
             .link()
             .set(LinkUnspec::new_with_index(index).up().build())
+            .execute()
+            .await
+            .map_err(netlink)?;
+        handle
+            .route()
+            .add(
+                RouteMessageBuilder::<Ipv4Addr>::new()
+                    .destination_prefix(lease.guest_ip, 32)
+                    .output_interface(index)
+                    .scope(RouteScope::Link)
+                    .build(),
+            )
+            .replace()
             .execute()
             .await
             .map_err(netlink)?;

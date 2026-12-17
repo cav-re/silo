@@ -157,9 +157,9 @@ pub use wireguard::Mesh;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SandboxNet {
     pub mac: [u8; 6],
+    /// Held alone, a /32, with the gateway reached on-link beside it.
     pub guest_ip: Ipv4Addr,
     pub gateway_ip: Ipv4Addr,
-    pub prefix: u8,
     /// Where the guest is told to resolve. Usually the gateway.
     pub dns_ip: Ipv4Addr,
     /// IP MTU, offered over DHCP and used to size TCP segments.
@@ -174,9 +174,8 @@ impl SandboxNet {
         Self {
             mac: [0x02, 0x00, o[0], o[1], o[2], o[3]],
             guest_ip: lease.guest_ip,
-            gateway_ip: lease.host_ip,
-            prefix: lease.prefix_len,
-            dns_ip: lease.host_ip,
+            gateway_ip: crate::ipam::GATEWAY,
+            dns_ip: crate::ipam::GATEWAY,
             mtu: 1500,
         }
     }

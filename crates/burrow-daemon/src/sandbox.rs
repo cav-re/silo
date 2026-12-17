@@ -356,7 +356,7 @@ pub struct NodeConfig {
     /// Where those TPMs keep their state; `None` is `tpm/` under the data
     /// directory.
     pub tpm_state_dir: Option<PathBuf>,
-    /// The first of the uids those TPMs run as, one per address block.
+    /// The first of the uids those TPMs run as, one per address in the pool.
     pub tpm_uid_base: u32,
     /// The hypervisors this node offers, as it advertises them. A template or
     /// sandbox needing another is refused.
@@ -443,7 +443,7 @@ pub struct NodeConfig {
 pub struct JailConfig {
     pub jailer: PathBuf,
     pub layout: burrow_vmm::JailLayout,
-    /// The uids VMMs run as, one per address block.
+    /// The uids VMMs run as, one per address in the pool.
     pub uids: burrow_vmm::UidRange,
 }
 
@@ -490,10 +490,10 @@ impl NodeConfig {
         hypervisor.memory_ceiling_mib(guest_mib, self.vmm_overhead_mib(hypervisor))
     }
 
-    /// How a VM under `hypervisor` holding address block `block` is run
-    /// here: jailed, as the uid and gid of its own that the block gives it.
-    pub(crate) fn backend(&self, hypervisor: Hypervisor, block: u32) -> burrow_vmm::Backend {
-        let owner = self.jail_owner(hypervisor, block);
+    /// How a VM under `hypervisor` holding the lease at `index` is run
+    /// here: jailed, as the uid and gid of its own that the index gives it.
+    pub(crate) fn backend(&self, hypervisor: Hypervisor, index: u32) -> burrow_vmm::Backend {
+        let owner = self.jail_owner(hypervisor, index);
         match hypervisor {
             Hypervisor::Firecracker => {
                 burrow_vmm::Backend::Firecracker(burrow_vmm::FirecrackerConfig {
@@ -546,12 +546,12 @@ impl NodeConfig {
             .filter(|_| hypervisor.capabilities().is_jailable && is_jailed)
     }
 
-    /// The uid and gid a jailed VM under `hypervisor` holding address block
-    /// `block` runs as, and owns its files as: no other VM on the node has
+    /// The uid and gid a jailed VM under `hypervisor` holding the lease at
+    /// `index` runs as, and owns its files as: no other VM on the node has
     /// them.
-    pub(crate) fn jail_owner(&self, hypervisor: Hypervisor, block: u32) -> Option<(u32, u32)> {
+    pub(crate) fn jail_owner(&self, hypervisor: Hypervisor, index: u32) -> Option<(u32, u32)> {
         self.jail_for(hypervisor)?;
-        self.jail.as_ref().map(|jail| jail.uids.owner(block))
+        self.jail.as_ref().map(|jail| jail.uids.owner(index))
     }
 
     /// What `hypervisor` reports itself as, recorded on the state it writes.
@@ -564,14 +564,14 @@ impl NodeConfig {
         }
     }
 
-    /// The TPM of the sandbox `id` holding address block `block`, when its
-    /// template gives it one. Its uid is the block's, which no other sandbox
+    /// The TPM of the sandbox `id` holding the lease at `index`, when its
+    /// template gives it one. Its uid is the index's, which no other sandbox
     /// on the node holds at the same time.
-    pub(crate) fn tpm(&self, id: &str, block: u32) -> burrow_vmm::TpmSpec {
+    pub(crate) fn tpm(&self, id: &str, index: u32) -> burrow_vmm::TpmSpec {
         burrow_vmm::TpmSpec {
             swtpm: self.swtpm.clone(),
             dir: self.tpm_dir(id),
-            uid: self.tpm_uid_base + block,
+            uid: self.tpm_uid_base + index,
         }
     }
 
@@ -4510,8 +4510,8 @@ impl SandboxManager {
     /// Moves a sandbox's files into its jail when a run with `--jailer` off
     /// left them outside it. Without this the sandbox would be found with no
     /// snapshot and discarded.
-    async fn move_into_jail(&self, id: &str, hypervisor: Hypervisor, block: u32, workdir: &Path) {
-        let Some(owner) = self.config.jail_owner(hypervisor, block) else {
+    async fn move_into_jail(&self, id: &str, hypervisor: Hypervisor, index: u32, workdir: &Path) {
+        let Some(owner) = self.config.jail_owner(hypervisor, index) else {
             return;
         };
         if tokio::fs::try_exists(workdir).await.unwrap_or(true) {
@@ -4755,7 +4755,7 @@ impl SandboxManager {
             template: record.template.clone(),
             record: prost::Message::encode_to_vec(&sealed),
             state: record.state,
-            lease_block: sandbox.lease.block,
+            lease_index: sandbox.lease.index,
             tap: sandbox.tap.clone(),
             ports: ports
                 .iter()
@@ -5283,7 +5283,7 @@ impl SandboxManager {
         // Its VMM died with the last run, and the tmpfs it sealed memory
         // through with it.
         burrow_vmm::scratch::unmount(&workdir);
-        self.move_into_jail(&row.id, hypervisor, row.lease_block, &workdir)
+        self.move_into_jail(&row.id, hypervisor, row.lease_index, &workdir)
             .await;
         let layout = hypervisor.layout();
         let guest_os = burrow_vmm::GuestOs::from_record(&stored.guest_os).unwrap_or_default();
@@ -5352,7 +5352,7 @@ impl SandboxManager {
         // sweep removes only taps no sandbox kept.
         let reserved = match self.net.ipam().await {
             Ok(ipam) => ipam
-                .reserve(&row.id, row.lease_block)
+                .reserve(&row.id, row.lease_index)
                 .map(|()| ipam)
                 .map_err(|err| err.to_string()),
             Err(status) => Err(status.message().to_string()),
@@ -5361,18 +5361,18 @@ impl SandboxManager {
             Ok(ipam) => ipam,
             Err(err) => {
                 let reason = format!(
-                    "its address block {} cannot be reserved: {err}",
-                    row.lease_block
+                    "its address index {} cannot be reserved: {err}",
+                    row.lease_index
                 );
                 return self.hold(&row, stored, Some(workdir), false, reason).await;
             }
         };
         let Some(lease) = ipam.get(&row.id) else {
             ipam.release(&row.id);
-            let reason = format!("its address block {} has no lease", row.lease_block);
+            let reason = format!("its address index {} has no lease", row.lease_index);
             return self.hold(&row, stored, Some(workdir), false, reason).await;
         };
-        let owner = self.config.jail_owner(hypervisor, lease.block);
+        let owner = self.config.jail_owner(hypervisor, lease.index);
         if let Some((uid, _)) = owner {
             use std::os::unix::fs::MetadataExt as _;
             if let Ok(meta) = tokio::fs::metadata(&workdir).await
@@ -9307,7 +9307,7 @@ impl SandboxManager {
         }
         // Only now that the sandbox exists does its policy exist to render, so
         // its rules land here, before anything can reach it. The window a
-        // recycled address block inheriting the previous holder's rules would
+        // recycled address inheriting the previous holder's rules would
         // open is closed at the source instead, by [`Self::delete`] returning
         // the lease only after the render that stopped naming it.
         phases.mark("stamp");
@@ -9545,7 +9545,7 @@ impl SandboxManager {
             phases.mark("cold_boot_queue");
         }
 
-        // Networking: a private /30 on a dedicated tap. The guest configures
+        // Networking: one address on a dedicated tap. The guest configures
         // itself from the kernel command line, so no DHCP client is needed.
         // The address is taken first because the tap is named after it.
         let lease = match &standby {
@@ -9566,7 +9566,7 @@ impl SandboxManager {
                         .create_tap(
                             &lease,
                             hypervisor,
-                            self.config.jail_owner(hypervisor, lease.block),
+                            self.config.jail_owner(hypervisor, lease.index),
                         )
                         .await
                 }
@@ -9734,7 +9734,7 @@ impl SandboxManager {
                 .finish_workdir(
                     &workdir,
                     hypervisor,
-                    lease.block,
+                    lease.index,
                     true,
                     &policy.volumes,
                     &sources,
@@ -9772,7 +9772,7 @@ impl SandboxManager {
             };
             phases.mark("link");
 
-            let owner = self.config.jail_owner(hypervisor, lease.block);
+            let owner = self.config.jail_owner(hypervisor, lease.index);
             let disk = async {
                 let mut timed = burrow_vmm::Phases::start();
                 crate::warm::clone_warm_disk(snapshot, &workdir, &mut timed).await?;
@@ -9915,7 +9915,7 @@ impl SandboxManager {
                     .finish_workdir(
                         &workdir,
                         hypervisor,
-                        lease.block,
+                        lease.index,
                         is_warm,
                         &policy.volumes,
                         &sources,
@@ -10124,7 +10124,7 @@ impl SandboxManager {
             let handshake_began = std::time::Instant::now();
             // A failed handshake gets the same teardown as a failed connect. It
             // did not, and a template that reliably fails to handshake would
-            // exhaust the node's taps and address blocks one create at a time.
+            // exhaust the node's taps and addresses one create at a time.
             let (mut agent, response) = match guestconn::handshake_upgrading(
                 agent,
                 guard.vm().guest(),
@@ -10452,12 +10452,12 @@ impl SandboxManager {
             .await
             .map_err(io)?;
             self.storage
-                .finish_workdir(&workdir, hypervisor, lease.block, true, &[], &[])
+                .finish_workdir(&workdir, hypervisor, lease.index, true, &[], &[])
                 .await?;
             crate::warm::clone_warm_disk(snapshot, &workdir, &mut phases)
                 .await
                 .map_err(io)?;
-            let owner = self.config.jail_owner(hypervisor, lease.block);
+            let owner = self.config.jail_owner(hypervisor, lease.index);
             if owner.is_some() {
                 let disk = workdir.join(crate::rootdisk::ROOT_DISK);
                 burrow_vmm::beneath::own(&disk, owner, 0o600).map_err(io)?;
@@ -11682,7 +11682,7 @@ impl SandboxManager {
                     Status::internal(format!("attaching volume {}: {err}", mount.volume))
                 })?;
             }
-            if let Some(owner) = self.config.jail_owner(hypervisor, lease.block) {
+            if let Some(owner) = self.config.jail_owner(hypervisor, lease.index) {
                 // Both a fork and a snapshot restore hard-link only the
                 // template's own kernel and rootfs; the snapshot state, the
                 // memory chain and the root disk are copies (or reflinks)
@@ -11739,7 +11739,7 @@ impl SandboxManager {
             timed(self.net.create_tap(
                 &lease,
                 hypervisor,
-                self.config.jail_owner(hypervisor, lease.block)
+                self.config.jail_owner(hypervisor, lease.index)
             )),
             timed(self.rule_ahead(ruled))
         );
@@ -12386,7 +12386,7 @@ impl SandboxManager {
         // the jail has to be given them again before the VMM opens them.
         if let Some(owner) = self
             .config
-            .jail_owner(sandbox.hypervisor, sandbox.lease.block)
+            .jail_owner(sandbox.hypervisor, sandbox.lease.index)
         {
             let mut shared = crate::boot::shared();
             for (index, mount) in crate::volume::block_mounts(&policy.volumes) {
@@ -12758,7 +12758,7 @@ impl SandboxManager {
     /// lease must not be reissued while the old rules still reference it, so
     /// the rules are withdrawn before the address goes back to the pool.
     /// Releasing first left a window in which a create could take the
-    /// recycled block and inherit this sandbox's rules.
+    /// recycled address and inherit this sandbox's rules.
     async fn teardown(&self, held: Teardown) -> Result<(), Status> {
         let id = held.id.as_str();
         if let Some(vm) = held.vm
@@ -12801,7 +12801,7 @@ impl SandboxManager {
         // Only now, once the render that stopped naming this address has been
         // applied. Held back rather than skipped when that render fails: the
         // lease has to come back either way, since a node that could not reach
-        // nftables would otherwise leak a block per delete forever, and the
+        // nftables would otherwise leak an address per delete forever, and the
         // failure is already being returned to the caller and logged, which is
         // the part someone can act on.
         if held.is_leased {
@@ -13600,7 +13600,7 @@ impl SandboxManager {
                         .create_tap(
                             &lease,
                             hypervisor,
-                            self.config.jail_owner(hypervisor, lease.block),
+                            self.config.jail_owner(hypervisor, lease.index),
                         )
                         .await
                 }

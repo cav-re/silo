@@ -390,9 +390,10 @@ fn write_atomically(path: &std::path::Path, contents: &[u8]) -> std::io::Result<
 ///
 /// A clone restored from a shared warm snapshot wakes holding whatever address
 /// was baked into that snapshot. Every clone would otherwise claim the same
-/// one, and the host, which routes a distinct /30 to each tap, would have no
-/// way to deliver their traffic. The host tells each clone its real address on
-/// handshake, and `is_private` says this guest still has to take it.
+/// one, and the host, which routes each sandbox's address to its own tap,
+/// would have no way to deliver their traffic. The host tells each clone its
+/// real address on handshake, and `is_private` says this guest still has to
+/// take it.
 pub async fn apply_network(
     config: &burrow_proto::guest::v1::NetworkConfig,
     is_private: bool,

@@ -1,7 +1,7 @@
 //! Standbys: a warm snapshot restored ahead of the create that takes it.
 //!
 //! A warm create spends most of its time on work that does not depend on
-//! who is creating: an address block and the tap named after it, the jail
+//! who is creating: an address and the tap named after it, the jail
 //! with the snapshot linked and its disk cloned into it, the VMM spawned
 //! into its cgroup and the snapshot loaded, and the firewall rules that hold
 //! whatever the policy. A standby is all of that done behind the previous
@@ -13,7 +13,7 @@
 //! carries no policy: its rules drop, return, translate or count, so its tap
 //! has every packet dropped until the create that takes it binds its own. It
 //! is taken once, and one never taken is torn down whole, its rules, address
-//! block and uid going back like any sandbox's.
+//! and uid going back like any sandbox's.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

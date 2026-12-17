@@ -452,7 +452,7 @@ mod tests {
     /// speak for sandboxes another node hands out.
     #[test]
     fn a_peer_may_only_claim_a_range_inside_the_pool() {
-        for good in ["10.99.4.0/22", "10.99.8.0/24", "10.99.0.2/32"] {
+        for good in ["10.64.16.0/20", "10.99.8.0/24", "10.99.0.2/32"] {
             assert!(
                 is_valid_subnet(good, &Default::default()),
                 "{good} should be accepted"
@@ -460,11 +460,12 @@ mod tests {
         }
         for bad in [
             // Wider than a node's slice: covers ranges other nodes own.
-            "10.99.0.0/16",
-            "10.99.0.0/21",
+            "10.64.0.0/10",
+            "10.64.0.0/19",
             // Outside the pool entirely.
             "0.0.0.0/0",
-            "10.98.0.0/22",
+            "10.128.0.0/22",
+            "100.64.0.0/22",
             "192.168.0.0/22",
             // Not a CIDR at all.
             "10.99.4.0",
@@ -482,13 +483,13 @@ mod tests {
         }
     }
 
-    /// With a pool of its own, a slice is that pool's: a /20 of it where
-    /// its slices are 1024 blocks, and nothing of the default pool.
+    /// With a pool of its own, a slice is that pool's: a /22 of it where
+    /// its slices are 1024 addresses, and nothing of the default pool.
     #[test]
     fn a_custom_pool_bounds_what_a_peer_may_claim() {
         let pool = crate::ipam::AddressPool::new("100.64.0.0/16", "fd00:b070::/48", 1024).unwrap();
-        assert!(is_valid_subnet("100.64.16.0/20", &pool));
-        assert!(!is_valid_subnet("100.64.0.0/19", &pool));
+        assert!(is_valid_subnet("100.64.4.0/22", &pool));
+        assert!(!is_valid_subnet("100.64.0.0/21", &pool));
         assert!(!is_valid_subnet("10.99.4.0/22", &pool));
     }
 

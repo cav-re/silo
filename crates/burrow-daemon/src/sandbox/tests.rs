@@ -1094,7 +1094,7 @@ pub(crate) async fn manager() -> SandboxManager {
             },
             swtpm: "swtpm".into(),
             tpm_state_dir: None,
-            tpm_uid_base: 300_000,
+            tpm_uid_base: 5_600_000,
             hypervisors: vec![Hypervisor::Firecracker],
             kernels: Default::default(),
             is_nested_virt_supported: false,
@@ -1158,7 +1158,7 @@ async fn the_address_slice_is_taken_once_and_kept_while_sandboxes_exist() {
     manager.set_address_slice(pool, 1).await.unwrap();
     assert_eq!(manager.address_slice().await, Some((pool, 1)));
     let lease = manager.net.allocate_lease("sbx_a").await.unwrap();
-    assert_eq!(lease.guest_ip, std::net::Ipv4Addr::new(100, 64, 16, 2));
+    assert_eq!(lease.guest_ip, std::net::Ipv4Addr::new(100, 64, 4, 1));
     assert_eq!(lease.pool(), pool);
 
     manager
@@ -1288,7 +1288,7 @@ pub(super) async fn recovering(name: &str) -> (SandboxManager, PathBuf) {
 pub(super) fn row(
     id: &str,
     state: common::SandboxState,
-    lease_block: u32,
+    lease_index: u32,
 ) -> burrow_store::SandboxRow {
     let record = common::Sandbox {
         id: id.into(),
@@ -1302,8 +1302,8 @@ pub(super) fn row(
         template: "default".into(),
         record: prost::Message::encode_to_vec(&record),
         state: state as i32,
-        lease_block,
-        tap: format!("bt{lease_block}"),
+        lease_index,
+        tap: format!("bt{lease_index}"),
         ports: vec![],
         share: Default::default(),
         generation: 3,
@@ -1400,7 +1400,7 @@ async fn a_sandbox_whose_lease_cannot_be_reserved_is_held() {
     let foreign = row(
         id,
         common::SandboxState::Suspended,
-        burrow_net::ipam::DEFAULT_BLOCKS_PER_NODE,
+        burrow_net::ipam::DEFAULT_ADDRESSES_PER_NODE,
     );
     manager.store.put_sandbox(&foreign).await.unwrap();
 
@@ -1417,7 +1417,7 @@ async fn a_sandbox_whose_lease_cannot_be_reserved_is_held() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].state, common::SandboxState::Failed as i32);
     assert!(
-        listed[0].state_reason.contains("address block"),
+        listed[0].state_reason.contains("address index"),
         "{}",
         listed[0].state_reason
     );
@@ -1464,7 +1464,7 @@ async fn a_copy_the_store_does_not_list_is_destroyed_only_at_the_generation_repo
     let foreign = row(
         id,
         common::SandboxState::Suspended,
-        burrow_net::ipam::DEFAULT_BLOCKS_PER_NODE,
+        burrow_net::ipam::DEFAULT_ADDRESSES_PER_NODE,
     );
     manager.store.put_sandbox(&foreign).await.unwrap();
     manager.recover().await;
@@ -1682,7 +1682,7 @@ async fn an_unknown_hypervisor_keeps_the_sandbox_on_recovery() {
         template: "default".into(),
         record: prost::Message::encode_to_vec(&record),
         state: common::SandboxState::Suspended.into(),
-        lease_block: 0,
+        lease_index: 0,
         tap: "bt0".into(),
         ports: vec![],
         share: Default::default(),
@@ -3151,7 +3151,7 @@ async fn a_resume_cancels_the_upload_retries() {
 async fn a_sandbox_whose_agent_never_came_up_is_stopped_and_deletable() {
     let manager = manager().await;
     let sandbox = running("sbx_no_agent");
-    let (id, block) = (sandbox.id(), sandbox.lease.block);
+    let (id, block) = (sandbox.id(), sandbox.lease.index);
     manager
         .net
         .ipam()
@@ -3339,7 +3339,7 @@ async fn a_cold_boot_is_not_tried_for_a_sandbox_gone_or_without_a_vm() {
 async fn a_failed_handshake_without_a_vm_keeps_the_warm_snapshot() {
     let manager = manager().await;
     let sandbox = running("sbx_warm_gone");
-    let (id, block) = (sandbox.id(), sandbox.lease.block);
+    let (id, block) = (sandbox.id(), sandbox.lease.index);
     manager
         .net
         .ipam()

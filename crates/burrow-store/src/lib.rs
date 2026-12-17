@@ -50,9 +50,9 @@ pub struct SandboxRow {
     /// dependency on the proto crate and cannot drift from its definition.
     pub record: Vec<u8>,
     pub state: i32,
-    /// IPAM block index; reserved on startup so a recovered sandbox keeps its
-    /// address rather than having it handed to a new one.
-    pub lease_block: u32,
+    /// Index of its address in the pool; reserved on startup so a recovered
+    /// sandbox keeps its address rather than having it handed to a new one.
+    pub lease_index: u32,
     pub tap: String,
     /// Ports published on the node's address.
     pub ports: Vec<PortRow>,
@@ -540,6 +540,7 @@ pub struct Store {
 mod builds;
 mod leases;
 mod refuse_0_3;
+mod refuse_0_4;
 pub use builds::{BUILDING, DROPPED, FAILED, READY};
 pub use builds::{BuildRow, Finished, TagRow, TemplateRow};
 pub use leases::{
@@ -703,6 +704,7 @@ impl Store {
     /// refuses.
     pub async fn migrate(&self) -> Result<()> {
         self.refuse_unmigrated_0_3().await?;
+        self.refuse_0_4_leases().await?;
         match &self.db {
             Db::Sqlite(pool) => SQLITE_MIGRATIONS.run(pool).await?,
             // The migrator holds a Postgres advisory lock while it runs, so
@@ -742,12 +744,12 @@ impl Store {
         };
         on_pool!(self, pool => sqlx::query(
             "INSERT INTO sandboxes
-                (id, template, record, state, lease_block, tap, ports_json, suspended_at, share_json,
+                (id, template, record, state, lease_index, tap, ports_json, suspended_at, share_json,
                  generation)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (id) DO UPDATE SET
                 template=excluded.template, record=excluded.record,
-                state=excluded.state, lease_block=excluded.lease_block,
+                state=excluded.state, lease_index=excluded.lease_index,
                 tap=excluded.tap, ports_json=excluded.ports_json,
                 suspended_at=excluded.suspended_at, share_json=excluded.share_json,
                 generation=excluded.generation",
@@ -756,7 +758,7 @@ impl Store {
         .bind(&row.template)
         .bind(&row.record)
         .bind(row.state as i64)
-        .bind(row.lease_block as i64)
+        .bind(row.lease_index as i64)
         .bind(&row.tap)
         .bind(&ports)
         .bind(row.suspended_at)
@@ -802,7 +804,7 @@ impl Store {
             i64,
         );
         let rows: Vec<Raw> = on_pool!(self, pool => sqlx::query_as(
-            "SELECT id, template, record, state, lease_block, tap, ports_json, suspended_at,
+            "SELECT id, template, record, state, lease_index, tap, ports_json, suspended_at,
                     share_json, generation
              FROM sandboxes ORDER BY id",
         )
@@ -816,7 +818,7 @@ impl Store {
                     template,
                     record,
                     state,
-                    lease_block,
+                    lease_index,
                     tap,
                     ports,
                     suspended_at,
@@ -828,7 +830,7 @@ impl Store {
                         template,
                         record,
                         state: state as i32,
-                        lease_block: lease_block as u32,
+                        lease_index: lease_index as u32,
                         tap,
                         ports: split_json(&ports),
                         share: serde_json::from_str(&share).ok(),
@@ -2652,22 +2654,22 @@ impl Store {
         Ok(lost)
     }
 
-    /// The fleet's sandbox address pool: its v4 and v6 CIDRs and the blocks
-    /// in each node's slice.
+    /// The fleet's sandbox address pool: its v4 and v6 CIDRs and the
+    /// addresses in each node's slice.
     pub async fn address_pool(&self) -> Result<(String, String, u32)> {
-        let (v4, v6, blocks): (String, String, i64) = on_pool!(self, pool => sqlx::query_as(
-            "SELECT v4, v6, blocks_per_node FROM address_pool WHERE id=1",
+        let (v4, v6, addresses): (String, String, i64) = on_pool!(self, pool => sqlx::query_as(
+            "SELECT v4, v6, addresses_per_node FROM address_pool WHERE id=1",
         )
         .fetch_one(pool)
         .await)?;
-        Ok((v4, v6, blocks as u32))
+        Ok((v4, v6, addresses as u32))
     }
 
     /// Changes the fleet's sandbox address pool, unless a sandbox is placed
     /// anywhere, since every one has an address from the pool it replaces.
     /// Every node is forgotten with it, so each registers again and is given
     /// the new one. False, changing nothing, while a sandbox is placed.
-    pub async fn change_address_pool(&self, v4: &str, v6: &str, blocks: u32) -> Result<bool> {
+    pub async fn change_address_pool(&self, v4: &str, v6: &str, addresses: u32) -> Result<bool> {
         on_pool!(self, pool => {
             let mut tx = pool.begin_write().await?;
             let (placed,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM placements")
@@ -2677,10 +2679,10 @@ impl Store {
                 tx.rollback().await?;
                 return Ok(false);
             }
-            sqlx::query("UPDATE address_pool SET v4=$1, v6=$2, blocks_per_node=$3 WHERE id=1")
+            sqlx::query("UPDATE address_pool SET v4=$1, v6=$2, addresses_per_node=$3 WHERE id=1")
                 .bind(v4)
                 .bind(v6)
-                .bind(i64::from(blocks))
+                .bind(i64::from(addresses))
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("DELETE FROM nodes").execute(&mut *tx).await?;
@@ -3553,7 +3555,7 @@ mod tests {
             template: "default".into(),
             record: Vec::new(),
             state: 2,
-            lease_block: block,
+            lease_index: block,
             tap: format!("bt{block}"),
             ports: vec![PortRow {
                 host_port: 20000,
@@ -3608,7 +3610,7 @@ mod tests {
         store.put_sandbox(&row("sbx_a", 1)).await.unwrap();
         let listed = store.list_sandboxes().await.unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].lease_block, 1);
+        assert_eq!(listed[0].lease_index, 1);
         assert_eq!(listed[0].tap, "bt1");
         assert_eq!(
             listed[0].ports,
@@ -4472,14 +4474,15 @@ mod tests {
         }
     }
 
-    /// A store starts on the pool fleets had before it was configurable, and
-    /// changes it only while no sandbox is placed, forgetting every node.
+    /// A store starts on the pool fleets had before it was configurable, its
+    /// slices counted in addresses, and changes it only while no sandbox is
+    /// placed, forgetting every node.
     #[tokio::test]
     async fn the_address_pool_changes_only_while_nothing_is_placed() {
         let store = Store::open_in_memory().await.unwrap();
         assert_eq!(
             store.address_pool().await.unwrap(),
-            ("10.99.0.0/16".into(), "fd99:b070::/48".into(), 256)
+            ("10.99.0.0/16".into(), "fd99:b070::/48".into(), 1024)
         );
         let node = NodeRow {
             id: "n1".into(),
@@ -4496,7 +4499,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(store.address_pool().await.unwrap().2, 256);
+        assert_eq!(store.address_pool().await.unwrap().2, 1024);
         assert_eq!(store.list_nodes().await.unwrap().len(), 1);
 
         store.remove_placement("sbx_a").await.unwrap();

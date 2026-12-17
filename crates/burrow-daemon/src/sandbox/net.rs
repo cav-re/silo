@@ -250,11 +250,11 @@ impl Net {
             .map_err(|err| Status::resource_exhausted(format!("address allocation: {err}")))
     }
 
-    /// Gives a sandbox's address block back to the pool and forgets every
+    /// Gives a sandbox's address back to the pool and forgets every
     /// connection conntrack still associates with it.
     ///
     /// The ruleset stops new packets, but conntrack keeps an established
-    /// flow's NAT binding for days, and the block is reissued to the very
+    /// flow's NAT binding for days, and the address is reissued to the very
     /// next create. Without the flush, a tenant that inherits the address
     /// also inherits the previous sandbox's live connections, whatever its
     /// own policy says.
@@ -363,9 +363,9 @@ impl Net {
         (is_always || !public_addresses.is_empty()).then(|| {
             burrow_proto::guest::v1::NetworkConfig {
                 ip: lease.guest_ip.to_string(),
-                prefix_len: lease.prefix_len as u32,
-                gateway: lease.host_ip.to_string(),
-                dns: lease.host_ip.to_string(),
+                prefix_len: 32,
+                gateway: burrow_net::ipam::GATEWAY.to_string(),
+                dns: burrow_net::ipam::GATEWAY.to_string(),
                 ip6: lease.guest_ip6().to_string(),
                 prefix_len6: lease.prefix_len6() as u32,
                 gateway6: lease.host_ip6().to_string(),
@@ -425,7 +425,7 @@ impl Net {
             firewall::IngressState::Closed
         };
         if !out.v4.is_empty() || !out.v6.is_empty() {
-            out.mark = firewall::egress_mark(sandbox.lease.block);
+            out.mark = firewall::egress_mark(sandbox.lease.index);
         }
         out
     }
@@ -643,7 +643,6 @@ impl Net {
                 firewall::SandboxRules {
                     sandbox_id: sandbox.id().to_string(),
                     tap: sandbox.tap.clone(),
-                    host_ip: sandbox.lease.host_ip,
                     guest_ip: own_ip,
                     host_ip6: sandbox.lease.host_ip6(),
                     guest_ip6: sandbox.lease.guest_ip6(),
@@ -1000,7 +999,7 @@ impl Net {
             else {
                 continue;
             };
-            // Only burrow's own taps, which are named `bt<block>`.
+            // Only burrow's own taps, which are named `bt<index>`.
             if !name.starts_with("bt")
                 || name.len() == 2
                 || !name[2..].bytes().all(|b| b.is_ascii_digit())
@@ -1067,13 +1066,12 @@ impl Net {
             ));
         }
         if let Some(jail) = &self.config.jail
-            && pool.blocks() > jail.uids.count
+            && pool.addresses() > jail.uids.count
         {
             return Err(format!(
-                "the pool {} has {} address blocks, more than --jail-uid-count {} gives VMMs \
-                 uids for",
+                "the pool {} has {} addresses, more than --jail-uid-count {} gives VMMs uids for",
                 pool.cidr(),
-                pool.blocks(),
+                pool.addresses(),
                 jail.uids.count
             ));
         }

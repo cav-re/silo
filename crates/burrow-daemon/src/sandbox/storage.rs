@@ -352,7 +352,7 @@ impl Storage {
         &self,
         workdir: &Path,
         hypervisor: Hypervisor,
-        block: u32,
+        lease_index: u32,
         is_warm: bool,
         volumes: &[common::VolumeMount],
         sources: &[PathBuf],
@@ -366,7 +366,7 @@ impl Storage {
                 Status::internal(format!("attaching volume {}: {err}", mount.volume))
             })?;
         }
-        let Some(owner) = self.config.jail_owner(hypervisor, block) else {
+        let Some(owner) = self.config.jail_owner(hypervisor, lease_index) else {
             return Ok(());
         };
         let mut shared = crate::boot::shared();
@@ -398,7 +398,7 @@ impl Storage {
     ) -> Result<(), Status> {
         let Some((uid, gid)) = self
             .config
-            .jail_owner(sandbox.hypervisor, sandbox.lease.block)
+            .jail_owner(sandbox.hypervisor, sandbox.lease.index)
         else {
             return Ok(());
         };

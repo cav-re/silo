@@ -1,7 +1,7 @@
 //! Sandbox networking: address allocation, tap devices, and firewall policy,
 //! with [`usernet`] enforcing the same policy where there is no nftables.
 //!
-//! The topology is one routed /30 per sandbox on its own tap, with no shared
+//! The topology is one routed /32 per sandbox on its own tap, with no shared
 //! bridge; see [`ipam`] for why.
 
 mod error;

@@ -45,12 +45,8 @@ pub fn steps(
 
     let address = format!("address={ip}");
     let mask = format!("mask={}", mask(config.prefix_len));
-    let gateway = if config.gateway.is_empty() {
-        "gateway=none".to_string()
-    } else {
-        format!("gateway={}", config.gateway.parse::<Ipv4Addr>()?)
-    };
     let name = format!("name={interface}");
+    let iface = format!("interface={interface}");
     out.push(step(
         true,
         &[
@@ -62,9 +58,52 @@ pub fn steps(
             "source=static",
             &address,
             &mask,
-            &gateway,
+            "gateway=none",
         ],
     ));
+
+    // The address is a /32 and the gateway is outside it, which a static
+    // gateway cannot be: the gateway is routed on the link and the default
+    // route goes through it. Both are removed first, so a restore that finds
+    // them in place adds them again.
+    if !config.gateway.is_empty() {
+        let gateway: Ipv4Addr = config.gateway.parse()?;
+        let on_link = format!("prefix={gateway}/32");
+        let nexthop = format!("nexthop={gateway}");
+        let routes = [
+            (on_link.as_str(), "nexthop=0.0.0.0"),
+            ("prefix=0.0.0.0/0", nexthop.as_str()),
+        ];
+        for (prefix, nexthop) in routes.iter().rev() {
+            out.push(step(
+                false,
+                &[
+                    "interface",
+                    "ipv4",
+                    "delete",
+                    "route",
+                    prefix,
+                    &iface,
+                    nexthop,
+                ],
+            ));
+        }
+        for (prefix, nexthop) in routes {
+            out.push(step(
+                true,
+                &[
+                    "interface",
+                    "ipv4",
+                    "add",
+                    "route",
+                    prefix,
+                    &iface,
+                    nexthop,
+                    "store=active",
+                ],
+            ));
+        }
+    }
 
     // Beside the private address and never chosen as a source on its own,
     // so the gateway's resolver and private-network peers keep seeing the
@@ -109,7 +148,6 @@ pub fn steps(
         ],
     ));
 
-    let iface = format!("interface={interface}");
     for held in held_v6 {
         let address = format!("address={held}");
         out.push(step(
@@ -169,10 +207,10 @@ mod tests {
 
     fn config() -> NetworkConfig {
         NetworkConfig {
-            ip: "10.0.0.2".into(),
-            prefix_len: 30,
-            gateway: "10.0.0.1".into(),
-            dns: "10.0.0.1".into(),
+            ip: "10.64.0.2".into(),
+            prefix_len: 32,
+            gateway: "169.254.0.1".into(),
+            dns: "169.254.0.1".into(),
             ..Default::default()
         }
     }
@@ -185,20 +223,48 @@ mod tests {
         assert_eq!(mask(0), Ipv4Addr::new(128, 0, 0, 0));
     }
 
+    /// A /32 cannot hold its gateway, so the gateway is routed on the link
+    /// and the default route set through it, each replacing any left from
+    /// before a restore.
     #[test]
-    fn ipv4_is_set_static_with_its_gateway_and_dns() {
+    fn ipv4_is_one_address_behind_an_on_link_gateway() {
         let steps = steps(7, &config(), &[]).unwrap();
+        let lines: Vec<(String, bool)> = steps
+            .iter()
+            .map(|step| (step.args.join(" "), step.is_required))
+            .collect();
+        let expected = [
+            (
+                "interface ipv4 set address name=7 source=static address=10.64.0.2 mask=255.255.255.255 gateway=none",
+                true,
+            ),
+            (
+                "interface ipv4 delete route prefix=0.0.0.0/0 interface=7 nexthop=169.254.0.1",
+                false,
+            ),
+            (
+                "interface ipv4 delete route prefix=169.254.0.1/32 interface=7 nexthop=0.0.0.0",
+                false,
+            ),
+            (
+                "interface ipv4 add route prefix=169.254.0.1/32 interface=7 nexthop=0.0.0.0 store=active",
+                true,
+            ),
+            (
+                "interface ipv4 add route prefix=0.0.0.0/0 interface=7 nexthop=169.254.0.1 store=active",
+                true,
+            ),
+            (
+                "interface ipv4 set dnsservers name=7 source=static address=169.254.0.1 register=none validate=no",
+                true,
+            ),
+            // No v6 link: only the stale default route goes.
+            ("interface ipv6 delete route prefix=::/0 interface=7", false),
+        ];
         assert_eq!(
-            steps[0].args.join(" "),
-            "interface ipv4 set address name=7 source=static address=10.0.0.2 mask=255.255.255.252 gateway=10.0.0.1"
+            lines,
+            expected.map(|(line, is_required)| (line.to_string(), is_required))
         );
-        assert_eq!(
-            steps[1].args.join(" "),
-            "interface ipv4 set dnsservers name=7 source=static address=10.0.0.1 register=none validate=no"
-        );
-        // No v6 link: only the stale default route goes.
-        assert_eq!(steps.len(), 3);
-        assert!(!steps[2].is_required);
     }
 
     #[test]

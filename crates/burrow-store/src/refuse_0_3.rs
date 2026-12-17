@@ -51,7 +51,7 @@ impl Store {
     }
 
     /// The newest migration applied, `None` before the first.
-    async fn applied(&self) -> Option<i64> {
+    pub(super) async fn applied(&self) -> Option<i64> {
         let applied: sqlx::Result<(Option<i64>,)> = on_pool!(self, pool => sqlx::query_as(
             "SELECT MAX(version) FROM _sqlx_migrations WHERE success",
         )

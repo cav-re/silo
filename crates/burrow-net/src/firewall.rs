@@ -79,7 +79,6 @@ pub struct SandboxRules {
     /// the source address it cannot be forged from inside the guest, which is
     /// why every policy decision keys off it.
     pub tap: String,
-    pub host_ip: Ipv4Addr,
     pub guest_ip: Ipv4Addr,
     /// The same link's IPv6 addresses. A guest may talk to its gateway over
     /// them and nothing else: v6 is not forwarded, because the egress proxy
@@ -179,9 +178,10 @@ pub enum IngressState {
 /// The NFQUEUE a suspended sandbox's first admitted packet waits in.
 pub const WAKE_QUEUE: u16 = 7100;
 
-/// The mark the proxy's upstream sockets carry for the sandbox on `block`.
-pub fn egress_mark(block: u32) -> u32 {
-    0x0b70_0000 | block
+/// The mark the proxy's upstream sockets carry for the sandbox on lease
+/// `index`, below [`crate::ipam::MAX_ADDRESSES`].
+pub fn egress_mark(index: u32) -> u32 {
+    0x0b40_0000 | index
 }
 
 /// `address/prefix` with the host bits cleared, which nft insists on.
@@ -650,7 +650,7 @@ pub fn binding(sandbox: &SandboxRules) -> Option<Binding> {
     use crate::nfset::{Element, Family};
     let v4 = |address: Ipv4Addr| address.octets().to_vec();
     let v6 = |address: Ipv6Addr| address.octets().to_vec();
-    let pair4 = [v4(sandbox.guest_ip), v4(sandbox.host_ip)].concat();
+    let pair4 = [v4(sandbox.guest_ip), v4(crate::ipam::GATEWAY)].concat();
     let pair6 = [v6(sandbox.guest_ip6), v6(sandbox.host_ip6)].concat();
     let filter = |set, key| Element {
         family: Family::Inet,
@@ -1162,7 +1162,7 @@ fn render_host_input(out: &mut String, sandboxes: &[SandboxRules], log: DropLog)
 }
 
 fn tohost_rules(out: &mut String, sandbox: &SandboxRules, verb: &str) {
-    let (guest, host) = (sandbox.guest_ip, sandbox.host_ip);
+    let (guest, host) = (sandbox.guest_ip, crate::ipam::GATEWAY);
 
     // The resolver is burrow's own and records every lookup, so every mode
     // reaches it. Without egress it answers private network names and
@@ -2281,8 +2281,7 @@ mod tests {
         SandboxRules {
             sandbox_id: "sbx_test".into(),
             tap: "bt1".into(),
-            host_ip: Ipv4Addr::new(10, 99, 0, 5),
-            guest_ip: Ipv4Addr::new(10, 99, 0, 6),
+            guest_ip: Ipv4Addr::new(10, 64, 0, 6),
             host_ip6: "fd99:b070:0:1::1".parse().unwrap(),
             guest_ip6: "fd99:b070:0:1::2".parse().unwrap(),
             pool: Default::default(),
@@ -2325,18 +2324,18 @@ mod tests {
                     "{line}"
                 );
             }
-            assert!(premade.contains("antispoof iifname \"bt1\" ip saddr 10.99.0.6 return"));
-            assert!(premade.contains("ip saddr 10.99.0.6 ip daddr 169.254.0.0/16"));
-            assert!(premade.contains("allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16"));
-            assert!(premade.contains("counter name \"tx_10_99_0_6\""));
+            assert!(premade.contains("antispoof iifname \"bt1\" ip saddr 10.64.0.6 return"));
+            assert!(premade.contains("ip saddr 10.64.0.6 ip daddr 169.254.0.0/16"));
+            assert!(premade.contains("allow ip saddr 10.64.0.6 ip daddr 10.64.0.0/10"));
+            assert!(premade.contains("counter name \"tx_10_64_0_6\""));
         }
         let full = render(&[standby()]);
-        assert!(!full.contains("ip saddr 10.99.0.6 accept"));
+        assert!(!full.contains("ip saddr 10.64.0.6 accept"));
         assert!(!full.contains("ip6 saddr fd99:b070:0:1::2 accept"));
-        assert!(!full.contains("ip saddr 10.99.0.6 ip daddr 10.99.0.5"));
-        assert!(!full.contains("ip saddr 10.99.0.6 tcp dport"));
-        assert!(full.contains("ip saddr 10.99.0.6 ip daddr 169.254.0.0/16 drop"));
-        assert!(full.contains("allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop"));
+        assert!(!full.contains("ip saddr 10.64.0.6 ip daddr 169.254.0.1"));
+        assert!(!full.contains("ip saddr 10.64.0.6 tcp dport"));
+        assert!(full.contains("ip saddr 10.64.0.6 ip daddr 169.254.0.0/16 drop"));
+        assert!(full.contains("allow ip saddr 10.64.0.6 ip daddr 10.64.0.0/10 drop"));
     }
 
     /// A policy that is a mode alone is bound to a standby's rules by set
@@ -2352,8 +2351,8 @@ mod tests {
                 .map(|element| (element.set, element.key))
                 .collect()
         };
-        let guest = vec![10, 99, 0, 6];
-        let pair = vec![10, 99, 0, 6, 10, 99, 0, 5];
+        let guest = vec![10, 64, 0, 6];
+        let pair = vec![10, 64, 0, 6, 169, 254, 0, 1];
         let guest6: Vec<u8> = "fd99:b070:0:1::2"
             .parse::<Ipv6Addr>()
             .unwrap()
@@ -2435,10 +2434,10 @@ mod tests {
                 < at("sandbox ct state established,related accept")
         );
         assert!(
-            at("allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16") < at("ip saddr @open4 accept")
+            at("allow ip saddr 10.64.0.6 ip daddr 10.64.0.0/10") < at("ip saddr @open4 accept")
         );
         assert!(
-            at("allow ip6 saddr fd99:b070:0:1::2 ip6 daddr fd99:b070::/48")
+            at("allow ip6 saddr fd99:b070:0:1::2 ip6 daddr fd99:b070::/42")
                 < at("ip6 saddr @open6 accept")
         );
         assert!(at("tohost ip saddr . ip daddr @dns4 udp dport 53 accept") < at("tohost drop"));
@@ -2452,17 +2451,17 @@ mod tests {
         let mut rules = sandbox(Mode::Open);
         rules.deny_cidrs = vec!["192.0.2.0/24".into()];
         let script = render_binding(&rules, DropLog::Off).unwrap();
-        assert!(script.contains("ip saddr 10.99.0.6 ip daddr 192.0.2.0/24 drop"));
-        assert!(script.contains("allow ip saddr 10.99.0.6 accept"));
+        assert!(script.contains("ip saddr 10.64.0.6 ip daddr 192.0.2.0/24 drop"));
+        assert!(script.contains("allow ip saddr 10.64.0.6 accept"));
         assert!(script.contains("allow ip6 saddr fd99:b070:0:1::2 accept"));
         assert!(
-            script.contains("tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 udp dport 53 accept")
+            script.contains("tohost ip saddr 10.64.0.6 ip daddr 169.254.0.1 udp dport 53 accept")
         );
         for absent in [
             "antispoof",
             METER_TABLE,
             "masquerade",
-            "10.99.0.0/16",
+            "10.64.0.0/10",
             "169.254.0.0/16",
         ] {
             assert!(!script.contains(absent), "{absent}");
@@ -2575,24 +2574,24 @@ mod tests {
         let ruleset = render(&[public(Mode::Open)]);
         assert!(ruleset.contains("antispoof iifname \"bt1\" ip saddr 203.0.113.17 return"));
         assert!(ruleset.contains("antispoof iifname \"bt1\" ip6 saddr 2001:db8:100:1::/64 return"));
-        assert!(ruleset.contains("allow ip saddr { 10.99.0.6, 203.0.113.17 } accept"));
+        assert!(ruleset.contains("allow ip saddr { 10.64.0.6, 203.0.113.17 } accept"));
         // The private address leaves translated to the public one, not the node's.
         assert!(
-            ruleset.contains("ip saddr 10.99.0.6 ip daddr != 10.99.0.0/16 snat to 203.0.113.17")
+            ruleset.contains("ip saddr 10.64.0.6 ip daddr != 10.64.0.0/10 snat to 203.0.113.17")
         );
-        assert!(!ruleset.contains("ip saddr 10.99.0.6 ip daddr != 10.99.0.0/16 masquerade"));
+        assert!(!ruleset.contains("ip saddr 10.64.0.6 ip daddr != 10.64.0.0/10 masquerade"));
         assert!(ruleset.contains(
-            "ip6 saddr fd99:b070:0:1::2 ip6 daddr != fd99:b070::/48 snat to 2001:db8:100:1::1"
+            "ip6 saddr fd99:b070:0:1::2 ip6 daddr != fd99:b070::/42 snat to 2001:db8:100:1::1"
         ));
         assert!(
-            !ruleset.contains("ip6 saddr fd99:b070:0:1::2 ip6 daddr != fd99:b070::/48 masquerade")
+            !ruleset.contains("ip6 saddr fd99:b070:0:1::2 ip6 daddr != fd99:b070::/42 masquerade")
         );
         // So do the proxy's upstream connections for it.
         assert!(ruleset.contains(
-            "postrouting meta mark 0xb700001 ip daddr != 10.99.0.0/16 snat to 203.0.113.17"
+            "postrouting meta mark 0xb400001 ip daddr != 10.64.0.0/10 snat to 203.0.113.17"
         ));
         assert!(ruleset.contains(
-            "postrouting meta mark 0xb700001 ip6 daddr != fd99:b070::/48 snat to 2001:db8:100:1::1"
+            "postrouting meta mark 0xb400001 ip6 daddr != fd99:b070::/42 snat to 2001:db8:100:1::1"
         ));
     }
 
@@ -2606,7 +2605,7 @@ mod tests {
             .find("sandbox ct state established,related accept")
             .unwrap();
         let smtp = ruleset
-            .find("sandbox ip saddr { 10.99.0.6, 203.0.113.17 } ct direction original tcp dport 25 drop")
+            .find("sandbox ip saddr { 10.64.0.6, 203.0.113.17 } ct direction original tcp dport 25 drop")
             .unwrap();
         assert!(smtp < established);
         assert!(
@@ -2615,17 +2614,17 @@ mod tests {
         );
         assert!(
             ruleset.contains(
-                "sandbox ip saddr { 10.99.0.6, 203.0.113.17 } ip daddr 192.0.2.0/24 drop"
+                "sandbox ip saddr { 10.64.0.6, 203.0.113.17 } ip daddr 192.0.2.0/24 drop"
             )
         );
         assert!(
-            ruleset.contains("ip saddr { 10.99.0.6, 203.0.113.17 } ip daddr 169.254.0.0/16 drop")
+            ruleset.contains("ip saddr { 10.64.0.6, 203.0.113.17 } ip daddr 169.254.0.0/16 drop")
         );
         rules.deny_ports.clear();
         rules.public.is_smtp4_allowed = true;
         let ruleset = render(&[rules]);
         assert!(!ruleset.contains(
-            "ip saddr { 10.99.0.6, 203.0.113.17 } ct direction original tcp dport 25 drop"
+            "ip saddr { 10.64.0.6, 203.0.113.17 } ct direction original tcp dport 25 drop"
         ));
     }
 
@@ -2700,7 +2699,7 @@ mod tests {
     fn only_open_mode_masquerades_general_traffic() {
         assert!(
             render(&[sandbox(Mode::Open)])
-                .contains("ip saddr 10.99.0.6 ip daddr != 10.99.0.0/16 masquerade")
+                .contains("ip saddr 10.64.0.6 ip daddr != 10.64.0.0/10 masquerade")
         );
         // Allowlist masquerades nothing. Everything it sends is either
         // redirected to the proxy, which opens its own upstream connection, or
@@ -2726,17 +2725,17 @@ mod tests {
             }
         }
         // Reaching arbitrary hosts is still refused in allowlist mode.
-        assert!(!render(&[sandbox(Mode::Allowlist)]).contains("allow ip saddr 10.99.0.6 accept"));
+        assert!(!render(&[sandbox(Mode::Allowlist)]).contains("allow ip saddr 10.64.0.6 accept"));
     }
 
     #[test]
     fn allowlist_mode_redirects_web_traffic_to_the_proxy() {
         let ruleset = render(&[sandbox(Mode::Allowlist)]);
         assert!(ruleset.contains(&format!(
-            "prerouting ip saddr 10.99.0.6 tcp dport {{ 80, 443 }} redirect to :{PROXY_PORT}"
+            "prerouting ip saddr 10.64.0.6 tcp dport {{ 80, 443 }} redirect to :{PROXY_PORT}"
         )));
         // Other modes must not be silently proxied.
-        let redirect = "ip saddr 10.99.0.6 tcp dport { 80, 443 } redirect";
+        let redirect = "ip saddr 10.64.0.6 tcp dport { 80, 443 } redirect";
         assert!(!render(&[sandbox(Mode::Open)]).contains(redirect));
         assert!(!render(&[sandbox(Mode::None)]).contains(redirect));
     }
@@ -2745,13 +2744,13 @@ mod tests {
     fn allowlist_mode_permits_only_proxy_and_dns_on_the_host() {
         let ruleset = render(&[sandbox(Mode::Allowlist)]);
         assert!(ruleset.contains(&format!(
-            "tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 tcp dport {PROXY_PORT} accept"
+            "tohost ip saddr 10.64.0.6 ip daddr 169.254.0.1 tcp dport {PROXY_PORT} accept"
         )));
         assert!(ruleset.contains(&format!(
-            "tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 udp dport {DNS_PORT} accept"
+            "tohost ip saddr 10.64.0.6 ip daddr 169.254.0.1 udp dport {DNS_PORT} accept"
         )));
         // No blanket egress accept for the guest address.
-        assert!(!ruleset.contains("allow ip saddr 10.99.0.6 accept"));
+        assert!(!ruleset.contains("allow ip saddr 10.64.0.6 accept"));
     }
 
     #[test]
@@ -2772,14 +2771,14 @@ mod tests {
     fn a_remote_peer_is_reachable_in_both_directions() {
         let mut s = sandbox(Mode::None);
         // An address outside this node's own slice: it lives on another node.
-        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 4, 6)]);
+        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 64, 4, 6)]);
         let ruleset = render(&[s]);
 
-        assert!(ruleset.contains("ip saddr 10.99.0.6 ip daddr 10.99.4.6 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept"));
+        assert!(ruleset.contains("ip saddr 10.64.0.6 ip daddr 10.64.4.6 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept"));
         // The inbound rule is what lets a connection *started* by the remote
         // peer through: it arrives over the mesh with no conntrack entry, so
         // the established rule does not cover it.
-        assert!(ruleset.contains("ip saddr 10.99.4.6 ip daddr 10.99.0.6 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept"));
+        assert!(ruleset.contains("ip saddr 10.64.4.6 ip daddr 10.64.0.6 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept"));
     }
 
     #[test]
@@ -2790,15 +2789,15 @@ mod tests {
         let ruleset = render(&[sandbox(Mode::Open)]);
         assert!(ruleset.contains(&format!("forward iifname \"{TAP_PREFIX}*\" jump sandbox")));
         assert!(ruleset.contains(&format!("input iifname \"{TAP_PREFIX}*\" jump tohost")));
-        assert!(!ruleset.contains("forward ip saddr 10.99.0.0/16 jump"));
-        assert!(!ruleset.contains("input ip saddr 10.99.0.0/16 jump"));
+        assert!(!ruleset.contains("forward ip saddr 10.64.0.0/10 jump"));
+        assert!(!ruleset.contains("input ip saddr 10.64.0.0/10 jump"));
     }
 
     #[test]
     fn forged_source_addresses_are_dropped_on_both_hooks() {
         let ruleset = render(&[sandbox(Mode::Open)]);
         // Only this sandbox's own address is let through on its own tap...
-        assert!(ruleset.contains("antispoof iifname \"bt1\" ip saddr 10.99.0.6 return"));
+        assert!(ruleset.contains("antispoof iifname \"bt1\" ip saddr 10.64.0.6 return"));
         // ...and anything else arriving on a burrow tap is dropped.
         assert!(ruleset.contains(&format!("antispoof iifname \"{TAP_PREFIX}*\" counter log")));
         // The check must run before policy is evaluated on either hook.
@@ -2823,18 +2822,18 @@ mod tests {
     fn a_sandbox_cannot_borrow_another_sandboxes_address() {
         let mut a = sandbox(Mode::Open);
         a.tap = "bt1".into();
-        a.guest_ip = Ipv4Addr::new(10, 99, 0, 6);
+        a.guest_ip = Ipv4Addr::new(10, 64, 0, 6);
         let mut b = sandbox(Mode::Open);
         b.sandbox_id = "sbx_other".into();
         b.tap = "bt2".into();
-        b.guest_ip = Ipv4Addr::new(10, 99, 0, 10);
+        b.guest_ip = Ipv4Addr::new(10, 64, 0, 10);
 
         let ruleset = render(&[a, b]);
         // Each address is bound to exactly one tap, so B's address arriving on
         // A's tap matches no `return` and falls to the drop.
-        assert!(ruleset.contains("antispoof iifname \"bt1\" ip saddr 10.99.0.6 return"));
-        assert!(ruleset.contains("antispoof iifname \"bt2\" ip saddr 10.99.0.10 return"));
-        assert!(!ruleset.contains("antispoof iifname \"bt1\" ip saddr 10.99.0.10 return"));
+        assert!(ruleset.contains("antispoof iifname \"bt1\" ip saddr 10.64.0.6 return"));
+        assert!(ruleset.contains("antispoof iifname \"bt2\" ip saddr 10.64.0.10 return"));
+        assert!(!ruleset.contains("antispoof iifname \"bt1\" ip saddr 10.64.0.10 return"));
     }
 
     /// The resolver and proxy take traffic from a tap, which the tap's own
@@ -2884,10 +2883,10 @@ mod tests {
         // "Open" means the internet, not burrow's own control plane. The
         // resolver is the one exception, because it records what it is asked.
         assert!(ruleset.contains(&format!(
-            "tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 udp dport {DNS_PORT} accept"
+            "tohost ip saddr 10.64.0.6 ip daddr 169.254.0.1 udp dport {DNS_PORT} accept"
         )));
         assert!(!ruleset.contains(&format!(
-            "tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 tcp dport {PROXY_PORT}"
+            "tohost ip saddr 10.64.0.6 ip daddr 169.254.0.1 tcp dport {PROXY_PORT}"
         )));
     }
 
@@ -2899,23 +2898,23 @@ mod tests {
     fn open_mode_cannot_reach_another_sandbox_here_or_on_another_node() {
         let ruleset = render(&[sandbox(Mode::Open)]);
 
-        let deny = "allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop";
+        let deny = "allow ip saddr 10.64.0.6 ip daddr 10.64.0.0/10 drop";
         assert!(
             ruleset.contains(deny),
             "missing the pool denial:\n{ruleset}"
         );
         // The whole pool, not this node's slice: a sandbox on another node has
         // an address from another slice and is reached over the mesh.
-        assert!(!ruleset.contains("ip daddr 10.99.0.0/22 drop"));
+        assert!(!ruleset.contains("ip daddr 10.64.0.0/20 drop"));
 
         // Before the blanket accept, or the accept wins.
-        let accept = "allow ip saddr 10.99.0.6 accept";
+        let accept = "allow ip saddr 10.64.0.6 accept";
         assert!(
             ruleset.find(deny) < ruleset.find(accept),
             "the denial must precede the blanket accept"
         );
         // And peer traffic is not egress, so it is not translated either.
-        assert!(!ruleset.contains("ip saddr 10.99.0.6 masquerade"));
+        assert!(!ruleset.contains("ip saddr 10.64.0.6 masquerade"));
     }
 
     /// Open mode has no proxy in front of it to refuse the cloud metadata
@@ -2925,13 +2924,13 @@ mod tests {
     fn open_mode_cannot_reach_the_cloud_metadata_address() {
         let ruleset = render(&[sandbox(Mode::Open)]);
 
-        let deny = "sandbox ip saddr 10.99.0.6 ip daddr 169.254.0.0/16 drop";
+        let deny = "sandbox ip saddr 10.64.0.6 ip daddr 169.254.0.0/16 drop";
         assert!(
             ruleset.contains(deny),
             "missing the metadata denial:\n{ruleset}"
         );
 
-        let accept = "allow ip saddr 10.99.0.6 accept";
+        let accept = "allow ip saddr 10.64.0.6 accept";
         assert!(
             ruleset.find(deny) < ruleset.find(accept),
             "the denial must precede the blanket accept"
@@ -2943,7 +2942,7 @@ mod tests {
         for mode in [Mode::None, Mode::Allowlist, Mode::Open] {
             let ruleset = render(&[sandbox(mode)]);
             for deny in [
-                "sandbox ip saddr 10.99.0.6 ip daddr 100.100.100.200/32 drop",
+                "sandbox ip saddr 10.64.0.6 ip daddr 100.100.100.200/32 drop",
                 "sandbox ip6 saddr fd99:b070:0:1::2 ip6 daddr fd00:ec2::254/128 drop",
                 "sandbox ip6 saddr fd99:b070:0:1::2 ip6 daddr fd20:ce::254/128 drop",
             ] {
@@ -2965,8 +2964,8 @@ mod tests {
         s.peers = crate::policy::open_peers(&["169.254.169.254".parse().unwrap()]);
         let ruleset = render(&[s]);
 
-        let deny = "sandbox ip saddr 10.99.0.6 ip daddr 169.254.0.0/16 drop";
-        let peer_accept = "allow ip saddr 10.99.0.6 ip daddr 169.254.169.254 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept";
+        let deny = "sandbox ip saddr 10.64.0.6 ip daddr 169.254.0.0/16 drop";
+        let peer_accept = "allow ip saddr 10.64.0.6 ip daddr 169.254.169.254 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept";
         assert!(
             ruleset.contains(deny),
             "missing the metadata denial:\n{ruleset}"
@@ -2984,13 +2983,13 @@ mod tests {
     fn a_private_network_peer_outranks_the_pool_denial() {
         let mut s = sandbox(Mode::Open);
         s.peers =
-            crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10), Ipv4Addr::new(10, 99, 4, 6)]);
+            crate::policy::open_peers(&[Ipv4Addr::new(10, 64, 0, 10), Ipv4Addr::new(10, 64, 4, 6)]);
         let ruleset = render(&[s]);
 
-        let deny = "allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop";
+        let deny = "allow ip saddr 10.64.0.6 ip daddr 10.64.0.0/10 drop";
         for peer in [
-            "allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
-            "allow ip saddr 10.99.0.6 ip daddr 10.99.4.6 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
+            "allow ip saddr 10.64.0.6 ip daddr 10.64.0.10 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
+            "allow ip saddr 10.64.0.6 ip daddr 10.64.4.6 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
         ] {
             assert!(ruleset.contains(peer), "missing {peer}:\n{ruleset}");
             assert!(
@@ -3007,21 +3006,21 @@ mod tests {
     fn the_pool_denial_leaves_the_host_services_alone() {
         let open = render(&[sandbox(Mode::Open)]);
         assert!(open.contains(&format!(
-            "tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 udp dport {DNS_PORT} accept"
+            "tohost ip saddr 10.64.0.6 ip daddr 169.254.0.1 udp dport {DNS_PORT} accept"
         )));
         // Egress itself is untouched: everything outside the pool is accepted
         // and translated.
-        assert!(open.contains("allow ip saddr 10.99.0.6 accept"));
-        assert!(open.contains("ip daddr != 10.99.0.0/16 masquerade"));
+        assert!(open.contains("allow ip saddr 10.64.0.6 accept"));
+        assert!(open.contains("ip daddr != 10.64.0.0/10 masquerade"));
 
         // Every mode denies the pool, and the proxy stays reachable.
         let mut allowlist = sandbox(Mode::Allowlist);
         allowlist.allow_cidrs = vec!["10.0.0.0/8".into()];
         let allowlist = render(&[allowlist]);
         assert!(allowlist.contains(&format!(
-            "tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 tcp dport {PROXY_PORT} accept"
+            "tohost ip saddr 10.64.0.6 ip daddr 169.254.0.1 tcp dport {PROXY_PORT} accept"
         )));
-        let pool = "allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop";
+        let pool = "allow ip saddr 10.64.0.6 ip daddr 10.64.0.0/10 drop";
         assert!(
             allowlist.find(pool) < allowlist.find("ip daddr 10.0.0.0/8 accept"),
             "an allowance spanning the pool reaches no sandbox:\n{allowlist}"
@@ -3038,12 +3037,12 @@ mod tests {
             pool,
             ..sandbox(Mode::Open)
         }]);
-        assert!(open.contains("allow ip saddr 10.99.0.6 ip daddr 100.64.0.0/16 drop"));
+        assert!(open.contains("allow ip saddr 10.64.0.6 ip daddr 100.64.0.0/16 drop"));
         assert!(open.contains("ip daddr != 100.64.0.0/16 masquerade"));
         assert!(open.contains("ip6 daddr fd00:b070::/48 drop"));
         assert!(open.contains("ip6 daddr != fd00:b070::/48 masquerade"));
-        assert!(!open.contains("10.99.0.0/16"));
-        assert!(!open.contains("fd99:b070::/48"));
+        assert!(!open.contains("10.64.0.0/10"));
+        assert!(!open.contains("fd99:b070::/42"));
     }
 
     /// The rules above are only as good as the routes: the orchestrator's API
@@ -3056,7 +3055,7 @@ mod tests {
         let orchestrator = IpAddr::V4(Ipv4Addr::new(172, 18, 0, 4));
         for mode in [Mode::None, Mode::Allowlist, Mode::Open] {
             let mut s = sandbox(mode);
-            s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
+            s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 64, 0, 10)]);
             let ruleset = render_with(&[s], &[orchestrator], DropLog::Off);
 
             let deny = "sandbox ip daddr 172.18.0.4 drop";
@@ -3124,7 +3123,7 @@ mod tests {
         assert!(
             returns
                 .iter()
-                .any(|l| l.contains("ip saddr 10.99.0.6 return"))
+                .any(|l| l.contains("ip saddr 10.64.0.6 return"))
         );
         assert!(
             returns
@@ -3169,7 +3168,7 @@ mod tests {
         assert!(open.contains(accept), "open must accept guest v6:\n{open}");
         // And the fleet is not the internet: the pool is dropped first, so an
         // open sandbox reaches out and never sideways.
-        let pool = "allow ip6 saddr fd99:b070:0:1::2 ip6 daddr fd99:b070::/48 drop";
+        let pool = "allow ip6 saddr fd99:b070:0:1::2 ip6 daddr fd99:b070::/42 drop";
         assert!(open.contains(pool), "{open}");
         assert!(
             open.find(pool) < open.find(accept),
@@ -3215,7 +3214,7 @@ mod tests {
         )));
 
         let open = render(&[sandbox(Mode::Open)]);
-        assert!(open.contains("ip6 burrow_nat6 postrouting ip6 saddr fd99:b070:0:1::2 ip6 daddr != fd99:b070::/48 masquerade"));
+        assert!(open.contains("ip6 burrow_nat6 postrouting ip6 saddr fd99:b070:0:1::2 ip6 daddr != fd99:b070::/42 masquerade"));
         assert!(!render(&[sandbox(Mode::None)]).contains("burrow_nat6 prerouting ip6 saddr fd99"));
     }
 
@@ -3226,12 +3225,12 @@ mod tests {
         let ruleset = render(&[sandbox(Mode::None)]);
         let accepts: Vec<&str> = ruleset
             .lines()
-            .filter(|line| line.contains("saddr 10.99.0.6 ") && line.ends_with(" accept"))
+            .filter(|line| line.contains("saddr 10.64.0.6 ") && line.ends_with(" accept"))
             .collect();
         assert_eq!(
             accepts,
             [format!(
-                "add rule inet burrow tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 udp dport {DNS_PORT} accept"
+                "add rule inet burrow tohost ip saddr 10.64.0.6 ip daddr 169.254.0.1 udp dport {DNS_PORT} accept"
             )]
         );
     }
@@ -3248,23 +3247,23 @@ mod tests {
             );
         }
         assert!(render(&[sandbox(Mode::Allowlist)]).contains(&format!(
-            "tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 udp dport {DNS_PORT} accept"
+            "tohost ip saddr 10.64.0.6 ip daddr 169.254.0.1 udp dport {DNS_PORT} accept"
         )));
     }
 
     #[test]
     fn none_mode_grants_nothing() {
         let ruleset = render(&[sandbox(Mode::None)]);
-        assert!(!ruleset.contains("10.99.0.6 accept"));
+        assert!(!ruleset.contains("10.64.0.6 accept"));
         assert!(!ruleset.contains("masquerade"));
     }
 
     #[test]
     fn peers_are_allowed_independently_of_egress_mode() {
         let mut s = sandbox(Mode::None);
-        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
+        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 64, 0, 10)]);
         let ruleset = render(&[s]);
-        assert!(ruleset.contains("ip saddr 10.99.0.6 ip daddr 10.99.0.10 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept"));
+        assert!(ruleset.contains("ip saddr 10.64.0.6 ip daddr 10.64.0.10 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept"));
     }
 
     /// A cut peer flow is dropped ahead of the established accept, so its
@@ -3272,7 +3271,7 @@ mod tests {
     #[test]
     fn a_cut_flow_is_dropped_ahead_of_the_established_accept() {
         let mut s = sandbox(Mode::None);
-        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
+        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 64, 0, 10)]);
         let ruleset = render(&[s]);
         let cut = ruleset
             .find("sandbox ct mark & 0x20000000 == 0x20000000 drop")
@@ -3288,14 +3287,14 @@ mod tests {
     #[test]
     fn a_tracked_flow_is_judged_by_how_it_was_opened() {
         let tcp = TrackedFlow::parse(
-            "tcp      6 431999 ESTABLISHED src=10.99.4.2 dst=10.99.0.6 sport=48430 dport=9090 \
-             src=10.99.0.6 dst=10.99.4.2 sport=9090 dport=48430 [ASSURED] mark=0 use=1",
+            "tcp      6 431999 ESTABLISHED src=10.64.4.2 dst=10.64.0.6 sport=48430 dport=9090 \
+             src=10.64.0.6 dst=10.64.4.2 sport=9090 dport=48430 [ASSURED] mark=0 use=1",
         )
         .unwrap();
         assert_eq!(tcp.ports, Some(("48430", "9090")));
         let cut = TrackedFlow::parse(
-            "udp      17 119 src=10.99.4.6 dst=10.99.4.2 sport=9999 dport=41001 \
-             src=10.99.4.2 dst=10.99.4.6 sport=41001 dport=9999 [ASSURED] mark=1610612736 use=1",
+            "udp      17 119 src=10.64.4.6 dst=10.64.4.2 sport=9999 dport=41001 \
+             src=10.64.4.2 dst=10.64.4.6 sport=41001 dport=9999 [ASSURED] mark=1610612736 use=1",
         )
         .unwrap();
         assert_eq!(cut.mark, PEER_FLOW_MARK | CUT_FLOW_MARK);
@@ -3305,8 +3304,8 @@ mod tests {
         assert!(!tcp.is_admitted_by(&Reach::Closed));
 
         let echo = TrackedFlow::parse(
-            "icmp     1 29 src=10.99.4.2 dst=10.99.0.6 type=8 code=0 id=7 \
-             src=10.99.0.6 dst=10.99.4.2 type=0 code=0 id=7 mark=0 use=1",
+            "icmp     1 29 src=10.64.4.2 dst=10.64.0.6 type=8 code=0 id=7 \
+             src=10.64.0.6 dst=10.64.4.2 type=0 code=0 id=7 mark=0 use=1",
         )
         .unwrap();
         assert_eq!((echo.ports, echo.mark), (None, 0));
@@ -3322,12 +3321,12 @@ mod tests {
         let mut s = sandbox(Mode::Allowlist);
         s.peers = vec![
             Peering {
-                address: Ipv4Addr::new(10, 99, 0, 10),
+                address: Ipv4Addr::new(10, 64, 0, 10),
                 outbound: Reach::Ports(vec![80, 8080]),
                 inbound: Reach::Closed,
             },
             Peering {
-                address: Ipv4Addr::new(10, 99, 4, 6),
+                address: Ipv4Addr::new(10, 64, 4, 6),
                 outbound: Reach::Closed,
                 inbound: Reach::Ports(vec![5432]),
             },
@@ -3335,27 +3334,27 @@ mod tests {
         let ruleset = render(&[s]);
         let peer_rules: Vec<&str> = ruleset
             .lines()
-            .filter(|line| line.contains("allow ip saddr") && line.contains("ip daddr 10.99."))
-            .filter(|line| !line.contains("10.99.0.0/16"))
+            .filter(|line| line.contains("allow ip saddr") && line.contains("ip daddr 10.64."))
+            .filter(|line| !line.contains("10.64.0.0/10"))
             .collect();
         assert_eq!(
             peer_rules,
             [
-                "add rule inet burrow allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 tcp dport { 80, 8080 } tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
-                "add rule inet burrow allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 udp dport { 80, 8080 } ct mark set 0x40000000 accept",
-                "add rule inet burrow allow ip saddr 10.99.4.6 ip daddr 10.99.0.6 tcp dport { 5432 } tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
-                "add rule inet burrow allow ip saddr 10.99.4.6 ip daddr 10.99.0.6 udp dport { 5432 } ct mark set 0x40000000 accept",
+                "add rule inet burrow allow ip saddr 10.64.0.6 ip daddr 10.64.0.10 tcp dport { 80, 8080 } tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
+                "add rule inet burrow allow ip saddr 10.64.0.6 ip daddr 10.64.0.10 udp dport { 80, 8080 } ct mark set 0x40000000 accept",
+                "add rule inet burrow allow ip saddr 10.64.4.6 ip daddr 10.64.0.6 tcp dport { 5432 } tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
+                "add rule inet burrow allow ip saddr 10.64.4.6 ip daddr 10.64.0.6 udp dport { 5432 } ct mark set 0x40000000 accept",
             ]
         );
         // Both are exempt from the redirect, so the firewall refuses what
         // they do not admit rather than the proxy.
         assert!(
             ruleset.contains(
-                "prerouting ip saddr 10.99.0.6 ip daddr { 10.99.0.10, 10.99.4.6 } accept"
+                "prerouting ip saddr 10.64.0.6 ip daddr { 10.64.0.10, 10.64.4.6 } accept"
             )
         );
         let pool = ruleset
-            .find("allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop")
+            .find("allow ip saddr 10.64.0.6 ip daddr 10.64.0.0/10 drop")
             .unwrap();
         assert!(
             ruleset
@@ -3374,8 +3373,8 @@ mod tests {
             protocol: Protocol::Tcp,
         }];
         let ruleset = render(&[s]);
-        assert!(ruleset.contains("tcp dport 18080 dnat to 10.99.0.6:8000"));
-        assert!(ruleset.contains("ip daddr 10.99.0.6 tcp dport 8000 accept"));
+        assert!(ruleset.contains("tcp dport 18080 dnat to 10.64.0.6:8000"));
+        assert!(ruleset.contains("ip daddr 10.64.0.6 tcp dport 8000 accept"));
     }
 
     /// A UDP mapping is the same two rules with the other keyword. Getting
@@ -3390,8 +3389,8 @@ mod tests {
             protocol: Protocol::Udp,
         }];
         let ruleset = render(&[s]);
-        assert!(ruleset.contains("udp dport 18080 dnat to 10.99.0.6:5353"));
-        assert!(ruleset.contains("ip daddr 10.99.0.6 udp dport 5353 accept"));
+        assert!(ruleset.contains("udp dport 18080 dnat to 10.64.0.6:5353"));
+        assert!(ruleset.contains("ip daddr 10.64.0.6 udp dport 5353 accept"));
         assert!(!ruleset.contains("tcp dport 18080"));
         assert!(!ruleset.contains("tcp dport 5353"));
     }
@@ -3419,7 +3418,7 @@ mod tests {
         );
         assert!(
             ruleset.contains(&format!(
-                "allow {guard} ip daddr 10.99.0.6 tcp dport 8000 accept"
+                "allow {guard} ip daddr 10.64.0.6 tcp dport 8000 accept"
             )),
             "the forward accept must not grant sandbox-to-sandbox access:\n{ruleset}"
         );
@@ -3505,11 +3504,11 @@ mod tests {
         let mut good = sandbox(Mode::Open);
         good.sandbox_id = "sbx_good".into();
         good.tap = "bt2".into();
-        good.guest_ip = Ipv4Addr::new(10, 99, 0, 10);
+        good.guest_ip = Ipv4Addr::new(10, 64, 0, 10);
         good.allow_cidrs = vec!["10.77.0.0/16".into()];
 
         let rules = render(&[bad, good]);
-        assert!(rules.contains("ip saddr 10.99.0.10 ip daddr 10.77.0.0/16 accept"));
+        assert!(rules.contains("ip saddr 10.64.0.10 ip daddr 10.77.0.0/16 accept"));
         assert!(!rules.contains("whatever"));
         // Every line is a single nft command; nothing the caller wrote can add
         // one of its own.
@@ -3530,7 +3529,7 @@ mod tests {
         before.allow_cidrs = vec!["10.77.0.0/16".into()];
         let before = render(&[before]);
         assert!(before.contains("ip daddr 10.77.0.0/16 accept"));
-        assert!(before.contains("allow ip saddr 10.99.0.6 accept"));
+        assert!(before.contains("allow ip saddr 10.64.0.6 accept"));
 
         let mut after = sandbox(Mode::None);
         after.deny_cidrs = vec!["10.77.0.0/16".into()];
@@ -3538,7 +3537,7 @@ mod tests {
 
         assert!(after.contains("flush table inet burrow"));
         assert!(!after.contains("ip daddr 10.77.0.0/16 accept"));
-        assert!(!after.contains("allow ip saddr 10.99.0.6 accept"));
+        assert!(!after.contains("allow ip saddr 10.64.0.6 accept"));
         assert!(after.contains("ip daddr 10.77.0.0/16 drop"));
     }
 
@@ -3555,14 +3554,14 @@ mod tests {
     fn peer_traffic_is_exempt_from_the_egress_redirect() {
         let mut s = sandbox(Mode::Allowlist);
         s.peers =
-            crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10), Ipv4Addr::new(10, 99, 4, 6)]);
+            crate::policy::open_peers(&[Ipv4Addr::new(10, 64, 0, 10), Ipv4Addr::new(10, 64, 4, 6)]);
         let rules = render(&[s]);
 
-        let exempt = "prerouting ip saddr 10.99.0.6 ip daddr { 10.99.0.10, 10.99.4.6 } accept";
+        let exempt = "prerouting ip saddr 10.64.0.6 ip daddr { 10.64.0.10, 10.64.4.6 } accept";
         assert!(rules.contains(exempt), "missing peer exemption:\n{rules}");
 
         // And it must come first, or the redirect wins.
-        let redirect = "prerouting ip saddr 10.99.0.6 tcp dport { 80, 443 } redirect";
+        let redirect = "prerouting ip saddr 10.64.0.6 tcp dport { 80, 443 } redirect";
         assert!(
             rules.find(exempt) < rules.find(redirect),
             "the exemption must precede the redirect"
@@ -3573,7 +3572,7 @@ mod tests {
     fn a_sandbox_with_no_peers_gets_no_exemption_rule() {
         let rules = render(&[sandbox(Mode::Allowlist)]);
         assert!(!rules.contains("ip daddr {  } accept"));
-        assert!(!rules.contains("prerouting ip saddr 10.99.0.6 ip daddr"));
+        assert!(!rules.contains("prerouting ip saddr 10.64.0.6 ip daddr"));
     }
 
     /// A CIDR allowance is a hole at the IP layer, bypassing the proxy. Naming
@@ -3618,18 +3617,18 @@ mod tests {
             let mut s = sandbox(mode);
             s.deny_cidrs = vec!["169.254.169.254/32".into(), "10.77.0.0/16".into()];
             s.allow_cidrs = vec!["10.77.0.0/16".into()];
-            s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
+            s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 64, 0, 10)]);
             let rules = render(&[s]);
 
-            let deny = "sandbox ip saddr 10.99.0.6 ip daddr 10.77.0.0/16 drop";
+            let deny = "sandbox ip saddr 10.64.0.6 ip daddr 10.77.0.0/16 drop";
             assert!(rules.contains(deny), "{mode:?} must render the denial");
-            assert!(rules.contains("sandbox ip saddr 10.99.0.6 ip daddr 169.254.169.254/32 drop"));
+            assert!(rules.contains("sandbox ip saddr 10.64.0.6 ip daddr 169.254.169.254/32 drop"));
 
             // Every accept for this sandbox must come after it: the
             // allowance, the peer, and open mode's blanket egress.
             for accept in rules
                 .lines()
-                .filter(|line| line.contains("ip saddr 10.99.0.6") && line.ends_with("accept"))
+                .filter(|line| line.contains("ip saddr 10.64.0.6") && line.ends_with("accept"))
             {
                 assert!(
                     rules.find(deny) < rules.find(accept),
@@ -3649,8 +3648,8 @@ mod tests {
         let rules = render(&[s]);
 
         assert!(!rules.contains("add rule inet burrow sandbox accept"));
-        assert!(rules.contains("sandbox ip saddr 10.99.0.6 drop"));
-        assert!(!rules.contains("ip saddr 10.99.0.6 accept"));
+        assert!(rules.contains("sandbox ip saddr 10.64.0.6 drop"));
+        assert!(!rules.contains("ip saddr 10.64.0.6 accept"));
         assert!(!rules.contains("ip daddr 10.77.0.0/16 accept"));
         // The rest of the node still renders.
         assert!(rules.contains("add rule inet burrow sandbox drop"));
@@ -3661,15 +3660,15 @@ mod tests {
     /// lets a reading be attributed back to a sandbox.
     #[test]
     fn counter_names_come_from_the_assigned_address_and_round_trip() {
-        let (rx, tx) = counter_names(Ipv4Addr::new(10, 99, 4, 6));
-        assert_eq!((rx.as_str(), tx.as_str()), ("rx_10_99_4_6", "tx_10_99_4_6"));
+        let (rx, tx) = counter_names(Ipv4Addr::new(10, 64, 4, 6));
+        assert_eq!((rx.as_str(), tx.as_str()), ("rx_10_64_4_6", "tx_10_64_4_6"));
         assert_eq!(
             parse_counter_name(&rx),
-            Some((Ipv4Addr::new(10, 99, 4, 6), true))
+            Some((Ipv4Addr::new(10, 64, 4, 6), true))
         );
         assert_eq!(
             parse_counter_name(&tx),
-            Some((Ipv4Addr::new(10, 99, 4, 6), false))
+            Some((Ipv4Addr::new(10, 64, 4, 6), false))
         );
 
         // Every address renders as digits and underscores and nothing else, so
@@ -3687,10 +3686,10 @@ mod tests {
         for bad in [
             "rx_",
             "counter",
-            "rx_10_99_4",
-            "rx_10_99_4_6_7",
-            "rx_10_99_4_300",
-            "zz_10_99_4_6",
+            "rx_10_64_4",
+            "rx_10_64_4_6_7",
+            "rx_10_64_4_300",
+            "zz_10_64_4_6",
             "rx_a_b_c_d",
         ] {
             assert!(parse_counter_name(bad).is_none(), "{bad:?}");
@@ -3708,8 +3707,8 @@ mod tests {
         let rules = render(&[s]);
         assert!(!rules.contains("add rule inet burrow sandbox accept"));
         assert!(rules.contains("# sandbox sbx_evil?add"));
-        assert!(rules.contains("add counter inet burrow_meter rx_10_99_0_6"));
-        assert!(rules.contains("counter name \"tx_10_99_0_6\""));
+        assert!(rules.contains("add counter inet burrow_meter rx_10_64_0_6"));
+        assert!(rules.contains("counter name \"tx_10_64_0_6\""));
     }
 
     /// Allowlist egress terminates at the proxy on the host, which never
@@ -3720,8 +3719,8 @@ mod tests {
         let rules = render(&[sandbox(Mode::Allowlist)]);
         assert!(rules.contains("hook prerouting priority -300"));
         assert!(rules.contains("hook postrouting priority -300"));
-        assert!(rules.contains("meter tx iifname \"bt1\" counter name \"tx_10_99_0_6\""));
-        assert!(rules.contains("meter rx oifname \"bt1\" counter name \"rx_10_99_0_6\""));
+        assert!(rules.contains("meter tx iifname \"bt1\" counter name \"tx_10_64_0_6\""));
+        assert!(rules.contains("meter rx oifname \"bt1\" counter name \"rx_10_64_0_6\""));
     }
 
     /// Counters go with the rest of a sandbox's rules: the whole table is
@@ -3729,12 +3728,12 @@ mod tests {
     #[test]
     fn a_departed_sandbox_leaves_no_counter_behind() {
         let mut gone = sandbox(Mode::Open);
-        gone.guest_ip = Ipv4Addr::new(10, 99, 0, 10);
-        assert!(render(&[gone]).contains("rx_10_99_0_10"));
+        gone.guest_ip = Ipv4Addr::new(10, 64, 0, 10);
+        assert!(render(&[gone]).contains("rx_10_64_0_10"));
 
         let after = render(&[sandbox(Mode::Open)]);
         assert!(after.contains("flush table inet burrow_meter"));
-        assert!(!after.contains("10_99_0_10"));
+        assert!(!after.contains("10_64_0_10"));
     }
 
     /// A create adds its own counters to the table rather than rebuilding it,
@@ -3743,15 +3742,15 @@ mod tests {
     #[test]
     fn an_added_sandbox_is_counted_without_resetting_the_others() {
         let mut other = sandbox(Mode::Open);
-        other.guest_ip = Ipv4Addr::new(10, 99, 0, 10);
+        other.guest_ip = Ipv4Addr::new(10, 64, 0, 10);
         other.tap = "bt2".into();
         let added = sandbox(Mode::Open);
         let all = [other, added.clone()];
         let adding = render_adding(&all, &[], &[&added], DropLog::Off);
         assert!(!adding.contains("flush table inet burrow_meter"));
-        assert!(adding.contains("add counter inet burrow_meter rx_10_99_0_6"));
-        assert!(adding.contains("meter tx iifname \"bt1\" counter name \"tx_10_99_0_6\""));
-        assert!(!adding.contains("10_99_0_10"));
+        assert!(adding.contains("add counter inet burrow_meter rx_10_64_0_6"));
+        assert!(adding.contains("meter tx iifname \"bt1\" counter name \"tx_10_64_0_6\""));
+        assert!(!adding.contains("10_64_0_10"));
         let policy = |rules: &str| {
             rules
                 .lines()
@@ -3772,7 +3771,7 @@ mod tests {
             let mut s = sandbox(mode);
             s.deny_cidrs = vec!["10.77.0.0/16".into()];
             s.allow_cidrs = vec!["10.88.0.0/16".into()];
-            s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
+            s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 64, 0, 10)]);
             let rules = render_with(
                 &[s],
                 &[IpAddr::V4(Ipv4Addr::new(172, 18, 0, 4))],
@@ -3784,8 +3783,8 @@ mod tests {
                 .expect("the chain must accept return traffic");
             for deny in [
                 "sandbox ip daddr 172.18.0.4 drop",
-                "sandbox ip saddr 10.99.0.6 ip daddr 169.254.0.0/16 drop",
-                "sandbox ip saddr 10.99.0.6 ip daddr 10.77.0.0/16 drop",
+                "sandbox ip saddr 10.64.0.6 ip daddr 169.254.0.0/16 drop",
+                "sandbox ip saddr 10.64.0.6 ip daddr 10.77.0.0/16 drop",
             ] {
                 let at = rules
                     .find(deny)
@@ -3806,11 +3805,11 @@ mod tests {
         let mut s = sandbox(Mode::Open);
         s.deny_cidrs = vec!["nonsense\n".into()];
         s.allow_cidrs = vec!["10.77.0.0/16".into()];
-        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
+        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 64, 0, 10)]);
         let rules = render(&[s]);
 
         let drop = rules
-            .find("sandbox ip saddr 10.99.0.6 drop")
+            .find("sandbox ip saddr 10.64.0.6 drop")
             .expect("a malformed denial must cost the sandbox its egress");
         let established = rules
             .find("sandbox ct state established,related accept")
@@ -3818,7 +3817,7 @@ mod tests {
         assert!(drop < established);
         // Nothing of this sandbox's policy is rendered at all, so no accept
         // survives to be reached by a conntrack entry.
-        assert!(!rules.contains("ip saddr 10.99.0.6 ip daddr 10.99.0.10 "));
+        assert!(!rules.contains("ip saddr 10.64.0.6 ip daddr 10.64.0.10 "));
         assert!(!rules.contains("ip daddr 10.77.0.0/16 accept"));
     }
 
@@ -3868,10 +3867,10 @@ mod tests {
         s.deny_ports = smtp();
         let ruleset = render(&[s]);
         for line in [
-            "add rule inet burrow sandbox ip saddr 10.99.0.6 ct direction original tcp dport 25 drop",
-            "add rule inet burrow sandbox ip saddr 10.99.0.6 ct state invalid,untracked tcp dport 25 drop",
+            "add rule inet burrow sandbox ip saddr 10.64.0.6 ct direction original tcp dport 25 drop",
+            "add rule inet burrow sandbox ip saddr 10.64.0.6 ct state invalid,untracked tcp dport 25 drop",
             "add rule inet burrow sandbox ip6 saddr fd99:b070:0:1::2 ct direction original tcp dport 25 drop",
-            "add rule inet burrow sandbox ip saddr 10.99.0.6 ct direction original tcp dport 465-587 drop",
+            "add rule inet burrow sandbox ip saddr 10.64.0.6 ct direction original tcp dport 465-587 drop",
             "add rule inet burrow sandbox ip6 saddr fd99:b070:0:1::2 ct direction original tcp dport 465-587 drop",
         ] {
             assert!(ruleset.contains(line), "missing {line}:\n{ruleset}");
@@ -3882,7 +3881,7 @@ mod tests {
         // TCP only: nothing was said about UDP.
         assert!(!ruleset.contains("udp dport 25"));
         // And the rest of open mode is as it was.
-        assert!(ruleset.contains("allow ip saddr 10.99.0.6 accept"));
+        assert!(ruleset.contains("allow ip saddr 10.64.0.6 accept"));
         assert!(ruleset.contains("allow ip6 saddr fd99:b070:0:1::2 accept"));
     }
 
@@ -3898,8 +3897,8 @@ mod tests {
         }];
         let ruleset = render(&[s]);
         for line in [
-            "sandbox ip saddr 10.99.0.6 ip daddr { 10.2.0.0/16 } ct direction original tcp dport 5432 drop",
-            "sandbox ip saddr 10.99.0.6 ip daddr { 10.2.0.0/16 } ct direction original udp dport 5432 drop",
+            "sandbox ip saddr 10.64.0.6 ip daddr { 10.2.0.0/16 } ct direction original tcp dport 5432 drop",
+            "sandbox ip saddr 10.64.0.6 ip daddr { 10.2.0.0/16 } ct direction original udp dport 5432 drop",
             "sandbox ip6 saddr fd99:b070:0:1::2 ip6 daddr { 2001:db8::/32 } ct direction original tcp dport 5432 drop",
             "sandbox ip6 saddr fd99:b070:0:1::2 ip6 daddr { 2001:db8::/32 } ct state invalid,untracked udp dport 5432 drop",
         ] {
@@ -3939,10 +3938,10 @@ mod tests {
             ..Default::default()
         }];
         let ruleset = render(&[s]);
-        assert!(ruleset.contains("add rule inet burrow sandbox ip saddr 10.99.0.6 drop"));
+        assert!(ruleset.contains("add rule inet burrow sandbox ip saddr 10.64.0.6 drop"));
         assert!(ruleset.contains("add rule inet burrow sandbox ip6 saddr fd99:b070:0:1::2 drop"));
         assert!(!ruleset.contains("70000"));
-        assert!(!ruleset.contains("allow ip saddr 10.99.0.6 accept"));
+        assert!(!ruleset.contains("allow ip saddr 10.64.0.6 accept"));
     }
 
     #[test]
@@ -3950,7 +3949,7 @@ mod tests {
         let mut s = sandbox(Mode::Open);
         s.deny_cidrs = vec!["10.2.9.0/24".into(), "2001:db8::/32".into()];
         let ruleset = render(&[s]);
-        let v4 = "sandbox ip saddr 10.99.0.6 ip daddr 10.2.9.0/24 drop";
+        let v4 = "sandbox ip saddr 10.64.0.6 ip daddr 10.2.9.0/24 drop";
         let v6 = "sandbox ip6 saddr fd99:b070:0:1::2 ip6 daddr 2001:db8::/32 drop";
         assert!(ruleset.contains(v4) && before_established(&ruleset, v4));
         assert!(ruleset.contains(v6) && before_established(&ruleset, v6));
@@ -3981,8 +3980,8 @@ mod tests {
             assert!(ruleset.contains("nd-neighbor-solicit"));
             // And v4 is untouched.
             if mode == Mode::Open {
-                assert!(ruleset.contains("allow ip saddr 10.99.0.6 accept"));
-                assert!(ruleset.contains("ip saddr 10.99.0.6 ip daddr != 10.99.0.0/16 masquerade"));
+                assert!(ruleset.contains("allow ip saddr 10.64.0.6 accept"));
+                assert!(ruleset.contains("ip saddr 10.64.0.6 ip daddr != 10.64.0.0/10 masquerade"));
             }
         }
     }
@@ -3991,7 +3990,7 @@ mod tests {
     fn ipv6_is_rendered_as_before_when_not_denied() {
         let open = render(&[sandbox(Mode::Open)]);
         assert!(open.contains("allow ip6 saddr fd99:b070:0:1::2 accept"));
-        assert!(open.contains("ip6 saddr fd99:b070:0:1::2 ip6 daddr != fd99:b070::/48 masquerade"));
+        assert!(open.contains("ip6 saddr fd99:b070:0:1::2 ip6 daddr != fd99:b070::/42 masquerade"));
         assert!(!open.contains("sandbox ip6 saddr fd99:b070:0:1::2 drop"));
         let allow = render(&[sandbox(Mode::Allowlist)]);
         assert!(
@@ -4031,7 +4030,7 @@ mod tests {
             (Ipv4Addr::new(93, 184, 216, 34), 300),
             (Ipv4Addr::new(93, 184, 216, 34), 300),
             // Never into the fleet or a private range.
-            (Ipv4Addr::new(10, 99, 0, 9), 300),
+            (Ipv4Addr::new(10, 64, 0, 9), 300),
             (Ipv4Addr::new(169, 254, 169, 254), 300),
         ]);
         let ruleset = render(&[open.clone()]);
@@ -4043,19 +4042,19 @@ mod tests {
             "add rule ip {NAT_TABLE} prerouting ip saddr . ip daddr @{INSPECTED_SET} tcp dport 443 redirect to :{PROXY_PORT}"
         )));
         let element = format!(
-            "add element ip {NAT_TABLE} {INSPECTED_SET} {{ 10.99.0.6 . 93.184.216.34 timeout 300s }}"
+            "add element ip {NAT_TABLE} {INSPECTED_SET} {{ 10.64.0.6 . 93.184.216.34 timeout 300s }}"
         );
         assert_eq!(ruleset.matches(&element).count(), 1, "{ruleset}");
-        assert!(!ruleset.contains("10.99.0.6 . 10.99.0.9"));
+        assert!(!ruleset.contains("10.64.0.6 . 10.64.0.9"));
         assert!(!ruleset.contains("169.254.169.254 timeout"));
         // The redirected connections are delivered to the proxy on the host.
         assert!(ruleset.contains(&format!(
-            "tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 tcp dport {PROXY_PORT} accept"
+            "tohost ip saddr 10.64.0.6 ip daddr 169.254.0.1 tcp dport {PROXY_PORT} accept"
         )));
         // Everything else is still open mode's blanket accept and masquerade,
         // with no blanket redirect of 80 or 443.
-        assert!(ruleset.contains("allow ip saddr 10.99.0.6 accept"));
-        assert!(!ruleset.contains("ip saddr 10.99.0.6 tcp dport { 80, 443 } redirect"));
+        assert!(ruleset.contains("allow ip saddr 10.64.0.6 accept"));
+        assert!(!ruleset.contains("ip saddr 10.64.0.6 tcp dport { 80, 443 } redirect"));
 
         // Selective inspection is an open-mode notion: an allowlist sandbox
         // already sends all its web traffic to the proxy.
@@ -4075,7 +4074,7 @@ mod tests {
     /// address once, its timeout restarted, nothing private.
     #[test]
     fn a_redirect_restarts_each_elements_timeout() {
-        let guest = Ipv4Addr::new(10, 99, 0, 6);
+        let guest = Ipv4Addr::new(10, 64, 0, 6);
         let commands = redirect_inspected(
             guest,
             &[
@@ -4089,9 +4088,9 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "add element ip burrow_nat inspected { 10.99.0.6 . 93.184.216.34 }",
-                "delete element ip burrow_nat inspected { 10.99.0.6 . 93.184.216.34 }",
-                "add element ip burrow_nat inspected { 10.99.0.6 . 93.184.216.34 timeout 120s }",
+                "add element ip burrow_nat inspected { 10.64.0.6 . 93.184.216.34 }",
+                "delete element ip burrow_nat inspected { 10.64.0.6 . 93.184.216.34 }",
+                "add element ip burrow_nat inspected { 10.64.0.6 . 93.184.216.34 timeout 120s }",
             ]
         );
         assert!(redirect_inspected(guest, &[Ipv4Addr::new(10, 0, 0, 1)], 60).is_empty());
@@ -4104,8 +4103,7 @@ mod tests {
         let neighbour = SandboxRules {
             sandbox_id: "sbx_other".into(),
             tap: "bt2".into(),
-            host_ip: Ipv4Addr::new(10, 99, 0, 9),
-            guest_ip: Ipv4Addr::new(10, 99, 0, 10),
+            guest_ip: Ipv4Addr::new(10, 64, 0, 10),
             host_ip6: "fd99:b070:0:2::1".parse().unwrap(),
             guest_ip6: "fd99:b070:0:2::2".parse().unwrap(),
             ..sandbox(Mode::Open)
@@ -4144,7 +4142,7 @@ mod tests {
     #[test]
     fn a_sandbox_that_changes_others_is_not_added_alone() {
         let mut peered = sandbox(Mode::Open);
-        peered.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
+        peered.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 64, 0, 10)]);
         assert!(render_added(&peered, DropLog::Off).is_none());
         assert!(render_added(&public(Mode::Open), DropLog::Off).is_none());
     }
@@ -4403,11 +4401,11 @@ mod tests {
         let table = format!("burrow_meter_test_{}", std::process::id());
         let ruleset = format!(
             "add table inet {table}\n\
-             add counter inet {table} rx_10_99_0_6 {{ packets 12 bytes 3456 }}\n\
-             add counter inet {table} tx_10_99_0_6 {{ packets 9 bytes 1099511627776 }}\n\
-             add counter inet {table} rx_10_99_0_10\n\
+             add counter inet {table} rx_10_64_0_6 {{ packets 12 bytes 3456 }}\n\
+             add counter inet {table} tx_10_64_0_6 {{ packets 9 bytes 1099511627776 }}\n\
+             add counter inet {table} rx_10_64_0_10\n\
              add counter inet {table} unrelated {{ packets 1 bytes 5 }}\n\
-             add quota inet {table} tx_10_99_0_10 {{ over 1 mbytes }}\n"
+             add quota inet {table} tx_10_64_0_10 {{ over 1 mbytes }}\n"
         );
         match nft(&["-f", "-"], &ruleset).await {
             Ok(out) if out.status.success() => {}
@@ -4442,7 +4440,7 @@ mod tests {
         let read = read.unwrap();
         assert_eq!(read, listed);
         assert_eq!(
-            read[&Ipv4Addr::new(10, 99, 0, 6)],
+            read[&Ipv4Addr::new(10, 64, 0, 6)],
             Traffic {
                 rx_bytes: 3456,
                 tx_bytes: 1 << 40

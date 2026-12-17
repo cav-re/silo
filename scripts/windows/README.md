@@ -167,8 +167,9 @@ of its own from swtpm (`--swtpm`, default `/usr/bin/swtpm`). Its state lives
 in a directory per sandbox under `tpm/` in the data directory, or under
 `--tpm-state-dir`, never in the working directory a jailed VMM owns, and is
 removed with the sandbox. Each sandbox's swtpm runs as a uid of its own,
-`--tpm-uid-base` (default 300000) plus the sandbox's address block, with its
-own seccomp filter set to kill, in the VM's cgroup. Those 2^20 uids must
+`--tpm-uid-base` (default 5600000) plus the index of the sandbox's address in
+the pool, with its own seccomp filter set to kill, in the VM's cgroup. Those
+2^22 uids must
 belong to no other user, and burrowd refuses a range overlapping the VMMs' uids from `--jail-uid-base`.
 The directory is that uid's alone (0700, under a root-owned 0711 parent); the
 control socket in it is open to any uid, and a jailed VMM is shown that socket

@@ -221,8 +221,8 @@ struct Args {
         env = "BURROW_PLACEMENT_BUILD_BONUS"
     )]
     placement_build_bonus: f64,
-    /// The fleet's sandbox address pool: one /30 per sandbox, sliced between
-    /// nodes. Private: inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or
+    /// The fleet's sandbox address pool: one address per sandbox, sliced
+    /// between nodes. Private: inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or
     /// 100.64.0.0/10, a /10 at most, and overlapping no node's own network.
     /// Nodes are given it at registration. Kept in the store, and changed only
     /// while no sandbox is placed anywhere: startup is refused otherwise.
@@ -233,23 +233,24 @@ struct Args {
         env = "BURROW_SANDBOX_POOL"
     )]
     sandbox_pool: String,
-    /// The IPv6 pool beside it: a ULA prefix with a /64 for every /30 of
-    /// --sandbox-pool, so a /48 serves a /16 and a /44 a /10.
+    /// The IPv6 pool beside it: a ULA prefix with a /64 for every address of
+    /// --sandbox-pool, so a /48 serves a /16 and a /42 a /10.
     #[arg(
         long,
         default_value = burrow_net::ipam::DEFAULT_POOL6,
         env = "BURROW_SANDBOX_POOL6"
     )]
     sandbox_pool6: String,
-    /// /30 blocks in each node's slice of --sandbox-pool, a power of two: the
-    /// most sandboxes one node holds (one fewer on the first node). The pool
-    /// holds as many nodes as it has slices, less the top two blocks.
+    /// Addresses in each node's slice of --sandbox-pool, a power of two. A
+    /// node holds one fewer sandbox, since the first address of its slice is
+    /// its own. The pool holds as many nodes as it has slices, less the top
+    /// two addresses.
     #[arg(
         long,
-        default_value_t = burrow_net::ipam::DEFAULT_BLOCKS_PER_NODE,
-        env = "BURROW_SANDBOX_POOL_NODE_BLOCKS"
+        default_value_t = burrow_net::ipam::DEFAULT_ADDRESSES_PER_NODE,
+        env = "BURROW_SANDBOX_POOL_NODE_ADDRESSES"
     )]
-    sandbox_pool_node_blocks: u32,
+    sandbox_pool_node_addresses: u32,
     /// Whether new x86_64 guests boot under their pool's CPU baseline, the
     /// features every node of the pool shares, so their saved memory
     /// restores on any node of it: auto, or off to show every guest its
@@ -344,28 +345,28 @@ async fn adopt_address_pool(
     store: &burrow_store::Store,
     pool: burrow_net::ipam::AddressPool,
 ) -> anyhow::Result<()> {
-    let (v4, v6, blocks) = store
+    let (v4, v6, addresses) = store
         .address_pool()
         .await
         .context("reading the sandbox address pool")?;
-    let recorded = burrow_net::ipam::AddressPool::new(&v4, &v6, blocks)
+    let recorded = burrow_net::ipam::AddressPool::new(&v4, &v6, addresses)
         .map_err(|err| anyhow::anyhow!("the recorded sandbox address pool: {err}"))?;
     if recorded == pool {
         return Ok(());
     }
     let changed = store
-        .change_address_pool(&pool.cidr(), &pool.cidr6(), pool.blocks_per_node())
+        .change_address_pool(&pool.cidr(), &pool.cidr6(), pool.addresses_per_node())
         .await
         .context("changing the sandbox address pool")?;
     if !changed {
         anyhow::bail!(
-            "the fleet's sandbox address pool is {v4} {v6} with {blocks} blocks per node, and \
-             sandboxes are placed on it; {} {} with {} blocks per node can take its place only \
-             once every sandbox is deleted. Start with the recorded pool, or delete every \
-             sandbox first",
+            "the fleet's sandbox address pool is {v4} {v6} with {addresses} addresses per node, \
+             and sandboxes are placed on it; {} {} with {} addresses per node can take its \
+             place only once every sandbox is deleted. Start with the recorded pool, or delete \
+             every sandbox first",
             pool.cidr(),
             pool.cidr6(),
-            pool.blocks_per_node()
+            pool.addresses_per_node()
         );
     }
     tracing::warn!(
@@ -482,7 +483,7 @@ impl NodeRegistry for NodeRegistryService {
             address_pool: Some(nodepb::AddressPool {
                 v4: pool.cidr(),
                 v6: pool.cidr6(),
-                blocks_per_node: pool.blocks_per_node(),
+                addresses_per_node: pool.addresses_per_node(),
             }),
             credential,
         }))
@@ -1691,7 +1692,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let pool = burrow_net::ipam::AddressPool::new(
         &args.sandbox_pool,
         &args.sandbox_pool6,
-        args.sandbox_pool_node_blocks,
+        args.sandbox_pool_node_addresses,
     )
     .map_err(|err| anyhow::anyhow!("--sandbox-pool: {err}"))?;
     if let Some(store) = &store {

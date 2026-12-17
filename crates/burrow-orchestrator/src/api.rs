@@ -6373,7 +6373,7 @@ pub(crate) mod tests {
         );
         let pool = crate::cluster::reload_pool(&state, &store).await.unwrap();
         assert_eq!(pool.cidr(), "100.64.0.0/16");
-        assert_eq!(pool.max_nodes(), 15);
+        assert_eq!(pool.max_nodes(), 63);
         assert_eq!(state.nodes.pool(), pool);
     }
 

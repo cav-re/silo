@@ -15,7 +15,7 @@ use netlink_packet_route::address::{
     AddressAttribute, AddressFlags, AddressHeaderFlags, AddressMessage,
 };
 use netlink_packet_route::link::LinkFlags;
-use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteMessage};
+use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteScope};
 use rtnetlink::{Handle, LinkMessageBuilder, LinkUnspec, RouteMessageBuilder};
 
 const INTERFACE: &str = "eth0";
@@ -311,6 +311,14 @@ fn plan(current: &Current, network: &Network, index: u32, is_private: bool) -> P
     };
     let mut wanted_routes = Vec::new();
     if let Some(gateway) = network.gateway {
+        // The private address is a /32, so the gateway is outside it and
+        // reached on the link by a route of its own.
+        wanted_routes.push(Route {
+            destination: Some((IpAddr::V4(gateway), 32)),
+            gateway: None,
+            oif: Some(index),
+            source: None,
+        });
         wanted_routes.push(Route {
             destination: None,
             gateway: Some(IpAddr::V4(gateway)),
@@ -344,7 +352,6 @@ fn plan(current: &Current, network: &Network, index: u32, is_private: bool) -> P
         }
     }
 
-    let is_v4 = |route: &Route| route.gateway.is_some_and(|gateway| gateway.is_ipv4());
     // Only a default route through a gateway is removed: the kernel keeps the
     // first default it has, so one through a gateway that is not this
     // sandbox's would win over the one added. The kernel's own have none.
@@ -363,6 +370,13 @@ fn plan(current: &Current, network: &Network, index: u32, is_private: bool) -> P
         })
         .collect();
     plan
+}
+
+fn is_v4(route: &Route) -> bool {
+    route
+        .gateway
+        .or(route.destination.map(|(at, _)| at))
+        .is_some_and(|at| at.is_ipv4())
 }
 
 /// The interface's state, with the messages it was read from for removing
@@ -572,6 +586,11 @@ async fn execute(
     let mut second = Vec::new();
     for route in &plan.added_routes {
         let message = match (route.gateway, route.destination) {
+            (None, Some((IpAddr::V4(at), prefix_len))) => RouteMessageBuilder::<Ipv4Addr>::new()
+                .destination_prefix(at, prefix_len)
+                .output_interface(index)
+                .scope(RouteScope::Link)
+                .build(),
             (Some(IpAddr::V4(gateway)), destination) => {
                 let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
                     .gateway(gateway)
@@ -598,7 +617,6 @@ async fn execute(
             }
             (None, _) => continue,
         };
-        let is_v4 = route.gateway.is_some_and(|gateway| gateway.is_ipv4());
         second.push(Request {
             what: match route.destination {
                 None => format!(
@@ -607,7 +625,7 @@ async fn execute(
                 ),
                 Some((at, prefix_len)) => format!("route {at}/{prefix_len}"),
             },
-            is_fatal: is_v4,
+            is_fatal: is_v4(route),
             sent: handle.route().add(message).replace().execute().boxed(),
         });
     }
@@ -658,13 +676,14 @@ mod tests {
         IpAddr::V6(Ipv6Addr::new(0xfd99, 0xb070, 0, 1, 0, 0, 0, last))
     }
 
-    const POOL: (Ipv4Addr, u8) = (Ipv4Addr::new(10, 99, 0, 0), 16);
+    const POOL: (Ipv4Addr, u8) = (Ipv4Addr::new(10, 64, 0, 0), 10);
+    const GATEWAY: Ipv4Addr = Ipv4Addr::new(169, 254, 0, 1);
 
     fn network(third: u8, public: Vec<(IpAddr, u8)>) -> Network {
         Network {
-            ip: Ipv4Addr::new(10, 99, third, 2),
-            prefix_len: 30,
-            gateway: Some(Ipv4Addr::new(10, 99, third, 1)),
+            ip: Ipv4Addr::new(10, 64, 0, third),
+            prefix_len: 32,
+            gateway: Some(GATEWAY),
             ip6: Some((
                 Ipv6Addr::new(0xfd99, 0xb070, 0, third.into(), 0, 0, 0, 2),
                 64,
@@ -712,11 +731,23 @@ mod tests {
         assert_eq!(
             plan.added_addresses,
             [
-                held(v4(10, 99, 1, 2), 30),
+                held(v4(10, 64, 0, 1), 32),
                 held(IpAddr::V6(network.ip6.unwrap().0), 64)
             ]
         );
-        assert_eq!(plan.added_routes.len(), 2);
+        assert_eq!(plan.added_routes.len(), 3);
+        // The gateway is off the /32, so it is routed on the link before the
+        // default route through it.
+        assert_eq!(
+            plan.added_routes[0],
+            Route {
+                destination: Some((IpAddr::V4(GATEWAY), 32)),
+                gateway: None,
+                oif: Some(INDEX),
+                source: None,
+            }
+        );
+        assert_eq!(plan.added_routes[1].gateway, Some(IpAddr::V4(GATEWAY)));
         assert!(plan.dropped_addresses.is_empty() && plan.dropped_routes.is_empty());
     }
 
@@ -739,13 +770,13 @@ mod tests {
             .iter()
             .map(|&at| warm.addresses[at].address)
             .collect();
-        assert!(dropped.contains(&v4(10, 99, 1, 2)));
+        assert!(dropped.contains(&v4(10, 64, 0, 1)));
         assert!(
             !dropped
                 .iter()
                 .any(|a| matches!(a, IpAddr::V6(v) if v.is_unicast_link_local()))
         );
-        assert!(plan.added_addresses.contains(&held(v4(10, 99, 2, 2), 30)));
+        assert!(plan.added_addresses.contains(&held(v4(10, 64, 0, 2), 32)));
         // The snapshot's default routes go, and every route is put back
         // through the clone's own gateways.
         let dropped_routes: Vec<_> = plan
@@ -759,18 +790,24 @@ mod tests {
                 .all(|route| route.destination.is_none())
         );
         assert_eq!(dropped_routes.len(), 2);
-        assert_eq!(plan.added_routes.len(), 4);
+        assert_eq!(plan.added_routes.len(), 5);
+        assert!(plan.added_routes.contains(&Route {
+            destination: Some((IpAddr::V4(GATEWAY), 32)),
+            gateway: None,
+            oif: Some(INDEX),
+            source: None,
+        }));
         assert!(plan.added_routes.contains(&Route {
             destination: None,
-            gateway: Some(v4(10, 99, 2, 1)),
+            gateway: Some(IpAddr::V4(GATEWAY)),
             oif: Some(INDEX),
             source: None,
         }));
         assert!(plan.added_routes.contains(&Route {
             destination: Some((IpAddr::V4(POOL.0), POOL.1)),
-            gateway: Some(v4(10, 99, 2, 1)),
+            gateway: Some(IpAddr::V4(GATEWAY)),
             oif: Some(INDEX),
-            source: Some(v4(10, 99, 2, 2)),
+            source: Some(v4(10, 64, 0, 2)),
         }));
     }
 
@@ -790,16 +827,12 @@ mod tests {
         assert_eq!(plan.added_addresses, vec![held(v4(203, 0, 113, 8), 32)]);
         assert!(plan.added_routes.contains(&Route {
             destination: None,
-            gateway: Some(v4(10, 99, 1, 1)),
+            gateway: Some(IpAddr::V4(GATEWAY)),
             oif: Some(INDEX),
             source: Some(v4(203, 0, 113, 8)),
         }));
         // v6 had nothing change, so its routes stay.
-        assert!(
-            plan.added_routes
-                .iter()
-                .all(|route| route.gateway.is_some_and(|gateway| gateway.is_ipv4()))
-        );
+        assert!(plan.added_routes.iter().all(is_v4));
     }
 
     #[test]
@@ -807,8 +840,8 @@ mod tests {
         let mut current = applied(&network(1, vec![]));
         current
             .addresses
-            .retain(|held| held.address != v4(10, 99, 1, 2));
-        current.addresses.push(held(v4(10, 99, 1, 2), 24));
+            .retain(|held| held.address != v4(10, 64, 0, 1));
+        current.addresses.push(held(v4(10, 64, 0, 1), 24));
         let plan = plan(&current, &network(1, vec![]), INDEX, false);
         assert!(plan.dropped_addresses.is_empty());
         assert!(plan.added_addresses.is_empty());

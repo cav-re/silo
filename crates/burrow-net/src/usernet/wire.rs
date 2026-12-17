@@ -190,6 +190,13 @@ pub fn dhcp_reply(net: &SandboxNet, ident: u16, message: &[u8]) -> Option<Vec<Ve
 
     let dns = net.dns_ip.octets();
     let mtu = net.mtu.to_be_bytes();
+    let gateway = net.gateway_ip.octets();
+    // RFC 3442 classless routes: the gateway on-link, then the default
+    // through it. A client that reads them ignores the router option.
+    let routes = [
+        32, gateway[0], gateway[1], gateway[2], gateway[3], 0, 0, 0, 0, 0, gateway[0], gateway[1],
+        gateway[2], gateway[3],
+    ];
     let options = [
         DhcpOption {
             kind: 6,
@@ -199,12 +206,11 @@ pub fn dhcp_reply(net: &SandboxNet, ident: u16, message: &[u8]) -> Option<Vec<Ve
             kind: 26,
             data: &mtu,
         },
+        DhcpOption {
+            kind: 121,
+            data: &routes,
+        },
     ];
-    let mask = Ipv4Addr::from(
-        u32::MAX
-            .checked_shl(32 - u32::from(net.prefix))
-            .unwrap_or(0),
-    );
     let reply = DhcpRepr {
         message_type,
         transaction_id: request.transaction_id,
@@ -222,7 +228,7 @@ pub fn dhcp_reply(net: &SandboxNet, ident: u16, message: &[u8]) -> Option<Vec<Ve
         },
         server_ip: Ipv4Addr::UNSPECIFIED,
         router: (!is_nak).then_some(net.gateway_ip),
-        subnet_mask: (!is_nak).then_some(mask),
+        subnet_mask: (!is_nak).then_some(Ipv4Addr::BROADCAST),
         relay_agent_ip: Ipv4Addr::UNSPECIFIED,
         broadcast: request.broadcast,
         requested_ip: None,

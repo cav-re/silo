@@ -69,8 +69,8 @@ pub async fn reload_pool(
     state: &OrchestratorState,
     store: &burrow_store::Store,
 ) -> burrow_store::Result<burrow_net::ipam::AddressPool> {
-    let (v4, v6, blocks) = store.address_pool().await?;
-    match burrow_net::ipam::AddressPool::new(&v4, &v6, blocks) {
+    let (v4, v6, addresses) = store.address_pool().await?;
+    match burrow_net::ipam::AddressPool::new(&v4, &v6, addresses) {
         Ok(pool) => {
             if pool != state.nodes.pool() {
                 tracing::warn!(%pool, "following the fleet's sandbox address pool from the store");

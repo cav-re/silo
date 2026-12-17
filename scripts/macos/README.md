@@ -226,7 +226,7 @@ the image on the next boot. `diskutil` moves the recovery container to the new
 end of the disk each time, so recoveryOS stays.
 
 Private networks work as on Linux. The node claims an address slice at
-registration (index 2, `10.99.8.0/22`, on the harness), its guests' stacks are
+registration (index 2, `10.64.32.0/20`, on the harness), its guests' stacks are
 joined by an in-process router, and a userspace WireGuard endpoint in burrowd
 carries the slice to the Linux nodes' `burrow-wg`. `node.sh` binds it to
 `127.0.0.1:51820` and advertises `host.lima.internal:51820`, which the colima
@@ -237,7 +237,7 @@ sandboxes and a Linux one on `--network team`:
 ```sh
 burrow exec mac-b -- nc -w 5 api.team.internal 8080 </dev/null   # mac to mac
 burrow exec lin -- nc -w 5 api.team.internal 8080 </dev/null     # linux to mac
-burrow exec mac-b -- dig @10.99.8.5 api.team.internal            # NXDOMAIN off the network
+burrow exec mac-b -- dig @169.254.0.1 api.team.internal          # NXDOMAIN off the network
 ```
 
 DNS needs a mode with egress (`--net allowlist`), as on Linux, where `none`

@@ -365,13 +365,16 @@ mod tests {
     #[test]
     fn the_boot_network_is_read_from_the_command_line() {
         let network = parse_boot_network(
-            "console=ttyS0 burrow.ip4=10.99.1.2/30 burrow.ip4gw=10.99.1.1 \
-             burrow.ip6=fd99::2/64 burrow.ip6gw=fd99::1 burrow.dns=10.99.1.1",
+            "console=ttyS0 burrow.ip4=10.64.1.2/32 burrow.ip4gw=169.254.0.1 \
+             burrow.ip6=fd99::2/64 burrow.ip6gw=fd99::1 burrow.dns=169.254.0.1",
         )
         .unwrap();
-        assert_eq!(network.ip, std::net::Ipv4Addr::new(10, 99, 1, 2));
-        assert_eq!(network.prefix_len, 30);
-        assert_eq!(network.gateway, Some(std::net::Ipv4Addr::new(10, 99, 1, 1)));
+        assert_eq!(network.ip, std::net::Ipv4Addr::new(10, 64, 1, 2));
+        assert_eq!(network.prefix_len, 32);
+        assert_eq!(
+            network.gateway,
+            Some(std::net::Ipv4Addr::new(169, 254, 0, 1))
+        );
         assert_eq!(network.ip6, Some(("fd99::2".parse().unwrap(), 64)));
         assert_eq!(network.gateway6, Some("fd99::1".parse().unwrap()));
         assert!(parse_boot_network("console=ttyS0 burrow.ip6=fd99::2/64").is_none());

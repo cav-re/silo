@@ -1092,7 +1092,7 @@ pub async fn build_warm_snapshot(
     )
     .await?;
     let lease = pool.warm_lease();
-    if let Some(owner) = config.jail_owner(hypervisor, lease.block) {
+    if let Some(owner) = config.jail_owner(hypervisor, lease.index) {
         // The kernel and image are hard links into the template's own
         // directory and are left alone for the reason
         // [`crate::sandbox::storage::grant_to_jail`] gives; the root disk is this
@@ -1109,14 +1109,14 @@ pub async fn build_warm_snapshot(
         WARM_TAP,
         &lease,
         hypervisor.capabilities().is_tap_multi_queue,
-        config.jail_owner(hypervisor, lease.block),
+        config.jail_owner(hypervisor, lease.index),
     )
     .await
     .map_err(|err| Status::internal(format!("warm tap: {err}")))?;
 
     // A TPM template's snapshot holds a TPM, made fresh for the build, which
     // every sandbox restored from it starts with a copy of.
-    let tpm = environment.tpm.then(|| config.tpm(&vm_id, lease.block));
+    let tpm = environment.tpm.then(|| config.tpm(&vm_id, lease.index));
     if let Some(tpm) = &tpm {
         let _ = tokio::fs::remove_dir_all(&tpm.dir).await;
     }
@@ -1406,9 +1406,9 @@ async fn exercise_agent(
         Some(burrow_proto::guest::v1::NetworkConfig {
             // The lease its tap was made with.
             ip: lease.guest_ip.to_string(),
-            prefix_len: lease.prefix_len as u32,
-            gateway: lease.host_ip.to_string(),
-            dns: lease.host_ip.to_string(),
+            prefix_len: 32,
+            gateway: burrow_net::ipam::GATEWAY.to_string(),
+            dns: burrow_net::ipam::GATEWAY.to_string(),
             ip6: lease.guest_ip6().to_string(),
             prefix_len6: lease.prefix_len6() as u32,
             gateway6: lease.host_ip6().to_string(),
@@ -1489,9 +1489,9 @@ async fn profile_restore(
     // guest, and a plan recorded without that would leave the code doing it
     // to fault in on every create.
     let lease = pool.profiling_lease();
-    // Its uid is the profiling block's, not the build's, so the files the
+    // Its uid is the profiling lease's, not the build's, so the files the
     // build left are handed over first.
-    if let Some(owner) = config.jail_owner(hypervisor, lease.block) {
+    if let Some(owner) = config.jail_owner(hypervisor, lease.index) {
         crate::sandbox::storage::grant_to_jail(dir, owner, &crate::boot::shared())
             .await
             .map_err(|err| Status::internal(format!("preparing the profiling jail: {err}")))?;
@@ -1501,7 +1501,7 @@ async fn profile_restore(
         WARM_TAP,
         &lease,
         hypervisor.capabilities().is_tap_multi_queue,
-        config.jail_owner(hypervisor, lease.block),
+        config.jail_owner(hypervisor, lease.index),
     )
     .await
     .map_err(|err| Status::internal(format!("profiling tap: {err}")))?;

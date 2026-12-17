@@ -73,8 +73,7 @@ pub(super) fn ingest(
     }
     // Not something a router forwards, on Linux or here: link-scoped
     // discovery chatter, which is most of what an idle guest sends.
-    let subnet_broadcast = u32::from(net.gateway_ip) | (u32::MAX >> net.prefix);
-    if dst.is_broadcast() || dst.is_multicast() || u32::from(dst) == subnet_broadcast {
+    if dst.is_broadcast() || dst.is_multicast() {
         return;
     }
 

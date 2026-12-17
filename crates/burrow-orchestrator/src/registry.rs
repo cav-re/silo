@@ -2187,7 +2187,7 @@ mod tests {
         }
         let peers = registry.mesh_peers("a");
         assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].subnet, "100.64.16.0/20");
+        assert_eq!(peers[0].subnet, "100.64.4.0/22");
         assert!(matches!(
             registry.register(
                 NodeInfo {
@@ -2197,9 +2197,9 @@ mod tests {
                 },
                 String::new(),
                 String::new(),
-                Some(15),
+                Some(63),
             ),
-            Err(RegisterError::ClaimOutOfRange { max: 15, .. })
+            Err(RegisterError::ClaimOutOfRange { max: 63, .. })
         ));
     }
 
@@ -2253,7 +2253,7 @@ mod tests {
         assert_eq!(peers[0].node_id, "b");
         // The peer's range is what makes it routable and is also what
         // WireGuard will accept traffic from.
-        assert!(peers[0].subnet.ends_with("/22"));
+        assert!(peers[0].subnet.ends_with("/20"));
     }
 
     #[test]
