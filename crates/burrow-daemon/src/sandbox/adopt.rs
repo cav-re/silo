@@ -420,6 +420,7 @@ impl SandboxManager {
     }
 }
 
+/// Keeping suspended sandboxes in the object store, and taking them over.
 impl SandboxManager {
     /// Uploads the volumes running sandboxes write, every `every`, and keeps
     /// this node's copies in step with who the store says holds them.
