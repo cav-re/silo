@@ -340,6 +340,7 @@ raise these.
 | `autounattend.xml`, `pe.cmd`, `winpeshl.ini`, `SetupComplete.cmd` | unattended install |
 | `run-vm.sh`, `stop-vm.sh` | install/run/restore by hand under CH; `CH`, `FW`, `TPM`, `TPM_DIR`, `VCPUS`, `MEMORY_MIB`, `DISK_MIB` |
 | `restore-test.sh` | snapshot once, restore twice, time it and check clock, RNG and network |
+| `burrow-test.sh` | through `burrow`: warm create, exec, fork, stop/start, snapshot and create from it, timed |
 | `agent-probe.py`, `vsping.py` | Handshake/Health/Exec over CH's hybrid vsock; whether the agent listens |
 
 Server 2022 on x86_64:
