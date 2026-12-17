@@ -1,6 +1,6 @@
 # pixec-burrow
 
-The Python SDK for [Burrow](https://burrow.pixec.net): microVM sandboxes for untrusted code, run on your own hardware.
+The Python SDK for [Cav Silo](https://cav.re/introduction/): zero-trust fast microVM sandboxes for untrusted code on your own hardware.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/pixec-burrow?label=pypi&cacheSeconds=3600)](https://pypi.org/project/pixec-burrow/)
@@ -23,8 +23,8 @@ with Sandbox.create(template="python").deleting() as sandbox:
 
 ## Sponsors
 
-Thanks to the following sponsors for helping fund Burrow's development.
-To become a sponsor, write to `oss+burrow[at]pixec.net`.
+Thanks to the following sponsors for helping fund Cav Silo's development.
+To become a sponsor, write to `sponsor[at]cav.re`.
 
 | Company | About |
 | --- | --- |
@@ -33,8 +33,8 @@ To become a sponsor, write to `oss+burrow[at]pixec.net`.
 
 ## Documentation
 
-The documentation is available at [burrow.pixec.net](https://burrow.pixec.net/sdk/python/overview).
+The documentation is available at [cav.re](https://cav.re/sdk/python/overview/).
 
 ## License
 
-The Python SDK is licensed under the MIT License, in [LICENSE](LICENSE). Burrow itself is licensed under the GNU Affero General Public License, version 3.
+The Python SDK is licensed under the MIT License, in [LICENSE](LICENSE). Cav Silo itself is licensed under the GNU Affero General Public License, version 3.

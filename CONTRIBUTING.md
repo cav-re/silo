@@ -1,4 +1,4 @@
-# Contributing to Burrow
+# Contributing to Cav Silo
 
 ## Before you start
 
@@ -32,7 +32,7 @@ Please write pull request descriptions, issues and replies yourself. If you use 
 
 ## Sending changes
 
-Build Burrow and try your change before opening a pull request. You'll need Rust (the version in `rust-toolchain.toml`), Docker, and Linux with KVM for anything that boots a VM. On an Apple Silicon Mac with nested virtualization (M3 or later, macOS 15 or later), you can run the whole stack inside a Colima VM:
+Build Cav Silo and try your change before opening a pull request. You'll need Rust (the version in `rust-toolchain.toml`), Docker, and Linux with KVM for anything that boots a VM. On an Apple Silicon Mac with nested virtualization (M3 or later, macOS 15 or later), you can run the whole stack inside a Colima VM:
 
 ```sh
 colima start burrow --vm-type vz --nested-virtualization --cpu 4 --memory 8 --disk 40
@@ -62,7 +62,7 @@ When you open your pull request:
 - Keep it to one change.
 - Give it a [conventional commit](https://www.conventionalcommits.org) title, such as `fix: end exec streams at exit`.
 - Say what you tested, and include timings for anything that touches performance.
-- Update the [documentation](https://burrow.pixec.net) if users will notice the change.
+- Update the [documentation](https://cav.re/introduction/) if users will notice the change.
 - Sign the CLA (below).
 
 Opening a pull request doesn't guarantee it will be merged, even after a lot of work, and messaging maintainers directly won't speed up a review.
@@ -81,5 +81,5 @@ You keep the copyright in your work. The CLA gives Pixec Technologies permission
 
 ## Resources
 
-- [Documentation](https://burrow.pixec.net)
-- [Architecture](https://burrow.pixec.net/internals/create-path)
+- [Documentation](https://cav.re/introduction/)
+- [Architecture](https://cav.re/internals/create-path/)

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "pixec-burrow"
 version = "0.2.1"
-description = "Python client for Burrow, self-hosted microVM sandboxes for running untrusted code"
+description = "Python client for Cav Silo, zero-trust fast microVM sandboxes for untrusted code on your own hardware"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -31,8 +31,8 @@ dependencies = ["grpcio>=1.85.3", "protobuf>=7.35.1"]
 dev = ["grpcio-tools==1.85.3", "pytest>=7"]
 
 [project.urls]
-Homepage = "https://burrow.pixec.net"
-Documentation = "https://burrow.pixec.net/sdk/python/overview"
+Homepage = "https://cav.re/introduction/"
+Documentation = "https://cav.re/sdk/python/overview/"
 
 [tool.hatch.build.targets.sdist]
 include = ["src", "tests", "README.md", "LICENSE"]

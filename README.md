@@ -10,7 +10,7 @@ The zero-trust fast microVM sandboxes for untrusted code on your own hardware.
 ## Sponsors
 
 Thanks to the following sponsors for helping fund Cav Silo's development.
-To become a sponsor, open an issue or write to `oss+burrow[at]pixec.net`.
+To become a sponsor, open an issue or write to `sponsor[at]cav.re`.
 
 | Company | About |
 | --- | --- |

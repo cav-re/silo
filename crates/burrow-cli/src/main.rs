@@ -267,7 +267,7 @@ impl tonic::service::Interceptor for BearerAuth {
 }
 
 #[derive(Parser)]
-#[command(name = "burrow", about = "Burrow sandbox CLI")]
+#[command(name = "burrow", about = "Cav Silo sandbox CLI")]
 struct Args {
     /// Orchestrator gRPC endpoint.
     #[arg(

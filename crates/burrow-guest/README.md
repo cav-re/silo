@@ -1,12 +1,12 @@
 # burrow-guest
 
-The guest agent for [Burrow](https://github.com/cav-re/silo), running inside every sandbox to execute commands, transfer files and manage accounts on behalf of the node.
+The guest agent for [Cav Silo](https://github.com/cav-re/silo), running inside every sandbox to execute commands, transfer files and manage accounts on behalf of the node.
 
 The agent serves the `Guest` gRPC service over vsock and accepts connections only from the host.
 One binary covers Linux, macOS and Windows guests, and the node upgrades it in place when a sandbox runs an older build.
 
 > [!NOTE]
-> The agent is installed and upgraded by Burrow. You only need this crate to build Burrow from source or to work on the macOS and Windows template scripts.
+> The agent is installed and upgraded by Cav Silo. You only need this crate to build Cav Silo from source or to work on the macOS and Windows template scripts.
 
 ## Platforms
 
@@ -50,4 +50,4 @@ A changed inspection root takes effect at the sandbox's next cold boot.
 
 ## Documentation
 
-How the agent works inside a sandbox is documented at [burrow.pixec.net](https://burrow.pixec.net/internals/guest).
+How the agent works inside a sandbox is documented at [cav.re](https://cav.re/internals/guest/).
