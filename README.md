@@ -1,6 +1,6 @@
-# Burrow
+# Cav Silo
 
-MicroVM sandboxes for untrusted code, run on your own hardware.
+The zero-trust fast microVM sandboxes for untrusted code on your own hardware.
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/cav-re/silo?display_name=tag)](https://github.com/cav-re/silo/releases)
@@ -9,7 +9,7 @@ MicroVM sandboxes for untrusted code, run on your own hardware.
 
 ## Sponsors
 
-Thanks to the following sponsors for helping fund Burrow's development.
+Thanks to the following sponsors for helping fund Cav Silo's development.
 To become a sponsor, open an issue or write to `oss+burrow[at]pixec.net`.
 
 | Company | About |
@@ -19,10 +19,10 @@ To become a sponsor, open an issue or write to `oss+burrow[at]pixec.net`.
 
 ## Documentation
 
-The documentation is available at [burrow.pixec.net](https://burrow.pixec.net).
+The documentation is available at [cav.re](https://cav.re/introduction).
 
 ## License
 
-Burrow is licensed under the GNU Affero General Public License, version 3, in [LICENSE](LICENSE).
+Cav Silo is licensed under the GNU Affero General Public License, version 3, in [LICENSE](LICENSE).
 The Python and TypeScript SDKs in `sdk/` are licensed under the MIT License, in their own `LICENSE` files.
 Contributions are accepted under the [Contributor License Agreement](CLA.md).
