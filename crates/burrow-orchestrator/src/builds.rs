@@ -126,7 +126,7 @@ impl Manifests {
 pub fn hypervisor_of(manifest: &Manifest) -> String {
     match manifest.config["hypervisor"].as_str() {
         Some(name) if !name.is_empty() => name.to_string(),
-        _ => guest_os_of(manifest).default_hypervisor().to_string(),
+        _ => guest_of(manifest).default_hypervisor().to_string(),
     }
 }
 
@@ -149,11 +149,11 @@ pub fn is_host_cpu(manifest: &Manifest) -> bool {
 
 /// Whether a build boots its own kernel, rather than the node's firmware.
 pub fn boots_kernel(manifest: &Manifest) -> bool {
-    !guest_os_of(manifest).profile().boots_firmware
+    !guest_of(manifest).profile().boots_firmware
 }
 
-fn guest_os_of(manifest: &Manifest) -> burrow_common::hypervisor::GuestOs {
-    burrow_common::hypervisor::GuestOs::from_record(
+fn guest_of(manifest: &Manifest) -> burrow_common::hypervisor::Guest {
+    burrow_common::hypervisor::Guest::from_record(
         manifest.config["guest_os"].as_str().unwrap_or_default(),
         manifest.config["kind"].as_str().unwrap_or_default(),
     )
@@ -450,11 +450,11 @@ fn info(build: &BuildRow, statuses: &[(String, common::NodeStatus)]) -> api::Tem
         is_host_cpu: is_host_cpu(&manifest),
         guest_os: match build.digest.is_empty() {
             true => String::new(),
-            false => guest_os_of(&manifest).as_str().to_string(),
+            false => guest_of(&manifest).as_str().to_string(),
         },
         kind: match build.digest.is_empty() {
             true => String::new(),
-            false => guest_os_of(&manifest).kind().as_str().to_string(),
+            false => guest_of(&manifest).kind().as_str().to_string(),
         },
         hypervisor: match build.digest.is_empty() {
             true => String::new(),
@@ -606,11 +606,11 @@ pub async fn detail(state: &OrchestratorState, name: &str) -> Result<api::Templa
                 },
                 guest_os: match build.digest.is_empty() {
                     true => String::new(),
-                    false => guest_os_of(&manifest).as_str().to_string(),
+                    false => guest_of(&manifest).as_str().to_string(),
                 },
                 kind: match build.digest.is_empty() {
                     true => String::new(),
-                    false => guest_os_of(&manifest).kind().as_str().to_string(),
+                    false => guest_of(&manifest).kind().as_str().to_string(),
                 },
                 tags: resolved
                     .iter()

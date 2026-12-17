@@ -261,11 +261,14 @@ fn macos_boot(spec: &MachineSpec) -> Result<&MacOsBoot> {
             what: "boot anything but an installed macOS",
         });
     };
-    if spec.guest_os != GuestOs::MacOs {
-        return Err(Error::Unsupported {
-            hypervisor: Hypervisor::Vz,
-            what: "run a guest other than macOS",
-        });
+    match spec.guest.os() {
+        GuestOs::MacOs => {}
+        GuestOs::Linux | GuestOs::Windows => {
+            return Err(Error::Unsupported {
+                hypervisor: Hypervisor::Vz,
+                what: "run a guest other than macOS",
+            });
+        }
     }
     boot.requirements.check(spec.cpu.vcpus, spec.memory.mib)?;
     Ok(boot)

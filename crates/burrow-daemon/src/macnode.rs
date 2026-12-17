@@ -16,23 +16,18 @@ use std::path::Path;
 
 use burrow_proto::api::v1 as api;
 use burrow_proto::common::v1 as common;
-use burrow_vmm::{GuestOs, MachineSpec};
+use burrow_vmm::{Guest, MachineSpec};
 use tonic::Status;
-
-/// Whether `guest_os` is a macOS guest, which only a Mac build can name.
-pub fn is_macos(guest_os: GuestOs) -> bool {
-    guest_os == GuestOs::MacOs
-}
 
 /// Gives a macOS create that leaves its vCPUs or memory unset the minimum
 /// the machine in `machine_dir` was installed with, rather than the node's
 /// Linux-sized default, which no macOS boots in.
 pub fn default_shape(
-    guest_os: GuestOs,
+    guest_os: Guest,
     machine_dir: &Path,
     resources: &mut common::ResourcePolicy,
 ) -> Result<(), Status> {
-    if !is_macos(guest_os) || (resources.vcpus != 0 && resources.mem_mib != 0) {
+    if !guest_os.os().is_machine() || (resources.vcpus != 0 && resources.mem_mib != 0) {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -52,9 +47,9 @@ pub fn default_shape(
 }
 
 /// The writable disk of a macOS guest, which has no scratch image.
-pub fn disk_file(guest_os: GuestOs) -> Option<&'static str> {
+pub fn disk_file(guest_os: Guest) -> Option<&'static str> {
     #[cfg(target_os = "macos")]
-    if guest_os == GuestOs::MacOs {
+    if guest_os.os().is_machine() {
         return Some(burrow_vmm::VZ_DISK_FILE);
     }
     let _ = guest_os;
@@ -461,7 +456,7 @@ async fn publish(
     building: &Path,
     display: Option<crate::oci::Display>,
 ) -> Result<(String, burrow_common::build::Manifest), Status> {
-    let agent = crate::warm::shipped_agent(GuestOs::MacOs);
+    let agent = crate::warm::shipped_agent(burrow_vmm::GuestOs::MacOs);
     let manifest = machine_manifest(building, agent, display).await?;
     let key = crate::template::publish(data_dir, building, &manifest).await?;
     Ok((key, manifest))
@@ -479,7 +474,7 @@ pub(crate) async fn machine_manifest(
     let failed = |err: std::io::Error| Status::internal(format!("describing the machine: {err}"));
     let environment = crate::oci::ImageEnvironment {
         hypervisor: burrow_vmm::Hypervisor::Vz.to_string(),
-        guest_os: GuestOs::MacOs.as_str().to_string(),
+        guest_os: Guest::MACOS.as_str().to_string(),
         display,
         ..Default::default()
     };
@@ -659,7 +654,7 @@ async fn first_boot(
             }),
         }),
     );
-    spec.guest_os = GuestOs::MacOs;
+    spec.guest = Guest::MACOS;
     spec.cpu.vcpus = vcpus;
     spec.memory.mib = mem_mib;
     spec.boot = burrow_vmm::Boot::MacOs(boot);
@@ -1649,13 +1644,6 @@ mod tests {
             ..linux
         };
         assert_eq!(plan_with(&image, Some("vz")).unwrap(), None);
-    }
-
-    #[test]
-    fn only_a_mac_build_names_a_macos_guest() {
-        assert!(!is_macos(GuestOs::Linux));
-        assert!(!is_macos(GuestOs::Windows));
-        assert!(is_macos(GuestOs::MacOs));
     }
 }
 

@@ -68,7 +68,9 @@ pub(crate) fn artifacts(manifest: &Manifest) -> Result<Vec<(String, String)>, St
 /// Refuses a build this node must not fetch: an installed macOS machine
 /// anywhere but on a Mac.
 pub(crate) fn may_fetch(manifest: &Manifest, is_mac_node: bool) -> Result<(), Status> {
-    if manifest.guest_os == burrow_vmm::GuestOs::MacOs.as_str() && !is_mac_node {
+    let is_machine = burrow_vmm::GuestOs::from_record(&manifest.guest_os)
+        .is_some_and(burrow_vmm::GuestOs::is_machine);
+    if is_machine && !is_mac_node {
         return Err(Status::failed_precondition(
             "the build is an installed macOS machine, which only a Mac node fetches",
         ));

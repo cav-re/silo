@@ -1,7 +1,7 @@
 //! What each backend can do, and the files its snapshots are made of.
 
 use crate::error::{Error, Result};
-use crate::{GuestOs, Hypervisor, MachineSpec, RestoreSpec, cloud_hypervisor, firecracker};
+use crate::{Guest, Hypervisor, MachineSpec, RestoreSpec, cloud_hypervisor, firecracker};
 
 /// The framework's save file, device state and memory in one: both halves of
 /// the vz backend's [`Layout`]. Named here so every build knows the layout
@@ -43,7 +43,7 @@ impl HypervisorExt for Hypervisor {
                 is_lazy_memory_supported: true,
                 is_drive_hotplug_supported: true,
                 is_jailable: true,
-                guest_oses: &[GuestOs::Linux],
+                guests: &[Guest::LINUX],
                 is_warm_pool_supported: true,
                 is_standby_supported: true,
                 is_tap_networked: true,
@@ -74,10 +74,10 @@ impl HypervisorExt for Hypervisor {
                 is_jailable: true,
                 // Windows on arm64 needs a vPMU, which KVM on the hosts tried
                 // could not give it.
-                guest_oses: if cfg!(target_arch = "x86_64") {
-                    &[GuestOs::Linux, GuestOs::LinuxDisk, GuestOs::Windows]
+                guests: if cfg!(target_arch = "x86_64") {
+                    &[Guest::LINUX, Guest::LINUX_DISK, Guest::WINDOWS]
                 } else {
-                    &[GuestOs::Linux, GuestOs::LinuxDisk]
+                    &[Guest::LINUX, Guest::LINUX_DISK]
                 },
                 is_warm_pool_supported: true,
                 is_standby_supported: true,
@@ -108,7 +108,7 @@ impl HypervisorExt for Hypervisor {
                 is_lazy_memory_supported: false,
                 is_drive_hotplug_supported: false,
                 is_jailable: false,
-                guest_oses: &[GuestOs::MacOs],
+                guests: &[Guest::MACOS],
                 // A restore takes longer than a cold boot, and a saved state
                 // restores into only one running machine at a time.
                 is_warm_pool_supported: false,
@@ -179,7 +179,7 @@ pub struct Capabilities {
     /// sandbox directory and runs as the daemon does.
     pub is_jailable: bool,
     /// Guests it can boot.
-    pub guest_oses: &'static [GuestOs],
+    pub guests: &'static [Guest],
     /// Restoring a template's warm snapshot beats booting it, and one
     /// snapshot can be restored into many sandboxes at once.
     pub is_warm_pool_supported: bool,
@@ -248,8 +248,8 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    pub fn runs(&self, os: GuestOs) -> bool {
-        self.guest_oses.contains(&os)
+    pub fn runs(&self, guest: Guest) -> bool {
+        self.guests.contains(&guest)
     }
 
     /// Refuses a machine, or a restore of one, this backend cannot run.
@@ -353,16 +353,16 @@ mod tests {
         }
         assert_eq!(Hypervisor::from_record(""), None);
         assert_eq!(Hypervisor::from_record("kvmtool"), None);
-        assert_eq!(GuestOs::from_record("", ""), Some(GuestOs::Linux));
+        assert_eq!(Guest::from_record("", ""), Some(Guest::LINUX));
     }
 
     /// A Windows template has no Firecracker to fall back on, and a Linux one
     /// keeps the backend every existing sandbox runs under.
     #[test]
     fn the_default_hypervisor_follows_the_guest() {
-        assert_eq!(GuestOs::Linux.default_hypervisor(), Hypervisor::Firecracker);
+        assert_eq!(Guest::LINUX.default_hypervisor(), Hypervisor::Firecracker);
         assert_eq!(
-            GuestOs::Windows.default_hypervisor(),
+            Guest::WINDOWS.default_hypervisor(),
             Hypervisor::CloudHypervisor
         );
     }

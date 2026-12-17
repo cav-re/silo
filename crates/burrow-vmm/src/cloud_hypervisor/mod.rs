@@ -39,7 +39,7 @@ use crate::driver::Driver;
 use crate::error::{Error, Result};
 use crate::http::UnixHttp;
 use crate::process::{Output, VmmProcess};
-use crate::{DriveSpec, GuestOs, MachineSpec, VSOCK_UDS};
+use crate::{DriveSpec, Guest, MachineSpec, VSOCK_UDS};
 
 pub use jail::ChJail;
 
@@ -137,7 +137,7 @@ pub struct ChVm {
     jail: Option<ChJail>,
     /// What [`config::disk`] opens a hotplugged drive for, queues it on and
     /// limits it to.
-    guest_os: GuestOs,
+    guest: Guest,
     vcpus: u32,
     disk_io: burrow_common::diskio::DiskIo,
     boot_latency: Duration,
@@ -337,7 +337,7 @@ impl ChVm {
             workdir: spec.workdir.clone(),
             vmm_workdir: jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?,
             jail: config.jail.clone(),
-            guest_os: spec.guest_os,
+            guest: spec.guest,
             vcpus: spec.cpu.vcpus,
             disk_io: spec.devices.disk_io,
             boot_latency: Duration::ZERO,
@@ -670,12 +670,7 @@ impl Driver for ChVm {
             .call(
                 Method::PUT,
                 "/api/v1/vm.add-disk",
-                Some(&config::disk(
-                    drive,
-                    self.guest_os,
-                    self.vcpus,
-                    &self.disk_io,
-                )),
+                Some(&config::disk(drive, self.guest, self.vcpus, &self.disk_io)),
             )
             .await
             .map(|_| ())

@@ -179,10 +179,9 @@ impl RunningSandbox {
         }
     }
 
-    pub(super) fn guest_os(&self) -> burrow_vmm::GuestOs {
+    pub(super) fn guest_os(&self) -> burrow_vmm::Guest {
         let record = self.base_record.lock().unwrap();
-        burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
-            .unwrap_or_default()
+        burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind).unwrap_or_default()
     }
 
     /// The size of this sandbox's disk in MiB. A macOS guest's is the size
@@ -197,7 +196,7 @@ impl RunningSandbox {
             .as_ref()
             .and_then(|policy| policy.resources.as_ref())
             .map_or(0, |resources| resources.disk_mib);
-        match crate::macnode::is_macos(self.guest_os()) && recorded != 0 {
+        match self.guest_os().os().is_machine() && recorded != 0 {
             true => recorded,
             false => size_mib(&self.disk_path()),
         }
@@ -585,8 +584,7 @@ impl RunningSandbox {
     /// turns the wheel, asked each time since the user may change it. A
     /// guest that does not answer within a second keeps the last answer.
     pub(super) async fn sync_scroll(&self) {
-        if !crate::macnode::is_macos(self.guest_os()) || *self.handshake.borrow() != Handshake::Done
-        {
+        if !self.guest_os().os().is_machine() || *self.handshake.borrow() != Handshake::Done {
             return;
         }
         let Ok(mut agent) = self.reach_agent().await else {
@@ -1145,8 +1143,8 @@ impl RunningSandbox {
         }
         // The guest starts its command ids over.
         self.logs.clear();
-        let is_macos = crate::macnode::is_macos(spec.guest_os);
-        if is_macos {
+        let is_machine = spec.guest.os().is_machine();
+        if is_machine {
             self.cut_mac_disk().await;
             crate::macnode::seed(&spec.workdir, &request.inspection_ca_pem).await;
         }
@@ -1170,7 +1168,7 @@ impl RunningSandbox {
                 return Err(Status::internal(reason));
             }
         };
-        if let Err(err) = storage::attach_volumes(&vm, hotplugged, spec.guest_os).await {
+        if let Err(err) = storage::attach_volumes(&vm, hotplugged, spec.guest).await {
             let _ = vm.kill().await;
             return Err(err);
         }
@@ -1199,7 +1197,7 @@ impl RunningSandbox {
         self.set_state(common::SandboxState::Running);
         let guest = slot.as_ref().map(Vm::guest);
         drop(slot);
-        if let Some(guest) = guest.filter(|_| is_macos) {
+        if let Some(guest) = guest.filter(|_| is_machine) {
             self.fill_mac_disk(guest).await;
         }
         Ok(())

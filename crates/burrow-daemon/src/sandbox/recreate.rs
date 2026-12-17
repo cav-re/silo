@@ -209,7 +209,7 @@ impl SandboxManager {
             true => keep,
             false => crate::keep::check(&keep, &policy.volumes, old.guest_os(), guest_os)?,
         };
-        let is_macos = crate::macnode::is_macos(guest_os);
+        let is_machine = guest_os.os().is_machine();
         let disk_bytes = match crate::macnode::disk_file(guest_os) {
             Some(disk) => {
                 let bytes =
@@ -261,7 +261,7 @@ impl SandboxManager {
                 }
             }
             let template_dir = templates_dir.join(&template);
-            if is_macos {
+            if is_machine {
                 let root = self.inspection_ca_for(&policy);
                 crate::macnode::prepare(&template_dir, &staged_workdir, &root)
                     .await

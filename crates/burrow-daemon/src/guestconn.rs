@@ -501,10 +501,8 @@ const RECONNECT_ATTEMPT: std::time::Duration = std::time::Duration::from_secs(3)
 /// [`UPGRADE_TIMEOUT`].
 fn restart_grace(guest_os: burrow_vmm::GuestOs) -> std::time::Duration {
     match guest_os {
-        burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::LinuxDisk => {
-            std::time::Duration::from_secs(10)
-        }
-        _ => UPGRADE_TIMEOUT,
+        burrow_vmm::GuestOs::Linux => std::time::Duration::from_secs(10),
+        burrow_vmm::GuestOs::Windows | burrow_vmm::GuestOs::MacOs => UPGRADE_TIMEOUT,
     }
 }
 

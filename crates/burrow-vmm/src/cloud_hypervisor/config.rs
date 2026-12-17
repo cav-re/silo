@@ -5,10 +5,11 @@
 //! into every snapshot verbatim and restores from it, so relative paths are
 //! what let a snapshot taken in one sandbox's directory restore in another's.
 
+use burrow_common::hypervisor::VcpuResize;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
-use crate::{Boot, GUEST_CID, GuestOs, Hypervisor, MachineSpec, VSOCK_UDS};
+use crate::{Boot, GUEST_CID, Guest, GuestOs, Hypervisor, MachineSpec, TemplateKind, VSOCK_UDS};
 
 use super::{CONSOLE_PIPE, CloudHypervisorConfig};
 
@@ -46,21 +47,25 @@ const MIB: u64 = 1024 * 1024;
 /// that file's share of the blocks.
 pub(crate) fn disk(
     drive: &crate::DriveSpec,
-    guest_os: GuestOs,
+    guest: Guest,
     vcpus: u32,
     disk_io: &burrow_common::diskio::DiskIo,
 ) -> Value {
+    let is_linux = match guest.os() {
+        GuestOs::Linux => true,
+        GuestOs::Windows | GuestOs::MacOs => false,
+    };
     let mut disk = json!({
         "id": drive.id,
         "path": drive.path,
         "readonly": drive.is_read_only,
-        "direct": matches!(guest_os, GuestOs::Linux | GuestOs::LinuxDisk),
+        "direct": is_linux,
         "image_type": "Raw",
         "sparse": true,
         // What a Windows guest finds a volume's disk by.
         "serial": drive.id,
     });
-    if matches!(guest_os, GuestOs::Linux | GuestOs::LinuxDisk) {
+    if is_linux {
         disk["num_queues"] = json!(vcpus);
     }
     limit_disk(&mut disk, disk_io);
@@ -182,6 +187,13 @@ fn firmware(boot: &Boot, config: &CloudHypervisorConfig) -> String {
     }
 }
 
+fn boots_macos() -> Error {
+    Error::Unsupported {
+        hypervisor: Hypervisor::CloudHypervisor,
+        what: "boot macos",
+    }
+}
+
 /// The `vm.create` body for `spec` on `arch`.
 pub(crate) fn vm_config(
     spec: &MachineSpec,
@@ -189,57 +201,55 @@ pub(crate) fn vm_config(
     arch: &str,
 ) -> Result<Value> {
     let (mut serial, mut console, console_arg) = console(arch)?;
-    let payload = match (&spec.boot, spec.guest_os) {
-        (Boot::Kernel { kernel, cmdline }, GuestOs::Linux) => json!({
-            "kernel": kernel,
-            "cmdline": match spec.cpu.boot_arg() {
-                Some(arg) => format!("{cmdline} {arg}{console_arg}"),
-                None => format!("{cmdline}{console_arg}"),
-            },
-        }),
-        (Boot::Firmware { .. }, GuestOs::Linux) => {
-            json!({ "firmware": firmware(&spec.boot, config) })
-        }
-        // A disk's own kernel takes its console from the firmware's UART.
-        (Boot::Kernel { .. } | Boot::Firmware { .. }, GuestOs::LinuxDisk) => {
-            serial = json!({ "mode": "File", "file": CONSOLE_PIPE });
-            console = json!({ "mode": "Off" });
-            json!({ "firmware": firmware(&spec.boot, config) })
-        }
+    let payload = match spec.guest.os() {
+        GuestOs::Linux => match (&spec.boot, spec.guest.kind()) {
+            (Boot::Kernel { kernel, cmdline }, TemplateKind::Image) => json!({
+                "kernel": kernel,
+                "cmdline": match spec.cpu.boot_arg() {
+                    Some(arg) => format!("{cmdline} {arg}{console_arg}"),
+                    None => format!("{cmdline}{console_arg}"),
+                },
+            }),
+            (Boot::Firmware { .. }, TemplateKind::Image) => {
+                json!({ "firmware": firmware(&spec.boot, config) })
+            }
+            // A disk's own kernel takes its console from the firmware's UART.
+            (Boot::Kernel { .. } | Boot::Firmware { .. }, TemplateKind::Disk) => {
+                serial = json!({ "mode": "File", "file": CONSOLE_PIPE });
+                console = json!({ "mode": "Off" });
+                json!({ "firmware": firmware(&spec.boot, config) })
+            }
+            #[cfg(target_os = "macos")]
+            (Boot::MacOs(_), TemplateKind::Image | TemplateKind::Disk) => {
+                return Err(boots_macos());
+            }
+        },
         // UEFI firmware boots Windows from the first disk. The firmware,
         // bootmgr and EMS all write to the UART (a PL011 on aarch64), and
         // Windows has no virtio-console driver.
-        (Boot::Kernel { .. } | Boot::Firmware { .. }, GuestOs::Windows) => {
-            let (min_vcpus, min_mem_mib) = GuestOs::Windows.min_machine();
-            if spec.cpu.vcpus < min_vcpus || spec.memory.mib < min_mem_mib {
-                return Err(Error::Unsupported {
-                    hypervisor: Hypervisor::CloudHypervisor,
-                    what: "boot windows with fewer than 2 vcpus or 4096 MiB",
-                });
+        GuestOs::Windows => match &spec.boot {
+            Boot::Kernel { .. } | Boot::Firmware { .. } => {
+                let (min_vcpus, min_mem_mib) = GuestOs::Windows.min_machine();
+                if spec.cpu.vcpus < min_vcpus || spec.memory.mib < min_mem_mib {
+                    return Err(Error::Unsupported {
+                        hypervisor: Hypervisor::CloudHypervisor,
+                        what: "boot windows with fewer than 2 vcpus or 4096 MiB",
+                    });
+                }
+                serial = json!({ "mode": "File", "file": CONSOLE_PIPE });
+                console = json!({ "mode": "Off" });
+                json!({ "firmware": firmware(&spec.boot, config) })
             }
-            serial = json!({ "mode": "File", "file": CONSOLE_PIPE });
-            console = json!({ "mode": "Off" });
-            json!({ "firmware": firmware(&spec.boot, config) })
-        }
-        #[cfg(target_os = "macos")]
-        (Boot::MacOs(_), _) => {
-            return Err(Error::Unsupported {
-                hypervisor: Hypervisor::CloudHypervisor,
-                what: "boot macos",
-            });
-        }
-        (_, GuestOs::MacOs) => {
-            return Err(Error::Unsupported {
-                hypervisor: Hypervisor::CloudHypervisor,
-                what: "boot macos",
-            });
-        }
+            #[cfg(target_os = "macos")]
+            Boot::MacOs(_) => return Err(boots_macos()),
+        },
+        GuestOs::MacOs => return Err(boots_macos()),
     };
     let disks: Vec<Value> = spec
         .devices
         .drives
         .iter()
-        .map(|drive| disk(drive, spec.guest_os, spec.cpu.vcpus, &spec.devices.disk_io))
+        .map(|drive| disk(drive, spec.guest, spec.cpu.vcpus, &spec.devices.disk_io))
         .collect();
     let mut vm = json!({
         "cpus": { "boot_vcpus": boot_vcpus(spec), "max_vcpus": spec.cpu.ceiling() },
@@ -270,13 +280,17 @@ pub(crate) fn vm_config(
         vm["cpus"]["nested"] = json!(true);
     }
     cpu_template(&mut vm, &spec.cpu.template, arch)?;
-    if spec.guest_os == GuestOs::Windows && arch == "x86_64" {
+    let is_hyperv_enlightened = match spec.guest.os() {
+        GuestOs::Windows => true,
+        GuestOs::Linux | GuestOs::MacOs => false,
+    };
+    if is_hyperv_enlightened && arch == "x86_64" {
         vm["cpus"]["kvm_hyperv"] = json!(true);
     }
     if let Some(net) = &spec.devices.net {
-        let pairs = match spec.guest_os {
-            GuestOs::Linux | GuestOs::LinuxDisk => spec.cpu.vcpus,
-            _ => 1,
+        let pairs = match spec.guest.os() {
+            GuestOs::Linux => spec.cpu.vcpus,
+            GuestOs::Windows | GuestOs::MacOs => 1,
         };
         vm["net"] = json!([nic(net, pairs)]);
     }
@@ -302,9 +316,9 @@ pub(crate) fn vm_config(
 fn memory(spec: &MachineSpec) -> Value {
     let mut memory = json!({ "size": u64::from(spec.memory.mib) * MIB });
     if spec.memory.hotplug_mib > 0 {
-        memory["hotplug_method"] = json!(match spec.guest_os {
+        memory["hotplug_method"] = json!(match spec.guest.os() {
             GuestOs::Windows => "Acpi",
-            _ => "VirtioMem",
+            GuestOs::Linux | GuestOs::MacOs => "VirtioMem",
         });
         memory["hotplug_size"] = json!(u64::from(spec.memory.hotplug_mib) * MIB);
     }
@@ -358,9 +372,9 @@ const MAX_PHYS_BITS: u8 = 46;
 /// Linux guest, which keeps those above its count offline, and its count for
 /// a Windows guest, which is given the rest by ACPI hotplug.
 fn boot_vcpus(spec: &MachineSpec) -> u32 {
-    match spec.guest_os {
-        GuestOs::Linux => spec.cpu.ceiling(),
-        _ => spec.cpu.vcpus,
+    match spec.guest.profile().vcpu_resize {
+        Some(VcpuResize::Online) => spec.cpu.ceiling(),
+        Some(VcpuResize::Acpi) | None => spec.cpu.vcpus,
     }
 }
 
@@ -581,7 +595,7 @@ mod tests {
         }
         let hotplugged = disk(
             &crate::DriveSpec::scratch_rw("volume1.ext4"),
-            GuestOs::Linux,
+            Guest::LINUX,
             2,
             &Default::default(),
         );
@@ -653,19 +667,33 @@ mod tests {
     #[test]
     fn a_linux_disk_boots_firmware_on_the_uart() {
         let mut disk = spec();
-        disk.guest_os = GuestOs::LinuxDisk;
+        disk.guest = Guest::LINUX_DISK;
         disk.cpu.vcpus = 2;
         let vm = vm_config(&disk, &config(), "aarch64").unwrap();
         assert_eq!(vm["payload"], json!({ "firmware": DEFAULT_FIRMWARE }));
         assert_eq!(vm["serial"]["mode"], "File");
         assert_eq!(vm["console"]["mode"], "Off");
         assert_eq!(vm["cpus"], json!({ "boot_vcpus": 2, "max_vcpus": 2 }));
+        assert!(
+            vm["disks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|disk| disk["direct"] == true && disk["num_queues"] == 2)
+        );
+        assert_eq!(vm["net"][0]["num_queues"], 4);
+
+        disk.cpu.max_vcpus = 8;
+        disk.memory.hotplug_mib = 1024;
+        let x86 = vm_config(&disk, &config(), "x86_64").unwrap();
+        assert_eq!(x86["cpus"], json!({ "boot_vcpus": 2, "max_vcpus": 8 }));
+        assert_eq!(x86["memory"]["hotplug_method"], "VirtioMem");
     }
 
     #[test]
     fn windows_boots_firmware_on_the_uart() {
         let mut windows = spec();
-        windows.guest_os = GuestOs::Windows;
+        windows.guest = Guest::WINDOWS;
         windows.cpu.vcpus = 4;
         windows.memory.mib = 8192;
         let vm = vm_config(&windows, &config(), "aarch64").unwrap();
@@ -752,7 +780,7 @@ mod tests {
     #[test]
     fn what_it_cannot_run_is_refused_by_name() {
         let mut windows = spec();
-        windows.guest_os = GuestOs::Windows;
+        windows.guest = Guest::WINDOWS;
         windows.memory.mib = 4095;
         assert!(matches!(
             vm_config(&windows, &config(), "aarch64"),
@@ -888,7 +916,7 @@ mod tests {
     #[test]
     fn windows_memory_plugs_over_acpi() {
         let mut windows = spec();
-        windows.guest_os = GuestOs::Windows;
+        windows.guest = Guest::WINDOWS;
         windows.cpu.vcpus = 2;
         windows.memory.mib = 4096;
         windows.memory.hotplug_mib = 4096;
@@ -911,7 +939,7 @@ mod tests {
             uid: 300_000,
         };
         let mut windows = spec();
-        windows.guest_os = GuestOs::Windows;
+        windows.guest = Guest::WINDOWS;
         windows.cpu.vcpus = 2;
         windows.memory.mib = 4096;
         windows.devices.tpm = Some(tpm("/var/lib/burrow/tpm/sbx_a"));
@@ -935,7 +963,7 @@ mod tests {
     #[test]
     fn a_display_is_relative_and_kept_across_a_restore() {
         let mut windows = spec();
-        windows.guest_os = GuestOs::Windows;
+        windows.guest = Guest::WINDOWS;
         windows.cpu.vcpus = 2;
         windows.memory.mib = 4096;
         assert_eq!(
@@ -968,7 +996,7 @@ mod tests {
     #[test]
     fn a_tpm_socket_is_named_by_its_path() {
         let mut windows = spec();
-        windows.guest_os = GuestOs::Windows;
+        windows.guest = Guest::WINDOWS;
         windows.cpu.vcpus = 2;
         windows.memory.mib = 4096;
         windows.devices.tpm = Some(crate::TpmSpec {

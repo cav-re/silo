@@ -433,9 +433,9 @@ impl ImageEnvironment {
 
     /// The hypervisor and guest this template's sandboxes run as.
     #[allow(clippy::result_large_err)]
-    pub fn machine(&self) -> Result<(burrow_vmm::Hypervisor, burrow_vmm::GuestOs), tonic::Status> {
+    pub fn machine(&self) -> Result<(burrow_vmm::Hypervisor, burrow_vmm::Guest), tonic::Status> {
         let guest_os =
-            burrow_vmm::GuestOs::from_record(&self.guest_os, &self.kind).ok_or_else(|| {
+            burrow_vmm::Guest::from_record(&self.guest_os, &self.kind).ok_or_else(|| {
                 tonic::Status::failed_precondition(format!(
                     "unknown guest {:?} from a {:?} template",
                     self.guest_os, self.kind

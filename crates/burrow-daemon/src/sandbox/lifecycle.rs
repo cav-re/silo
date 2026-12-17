@@ -238,7 +238,7 @@ impl SandboxManager {
             None
         };
         let record = sandbox.record();
-        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
+        let guest_os = burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind)
             .unwrap_or_default();
         let _slot = self.hold_slot(id, &sandbox.hypervisor.to_string()).await?;
         // Sent again, so a guest given another root before this node's
@@ -290,7 +290,7 @@ impl SandboxManager {
             .resume(
                 request,
                 self.config.agent_timeout(guest_os),
-                self.config.upgrade_for(guest_os),
+                self.config.upgrade_for(guest_os.os()),
                 self.config.object_store.is_some(),
             )
             .await;
@@ -483,7 +483,7 @@ impl SandboxManager {
         } else {
             None
         };
-        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
+        let guest_os = burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind)
             .unwrap_or_default();
         let _slot = self.hold_slot(id, &sandbox.hypervisor.to_string()).await?;
         match (&take, &named) {
@@ -535,7 +535,7 @@ impl SandboxManager {
             .config
             .capabilities(sandbox.hypervisor)
             .is_drive_hotplug_supported
-            && !crate::macnode::is_macos(guest_os);
+            && !guest_os.os().is_machine();
         let (boot_volumes, hotplugged): (&[common::VolumeMount], &[common::VolumeMount]) =
             match is_hotplugged {
                 true => (&[], &policy.volumes),
@@ -597,7 +597,7 @@ impl SandboxManager {
                         spec,
                         request,
                         self.config.agent_timeout(guest_os),
-                        self.config.upgrade_for(guest_os),
+                        self.config.upgrade_for(guest_os.os()),
                         hotplugged,
                         cold_boot,
                     )

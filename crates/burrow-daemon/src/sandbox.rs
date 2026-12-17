@@ -160,10 +160,10 @@ fn guest_cpu(
 #[allow(clippy::result_large_err)]
 pub(crate) fn require_min_machine(
     template: &str,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
     shape: crate::warm::Shape,
 ) -> Result<(), Status> {
-    let (vcpus, mem_mib) = guest_os.min_machine();
+    let (vcpus, mem_mib) = guest_os.os().min_machine();
     if shape.vcpus < vcpus || shape.mem_mib < mem_mib {
         return Err(Status::invalid_argument(format!(
             "template {template} is a {guest_os} guest, which needs at least {vcpus} vCPUs and \
@@ -395,7 +395,7 @@ pub struct JailConfig {
 impl NodeConfig {
     /// How long a `guest_os` sandbox's agent gets to answer: its OS's own
     /// timeout, or the node's `--agent-timeout` where that is longer.
-    pub fn agent_timeout(&self, guest_os: burrow_vmm::GuestOs) -> std::time::Duration {
+    pub fn agent_timeout(&self, guest_os: burrow_vmm::Guest) -> std::time::Duration {
         guest_os.agent_timeout_at_least(self.min_agent_timeout)
     }
 
@@ -407,7 +407,7 @@ impl NodeConfig {
         self.guest_upgrades
             .iter()
             .map(Arc::as_ref)
-            .find(|upgrade| upgrade.guest_os == guest_os.agent_os())
+            .find(|upgrade| upgrade.guest_os == guest_os)
     }
 
     pub(crate) fn builds_dir(&self) -> PathBuf {
@@ -750,7 +750,7 @@ pub(crate) fn max_mem_mib(mem_mib: u32, requested: u32) -> u32 {
 /// Whether a guest's memory can grow while it runs: through virtio-mem for
 /// Linux, and through ACPI hotplug for Windows, which has no virtio-mem
 /// driver and only ever takes memory.
-fn can_plug_memory(hypervisor: Hypervisor, guest_os: burrow_vmm::GuestOs) -> bool {
+fn can_plug_memory(hypervisor: Hypervisor, guest_os: burrow_vmm::Guest) -> bool {
     let capabilities = hypervisor.capabilities();
     match guest_os.profile().memory_hotplug {
         Some(MemoryHotplug::VirtioMem) => capabilities.is_memory_hotplug_supported,
@@ -760,7 +760,7 @@ fn can_plug_memory(hypervisor: Hypervisor, guest_os: burrow_vmm::GuestOs) -> boo
 }
 
 /// What a running guest's memory moves in above what it booted with.
-fn memory_step_mib(guest_os: burrow_vmm::GuestOs) -> u32 {
+fn memory_step_mib(guest_os: burrow_vmm::Guest) -> u32 {
     match guest_os.profile().memory_hotplug {
         Some(MemoryHotplug::Acpi) => burrow_vmm::ACPI_MEMORY_BLOCK_MIB,
         _ => burrow_vmm::MEMORY_BLOCK_MIB,
@@ -778,7 +778,7 @@ const DEFAULT_VCPU_CEILING_MAX: u32 = 32;
 /// Whether a guest's vCPUs can change while it runs: a Linux guest's agent
 /// brings online those it booted parked, and a Windows guest is given more
 /// through ACPI hotplug.
-fn can_resize_vcpus(hypervisor: Hypervisor, guest_os: burrow_vmm::GuestOs) -> bool {
+fn can_resize_vcpus(hypervisor: Hypervisor, guest_os: burrow_vmm::Guest) -> bool {
     let capabilities = hypervisor.capabilities();
     match guest_os.profile().vcpu_resize {
         Some(VcpuResize::Online) => capabilities.max_vcpus > 0,
@@ -818,12 +818,12 @@ const WINDOWS_KEEPS: &str = "a Windows guest gives up neither vCPUs nor memory";
 /// The root disk sandbox `id` is made with. A build's keeps its image's agent.
 pub(crate) fn disk_wanted(
     id: &str,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
     mib: u32,
 ) -> crate::rootdisk::Wanted {
     crate::rootdisk::Wanted {
         mib,
-        is_linux: guest_os == burrow_vmm::GuestOs::Linux,
+        is_ext4: guest_os.kind().is_root_ext4(),
         is_agent_kept: id.starts_with(crate::template::BUILD_SANDBOX_PREFIX),
     }
 }
@@ -833,7 +833,7 @@ pub(crate) fn disk_wanted(
 /// otherwise rounded up to what both backends size a region in.
 pub(crate) fn hotplug_region(
     hypervisor: Hypervisor,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
     boot_mib: u32,
     max_mib: u32,
 ) -> u32 {
@@ -867,7 +867,7 @@ fn take_pending(resources: &mut common::ResourcePolicy, pending: Option<common::
 fn pin_boot_memory(
     resources: &mut common::ResourcePolicy,
     hypervisor: Hypervisor,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
 ) -> Result<(), Status> {
     if resources.mem_mib == 0 {
         resources.mem_mib = DEFAULT_MEM_MIB;
@@ -894,7 +894,7 @@ fn pin_boot_memory(
 fn pin_boot_vcpus(
     resources: &mut common::ResourcePolicy,
     hypervisor: Hypervisor,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
 ) -> Result<(), Status> {
     let vcpus = resources.vcpus.max(1);
     let requested = resources.max_vcpus;
@@ -926,7 +926,7 @@ fn pin_boot_vcpus(
 #[derive(Debug, Clone, Copy)]
 struct RestoredShape {
     hypervisor: Hypervisor,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
     vcpus: u32,
     max_vcpus: u32,
     mem_mib: u32,
@@ -1106,7 +1106,7 @@ async fn container_agent(guest: GuestAddr) -> Result<GuestClient<Channel>, Statu
 }
 
 /// The file a sandbox's writable disk is, which is all a stopped sandbox is.
-fn disk_file(guest_os: burrow_vmm::GuestOs) -> &'static str {
+fn disk_file(guest_os: burrow_vmm::Guest) -> &'static str {
     crate::macnode::disk_file(guest_os).unwrap_or(crate::rootdisk::ROOT_DISK)
 }
 
@@ -1606,7 +1606,7 @@ fn spawn_handshake(
     // alive by the task that was going to talk to it.
     let weak = Arc::downgrade(sandbox);
     let guest_os = sandbox.guest_os();
-    let upgrade = manager.config.upgrade_for(guest_os).cloned();
+    let upgrade = manager.config.upgrade_for(guest_os.os()).cloned();
     let console = sandbox.workdir.clone();
     let handshake = async move {
         let began = std::time::Instant::now();
@@ -3898,7 +3898,7 @@ impl SandboxManager {
         &self,
         id: &str,
         volumes: &[common::VolumeMount],
-        guest_os: burrow_vmm::GuestOs,
+        guest_os: burrow_vmm::Guest,
     ) -> Result<(), Status> {
         let dormant: std::collections::HashSet<String> = self
             .sandboxes
@@ -4120,7 +4120,7 @@ pub(crate) fn guest_mode_arg(
 #[allow(clippy::result_large_err)]
 fn require_nested_kernel(
     template: &str,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
     kernel: Option<&common::Kernel>,
     resources: &common::ResourcePolicy,
 ) -> Result<(), Status> {

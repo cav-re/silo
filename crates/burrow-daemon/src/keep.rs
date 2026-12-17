@@ -31,8 +31,8 @@ const EXTRACT_TAR: &str = "extract-tar";
 pub fn check(
     paths: &[String],
     volumes: &[common::VolumeMount],
-    old: burrow_vmm::GuestOs,
-    new: burrow_vmm::GuestOs,
+    old: burrow_vmm::Guest,
+    new: burrow_vmm::Guest,
 ) -> Result<Vec<String>, Status> {
     let paths = burrow_common::keep::validate(paths).map_err(Status::invalid_argument)?;
     if !cfg!(target_os = "linux") {
@@ -40,7 +40,7 @@ pub fn check(
             "--keep reads the old disk with a reader only a Linux node can confine",
         ));
     }
-    if old != burrow_vmm::GuestOs::Linux || new != burrow_vmm::GuestOs::Linux {
+    if !old.kind().is_root_ext4() || !new.kind().is_root_ext4() {
         return Err(Status::failed_precondition(format!(
             "--keep carries files between Linux root disks, not from a {} guest to a {} one",
             old.as_str(),
@@ -146,7 +146,7 @@ async fn carry_all(sandbox: &RunningSandbox, disk: &Path, paths: &[String]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burrow_vmm::GuestOs;
+    use burrow_vmm::Guest;
 
     #[cfg(target_os = "linux")]
     fn mount(path: &str) -> common::VolumeMount {
@@ -168,26 +168,20 @@ mod tests {
             "/srv/data/x",
             "/srv",
         ] {
-            let err = check(&[path.into()], &volumes, GuestOs::Linux, GuestOs::Linux).unwrap_err();
+            let err = check(&[path.into()], &volumes, Guest::LINUX, Guest::LINUX).unwrap_err();
             assert!(err.message().contains("volume"), "{}", err.message());
         }
         assert_eq!(
-            check(
-                &["/home/you/".into()],
-                &volumes,
-                GuestOs::Linux,
-                GuestOs::Linux
-            )
-            .unwrap(),
+            check(&["/home/you/".into()], &volumes, Guest::LINUX, Guest::LINUX).unwrap(),
             ["/home/you"]
         );
     }
 
     #[test]
     fn only_linux_disks_are_kept() {
-        let err = check(&["/home".into()], &[], GuestOs::Linux, GuestOs::Windows).unwrap_err();
+        let err = check(&["/home".into()], &[], Guest::LINUX, Guest::WINDOWS).unwrap_err();
         assert_ne!(err.code(), tonic::Code::Ok);
-        let err = check(&["/".into()], &[], GuestOs::Linux, GuestOs::Linux).unwrap_err();
+        let err = check(&["/".into()], &[], Guest::LINUX, Guest::LINUX).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 }

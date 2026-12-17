@@ -594,7 +594,7 @@ async fn a_windows_workdir_boots_the_nodes_firmware() {
     let firmware = template.join("CLOUDHV.fd");
     std::fs::write(&firmware, b"edk2").unwrap();
     let workdir = template.join("work");
-    storage::prepare_workdir(&template, &workdir, burrow_vmm::GuestOs::Windows, &firmware)
+    storage::prepare_workdir(&template, &workdir, burrow_vmm::Guest::WINDOWS, &firmware)
         .await
         .unwrap();
     assert!(workdir.join(TEMPLATE_ROOTFS).exists());
@@ -604,7 +604,7 @@ async fn a_windows_workdir_boots_the_nodes_firmware() {
         b"edk2"
     );
     let missing =
-        storage::prepare_workdir(&template, &workdir, burrow_vmm::GuestOs::Linux, &firmware)
+        storage::prepare_workdir(&template, &workdir, burrow_vmm::Guest::LINUX, &firmware)
             .await
             .unwrap_err();
     assert!(missing.to_string().contains(TEMPLATE_KERNEL));
@@ -613,23 +613,23 @@ async fn a_windows_workdir_boots_the_nodes_firmware() {
 
 #[test]
 fn a_windows_template_refuses_a_machine_below_its_minimum() {
-    use burrow_vmm::GuestOs;
+    use burrow_vmm::Guest;
     let shape = |resources| crate::warm::Shape::wanted(&resources);
     let default = shape(common::ResourcePolicy::default());
-    assert!(require_min_machine("alpine", GuestOs::Linux, default).is_ok());
-    assert!(require_min_machine("win", GuestOs::Windows, default).is_err());
+    assert!(require_min_machine("alpine", Guest::LINUX, default).is_ok());
+    assert!(require_min_machine("win", Guest::WINDOWS, default).is_err());
     let small = shape(common::ResourcePolicy {
         vcpus: 4,
         mem_mib: 2048,
         ..Default::default()
     });
-    assert!(require_min_machine("win", GuestOs::Windows, small).is_err());
+    assert!(require_min_machine("win", Guest::WINDOWS, small).is_err());
     let enough = shape(common::ResourcePolicy {
         vcpus: 2,
         mem_mib: 4096,
         ..Default::default()
     });
-    assert!(require_min_machine("win", GuestOs::Windows, enough).is_ok());
+    assert!(require_min_machine("win", Guest::WINDOWS, enough).is_ok());
 }
 
 /// A sandbox's limits become its cgroup's the way runc makes Docker's:
@@ -692,7 +692,7 @@ fn a_policy_maps_to_cgroup_limits_as_docker_does() {
 fn restored(hypervisor: Hypervisor) -> RestoredShape {
     RestoredShape {
         hypervisor,
-        guest_os: burrow_vmm::GuestOs::Linux,
+        guest_os: burrow_vmm::Guest::LINUX,
         vcpus: 1,
         max_vcpus: 4,
         mem_mib: 512,
@@ -793,7 +793,7 @@ fn a_restore_refuses_what_a_running_guest_cannot_take() {
     };
     assert_eq!(refused(&capped, wanted(2, 0, 0)), precondition);
     let mac = RestoredShape {
-        guest_os: burrow_vmm::GuestOs::MacOs,
+        guest_os: burrow_vmm::Guest::MACOS,
         ..fc
     };
     assert_eq!(refused(&mac, wanted(0, 1024, 0)), precondition);
@@ -809,7 +809,7 @@ fn a_restore_refuses_what_a_running_guest_cannot_take() {
 #[test]
 fn a_windows_restore_only_grows() {
     let windows = RestoredShape {
-        guest_os: burrow_vmm::GuestOs::Windows,
+        guest_os: burrow_vmm::Guest::WINDOWS,
         vcpus: 2,
         mem_mib: 4096,
         boot_mem_mib: 4096,
@@ -876,7 +876,7 @@ fn a_boot_takes_the_shape_left_pending() {
 /// and is held to those online while any are parked.
 #[test]
 fn vcpus_go_up_to_the_default_ceiling() {
-    use burrow_vmm::GuestOs;
+    use burrow_vmm::Guest;
     let node = node_cpus();
     assert_eq!(max_vcpus(1, 0), 2.min(node).max(1));
     assert_eq!(max_vcpus(64, 0), 64);
@@ -890,23 +890,23 @@ fn vcpus_go_up_to_the_default_ceiling() {
         max_vcpus: 8,
         ..Default::default()
     };
-    pin_boot_vcpus(&mut linux, Hypervisor::Firecracker, GuestOs::Linux).unwrap();
+    pin_boot_vcpus(&mut linux, Hypervisor::Firecracker, Guest::LINUX).unwrap();
     assert_eq!(linux.max_vcpus, 8);
     linux.max_vcpus = 33;
-    assert!(pin_boot_vcpus(&mut linux, Hypervisor::Firecracker, GuestOs::Linux).is_err());
+    assert!(pin_boot_vcpus(&mut linux, Hypervisor::Firecracker, Guest::LINUX).is_err());
     let mut mac = common::ResourcePolicy {
         vcpus: 4,
         ..Default::default()
     };
-    pin_boot_vcpus(&mut mac, Hypervisor::Vz, GuestOs::MacOs).unwrap();
+    pin_boot_vcpus(&mut mac, Hypervisor::Vz, Guest::MACOS).unwrap();
     assert_eq!(mac.max_vcpus, 4);
     mac.max_vcpus = 8;
-    assert!(pin_boot_vcpus(&mut mac, Hypervisor::Vz, GuestOs::MacOs).is_err());
+    assert!(pin_boot_vcpus(&mut mac, Hypervisor::Vz, Guest::MACOS).is_err());
 }
 
 #[test]
 fn memory_grows_to_the_default_limit_through_a_rounded_region() {
-    use burrow_vmm::GuestOs;
+    use burrow_vmm::Guest;
     assert_eq!(max_mem_mib(1024, 0), 16384);
     assert_eq!(max_mem_mib(512, 0), 8192);
     assert_eq!(max_mem_mib(4096, 0), 16384);
@@ -915,21 +915,18 @@ fn memory_grows_to_the_default_limit_through_a_rounded_region() {
     assert_eq!(max_mem_mib(4096, 1024), 4096);
 
     let fc = Hypervisor::Firecracker;
-    assert_eq!(hotplug_region(fc, GuestOs::Linux, 1024, 16384), 15360);
-    assert_eq!(hotplug_region(fc, GuestOs::Linux, 1000, 3000), 2048);
-    assert_eq!(hotplug_region(fc, GuestOs::Linux, 1024, 1024), 0);
-    assert_eq!(hotplug_region(fc, GuestOs::Linux, 1024, 0), 0);
+    assert_eq!(hotplug_region(fc, Guest::LINUX, 1024, 16384), 15360);
+    assert_eq!(hotplug_region(fc, Guest::LINUX, 1000, 3000), 2048);
+    assert_eq!(hotplug_region(fc, Guest::LINUX, 1024, 1024), 0);
+    assert_eq!(hotplug_region(fc, Guest::LINUX, 1024, 0), 0);
     let ch = Hypervisor::CloudHypervisor;
-    assert_eq!(hotplug_region(ch, GuestOs::Linux, 1024, 8192), 7168);
+    assert_eq!(hotplug_region(ch, Guest::LINUX, 1024, 8192), 7168);
     let is_acpi = ch.capabilities().is_acpi_memory_hotplug_supported;
     assert_eq!(
-        hotplug_region(ch, GuestOs::Windows, 4096, 8192),
+        hotplug_region(ch, Guest::WINDOWS, 4096, 8192),
         if is_acpi { 4096 } else { 0 }
     );
-    assert_eq!(
-        hotplug_region(Hypervisor::Vz, GuestOs::MacOs, 4096, 8192),
-        0
-    );
+    assert_eq!(hotplug_region(Hypervisor::Vz, Guest::MACOS, 4096, 8192), 0);
 }
 
 /// A VM about to boot starts with all of its memory as boot memory and
@@ -937,13 +934,13 @@ fn memory_grows_to_the_default_limit_through_a_rounded_region() {
 /// to the memory it has.
 #[test]
 fn a_booting_vm_pins_its_memory() {
-    use burrow_vmm::GuestOs;
+    use burrow_vmm::Guest;
     let mut resources = common::ResourcePolicy {
         mem_mib: 3072,
         boot_mem_mib: 1024,
         ..Default::default()
     };
-    pin_boot_memory(&mut resources, Hypervisor::Firecracker, GuestOs::Linux).unwrap();
+    pin_boot_memory(&mut resources, Hypervisor::Firecracker, Guest::LINUX).unwrap();
     assert_eq!(
         (
             resources.mem_mib,
@@ -958,11 +955,11 @@ fn a_booting_vm_pins_its_memory() {
         max_mem_mib: 4096,
         ..Default::default()
     };
-    pin_boot_memory(&mut shrunk, Hypervisor::CloudHypervisor, GuestOs::Linux).unwrap();
+    pin_boot_memory(&mut shrunk, Hypervisor::CloudHypervisor, Guest::LINUX).unwrap();
     assert_eq!(shrunk.max_mem_mib, 8192);
 
     let mut windows = common::ResourcePolicy::default();
-    pin_boot_memory(&mut windows, Hypervisor::CloudHypervisor, GuestOs::Windows).unwrap();
+    pin_boot_memory(&mut windows, Hypervisor::CloudHypervisor, Guest::WINDOWS).unwrap();
     let windows_max = match Hypervisor::CloudHypervisor
         .capabilities()
         .is_acpi_memory_hotplug_supported
@@ -976,7 +973,7 @@ fn a_booting_vm_pins_its_memory() {
         max_mem_mib: 8192,
         ..Default::default()
     };
-    assert!(pin_boot_memory(&mut grown, Hypervisor::Vz, GuestOs::MacOs).is_err());
+    assert!(pin_boot_memory(&mut grown, Hypervisor::Vz, Guest::MACOS).is_err());
 }
 
 #[test]
@@ -1234,7 +1231,7 @@ fn nested_virtualization_needs_a_kernel_with_kvm() {
         }),
         ..Default::default()
     };
-    let linux = burrow_vmm::GuestOs::Linux;
+    let linux = burrow_vmm::Guest::LINUX;
     assert!(require_nested_kernel("t", linux, Some(&kernel(false)), &Default::default()).is_ok());
     assert!(require_nested_kernel("t", linux, Some(&kernel(true)), &nested).is_ok());
     let err = require_nested_kernel("t", linux, Some(&kernel(false)), &nested).unwrap_err();
@@ -1255,7 +1252,7 @@ fn a_nested_windows_guest_needs_no_kernel() {
         is_nested_virt_enabled: true,
         ..Default::default()
     };
-    assert!(require_nested_kernel("w", burrow_vmm::GuestOs::Windows, None, &nested).is_ok());
+    assert!(require_nested_kernel("w", burrow_vmm::Guest::WINDOWS, None, &nested).is_ok());
 }
 
 /// A grow on a kernel without virtio-mem is refused for that reason,

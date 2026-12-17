@@ -5,7 +5,7 @@ use std::path::Path;
 
 use burrow_net::Lease;
 use burrow_proto::common::v1 as common;
-use burrow_vmm::{DriveSpec, GuestOs, Hypervisor, HypervisorExt, MachineSpec, NetSpec, TpmSpec};
+use burrow_vmm::{DriveSpec, Hypervisor, HypervisorExt, MachineSpec, NetSpec, TpmSpec};
 
 use crate::sandbox::NodeConfig;
 use crate::warm::Shape;
@@ -15,7 +15,7 @@ pub(crate) struct Guest<'a> {
     pub id: &'a str,
     pub workdir: &'a Path,
     pub hypervisor: Hypervisor,
-    pub guest_os: GuestOs,
+    pub guest_os: burrow_vmm::Guest,
     pub lease: &'a Lease,
     pub tap: &'a str,
 }
@@ -108,7 +108,7 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
     if sandbox.is_tpm {
         spec.devices.tpm = Some(config.tpm(id, lease.index));
     }
-    if crate::macnode::is_macos(guest_os)
+    if guest_os.os().is_machine()
         && let Err(err) = crate::macnode::apply(&mut spec, resources)
     {
         // Booting the unchanged spec fails with the backend's own
@@ -172,7 +172,7 @@ fn base(config: &NodeConfig, guest: &Guest) -> MachineSpec {
         guest.workdir,
         config.backend(guest.hypervisor, guest.lease.index),
     );
-    spec.guest_os = guest.guest_os;
+    spec.guest = guest.guest_os;
     spec.devices.drives = crate::rootdisk::drives();
     spec.devices.is_vsock_enabled = true;
     spec.devices.net = Some(NetSpec {
@@ -233,7 +233,7 @@ fn confine(
 /// Boots the template's kernel into its agent with `args` after the common
 /// ones, or its firmware for a guest that boots that.
 fn boot(spec: &mut MachineSpec, args: String) {
-    spec.boot = match crate::boot::file(spec.guest_os) {
+    spec.boot = match crate::boot::file(spec.guest) {
         crate::boot::FIRMWARE => crate::boot::firmware_boot(),
         _ => burrow_vmm::Boot::Kernel {
             kernel: crate::boot::KERNEL.into(),

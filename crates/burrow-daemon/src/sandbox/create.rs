@@ -138,9 +138,9 @@ impl SandboxManager {
     /// trust the inspection root: curl and OpenSSL tools there verify the
     /// proxy, while URLSession, Safari, Swift and Go reject it.
     fn warn_if_root_untrusted(&self, record: &common::Sandbox) {
-        let is_macos = burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
-            .is_some_and(crate::macnode::is_macos);
-        if !is_macos || record.inspection_root_fingerprint.is_empty() {
+        let is_machine = burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind)
+            .is_some_and(|guest| guest.os().is_machine());
+        if !is_machine || record.inspection_root_fingerprint.is_empty() {
             return;
         }
         let manager = self.clone();
@@ -314,13 +314,13 @@ impl SandboxManager {
         let environment = self.seeded_environment(&template, seed).await;
         let (hypervisor, guest_os) = environment.machine()?;
         let seed_machine = seed.map(|Seed::Machine(dir)| dir);
-        if seed_machine.is_some() && !crate::macnode::is_macos(guest_os) {
+        if seed_machine.is_some() && !guest_os.os().is_machine() {
             return Err(Status::failed_precondition(format!(
                 "a {} guest is not created from a machine's directory",
                 guest_os.as_str()
             )));
         }
-        if crate::macnode::is_macos(guest_os)
+        if guest_os.os().is_machine()
             && policy
                 .lifetime
                 .as_ref()
@@ -447,7 +447,7 @@ impl SandboxManager {
         phases.mark("warm_find");
         let is_standby_fit = capabilities.is_standby_supported
             && lessee.is_empty()
-            && !crate::macnode::is_macos(guest_os)
+            && !guest_os.os().is_machine()
             && !environment.tpm
             && crate::volume::block_mounts(&policy.volumes)
                 .next()
@@ -503,12 +503,12 @@ impl SandboxManager {
             true => tap::tap_name(&lease),
             false => String::new(),
         };
-        let is_macos = crate::macnode::is_macos(guest_os);
+        let is_machine = guest_os.os().is_machine();
         // A warm snapshot was captured with the sandbox's own disk alone, so a
         // restore must describe exactly that; the volumes are hotplugged once
         // it is running. A cold boot hotplugs them too, once its agent is up.
         let spec_for = |is_warm: bool| {
-            let is_hotplugged = is_warm || (capabilities.is_drive_hotplug_supported && !is_macos);
+            let is_hotplugged = is_warm || (capabilities.is_drive_hotplug_supported && !is_machine);
             let boot_volumes: &[common::VolumeMount] =
                 if is_hotplugged { &[] } else { &policy.volumes };
             let mut spec = crate::spec::sandbox(
@@ -650,7 +650,7 @@ impl SandboxManager {
                     return Err(guard.fail(err).await);
                 }
             }
-        } else if is_warm && !is_macos {
+        } else if is_warm && !is_machine {
             // Everything but the disk is linked and handed to the jail first,
             // so the VMM starts while the disk is copied and the tap is made:
             // nothing reads the disk before the snapshot loads, and nothing is
@@ -794,7 +794,7 @@ impl SandboxManager {
             // netlink, so they run together rather than one after the other.
             let stage = async {
                 let mut staged = burrow_vmm::Phases::start();
-                if is_macos {
+                if is_machine {
                     if let Some(snapshot) = warm.as_ref().filter(|_| is_warm) {
                         crate::warm::clone_warm_disk(snapshot, &workdir, &mut staged)
                             .await
@@ -1037,7 +1037,7 @@ impl SandboxManager {
             let agent_up = vmm_ready.elapsed();
             if !from_warm
                 && capabilities.is_drive_hotplug_supported
-                && !is_macos
+                && !is_machine
                 && let Err(err) =
                     storage::attach_volumes(guard.vm(), &policy.volumes, guest_os).await
             {
@@ -1055,7 +1055,7 @@ impl SandboxManager {
                 agent,
                 guard.vm().guest(),
                 request.clone(),
-                self.config.upgrade_for(guest_os),
+                self.config.upgrade_for(guest_os.os()),
                 self.config.agent_timeout(guest_os),
             )
             .await

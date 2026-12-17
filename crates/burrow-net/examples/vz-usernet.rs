@@ -48,7 +48,7 @@ mod macos {
     use burrow_proxy::policy::NetworkMode;
     use burrow_proxy::{AuditLog, EgressEvent, SandboxPolicy};
     use burrow_vmm::vz::{self, VzConfig};
-    use burrow_vmm::{Backend, Boot, GuestOs, MachineSpec, NetSpec, Vm};
+    use burrow_vmm::{Backend, Boot, Guest, MachineSpec, NetSpec, Vm};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::sync::watch;
 
@@ -138,7 +138,7 @@ mod macos {
             ..VzConfig::default()
         };
         let mut spec = MachineSpec::new("usernet", dir, Backend::Vz(config));
-        spec.guest_os = GuestOs::MacOs;
+        spec.guest = Guest::MACOS;
         spec.cpu.vcpus = cpus.unwrap_or(boot.requirements.min_vcpus);
         spec.memory.mib = mem_mib.unwrap_or(boot.requirements.min_mem_mib);
         spec.boot = Boot::MacOs(boot);

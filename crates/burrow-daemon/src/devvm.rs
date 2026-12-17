@@ -62,7 +62,7 @@ pub struct VmBootArgs {
 impl VmBootArgs {
     /// How long the agent gets to answer. These commands boot Linux kernels.
     fn agent_timeout(&self) -> Duration {
-        burrow_vmm::GuestOs::Linux.agent_timeout_at_least(Duration::from_secs(self.timeout))
+        burrow_vmm::Guest::LINUX.agent_timeout_at_least(Duration::from_secs(self.timeout))
     }
 
     fn spec(&self, vm_id: impl Into<String>) -> MachineSpec {

@@ -243,7 +243,7 @@ impl Storage {
         &self,
         id: &str,
         volumes: &[common::VolumeMount],
-        guest_os: burrow_vmm::GuestOs,
+        guest_os: burrow_vmm::Guest,
         dormant: &std::collections::HashSet<String>,
     ) -> Result<(), Status> {
         self.volumes.claim(id, volumes)?;
@@ -885,7 +885,7 @@ impl Storage {
     /// to its template's image, or for a macOS machine its template's disk
     /// while this node has the template.
     pub(super) async fn disk_image_of(&self, sandbox: &RunningSandbox) -> Option<PathBuf> {
-        let path = match crate::macnode::is_macos(sandbox.guest_os()) {
+        let path = match sandbox.guest_os().os().is_machine() {
             true => self
                 .config
                 .builds_dir()
@@ -905,7 +905,7 @@ impl Storage {
 pub(crate) async fn attach_volumes(
     vm: &Vm,
     mounts: &[common::VolumeMount],
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
 ) -> Result<(), Status> {
     for (index, mount) in crate::volume::block_mounts(mounts) {
         let drive = DriveSpec {
@@ -1012,7 +1012,7 @@ pub(crate) async fn remove_shredded(dir: &Path) -> std::io::Result<()> {
 pub(crate) async fn prepare_workdir(
     template_dir: &Path,
     workdir: &Path,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
     firmware: &Path,
 ) -> std::io::Result<()> {
     if tokio::fs::try_exists(workdir).await.unwrap_or(false) {

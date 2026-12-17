@@ -109,10 +109,9 @@ const BYTES_FILE: &str = "bytes";
 /// The digest of the agent this node ships for each guest OS, set once at
 /// startup. A guest whose OS the node ships no agent for keeps whichever it
 /// runs, so its snapshot is current with any.
-static AGENTS: std::sync::OnceLock<std::collections::HashMap<burrow_vmm::GuestOs, String>> =
-    std::sync::OnceLock::new();
+static AGENTS: std::sync::OnceLock<Agents> = std::sync::OnceLock::new();
 
-pub fn set_agents(digests: std::collections::HashMap<burrow_vmm::GuestOs, String>) {
+pub fn set_agents(digests: Agents) {
     let _ = AGENTS.set(digests);
 }
 
@@ -137,7 +136,7 @@ pub fn set_vmm_versions(versions: std::collections::HashMap<Hypervisor, String>)
 /// The digest of the agent this node ships for `guest_os`, empty for none.
 pub fn shipped_agent(guest_os: burrow_vmm::GuestOs) -> String {
     agent()
-        .and_then(|agents| agents.get(&guest_os.agent_os()))
+        .and_then(|agents| agents.get(&guest_os))
         .cloned()
         .unwrap_or_default()
 }
@@ -569,7 +568,7 @@ fn read_any_cpu(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
     {
         return None;
     }
-    let guest_os = burrow_vmm::GuestOs::from_record(read(GUEST_OS_FILE)?.trim(), "")?;
+    let guest_os = burrow_vmm::GuestOs::from_record(read(GUEST_OS_FILE)?.trim())?;
     if let Some(shipped) = agents.and_then(|agents| agents.get(&guest_os))
         && read(AGENT_FILE)?.trim() != shipped
     {
@@ -1087,7 +1086,7 @@ pub async fn build_warm_snapshot(
     crate::rootdisk::grow_filled(
         &run_dir.join(ROOT_DISK),
         shape.disk_mib,
-        guest_os == burrow_vmm::GuestOs::Linux,
+        guest_os.kind().is_root_ext4(),
         true,
     )
     .await?;
@@ -1155,7 +1154,7 @@ pub async fn build_warm_snapshot(
                 agent_timeout,
                 &lease,
                 trust,
-                config.upgrade_for(guest_os),
+                config.upgrade_for(guest_os.os()),
                 capabilities.is_tap_networked && guest_os.profile().is_network_clearable,
                 guest_os.profile().settles_after_boot,
                 &environment,
@@ -1391,7 +1390,7 @@ async fn exercise_agent(
     trust: &Trust,
     agent_timeout: std::time::Duration,
     upgrade: Option<&crate::guestconn::GuestUpgrade>,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
     environment: &crate::oci::ImageEnvironment,
 ) -> Result<
     (
@@ -1441,7 +1440,7 @@ async fn exercise_agent(
 
 async fn warm_up(
     agent: &mut burrow_proto::guest::v1::guest_client::GuestClient<tonic::transport::Channel>,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
 ) -> Result<(), tonic::Status> {
     agent
         .health(burrow_proto::guest::v1::GuestHealthRequest {})
@@ -1481,7 +1480,7 @@ async fn profile_restore(
     pool: &burrow_net::ipam::AddressPool,
     shape: Shape,
     trust: &Trust,
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
     environment: &crate::oci::ImageEnvironment,
 ) -> Result<(), Status> {
     let agent_timeout = config.agent_timeout(guest_os);
@@ -1515,7 +1514,7 @@ async fn profile_restore(
             id: vm_id,
             workdir: dir,
             hypervisor,
-            guest_os: burrow_vmm::GuestOs::Linux,
+            guest_os: burrow_vmm::Guest::LINUX,
             lease: &lease,
             tap: &tap,
         },
@@ -1548,7 +1547,7 @@ async fn profile_restore(
                 &lease,
                 trust,
                 agent_timeout,
-                config.upgrade_for(guest_os),
+                config.upgrade_for(guest_os.os()),
                 guest_os,
                 environment,
             )
@@ -1604,7 +1603,7 @@ async fn snapshot_when_ready(
     is_settled: bool,
     environment: &crate::oci::ImageEnvironment,
 ) -> Result<String, Status> {
-    let guest_os = spec.guest_os;
+    let guest_os = spec.guest;
     let vm = Vm::boot(spec)
         .await
         .map_err(|err| Status::internal(format!("warm boot: {err}")))?;

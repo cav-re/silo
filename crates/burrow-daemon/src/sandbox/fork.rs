@@ -497,7 +497,7 @@ impl SandboxManager {
         let began = std::time::Instant::now();
         self.require_settled(source_id)?;
         let source = self.get(source_id).await?;
-        if crate::macnode::is_macos(source.guest_os()) {
+        if source.guest_os().os().is_machine() {
             return self
                 .detached(move |manager| async move {
                     manager

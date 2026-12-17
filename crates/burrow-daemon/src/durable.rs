@@ -200,7 +200,7 @@ impl Manifest {
     /// The file the guest boots beside its disk; see [`crate::boot`].
     fn boot_file(&self) -> &'static str {
         crate::boot::file(
-            burrow_vmm::GuestOs::from_record(&self.image.guest_os, &self.image.kind)
+            burrow_vmm::Guest::from_record(&self.image.guest_os, &self.image.kind)
                 .unwrap_or_default(),
         )
     }
@@ -1056,7 +1056,7 @@ impl Manifest {
     pub fn is_machine(&self) -> bool {
         self.image
             .machine()
-            .is_ok_and(|(_, guest_os)| crate::macnode::is_macos(guest_os))
+            .is_ok_and(|(_, guest_os)| guest_os.os().is_machine())
     }
 
     fn disk_file(&self) -> &'static str {

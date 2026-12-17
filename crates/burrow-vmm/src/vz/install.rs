@@ -22,7 +22,7 @@ use super::{
     write_machine_id,
 };
 use crate::error::Result;
-use crate::{Backend, Boot, DriveSpec, GuestOs, MachineSpec, NetSpec};
+use crate::{Backend, Boot, DriveSpec, Guest, MachineSpec, NetSpec};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -166,7 +166,7 @@ fn nat() -> VzConfig {
 /// template's own files, NAT, no vsock.
 fn template_spec(dir: &Path, installed: &InstalledImage) -> Result<MachineSpec> {
     let mut spec = MachineSpec::new("install", dir, Backend::Vz(nat()));
-    spec.guest_os = GuestOs::MacOs;
+    spec.guest = Guest::MACOS;
     spec.boot = Boot::MacOs(MacOsBoot::read(dir)?);
     spec.devices.drives = vec![root_drive()];
     spec.cpu.vcpus = installed.vcpus;

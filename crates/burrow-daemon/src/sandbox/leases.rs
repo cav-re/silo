@@ -606,7 +606,7 @@ impl SandboxManager {
             ));
         }
         let sandbox = self.get(id).await?;
-        let is_machine = crate::macnode::is_macos(sandbox.guest_os());
+        let is_machine = sandbox.guest_os().os().is_machine();
         if is_machine && sandbox.is_suspended() {
             return Err(Status::failed_precondition(format!(
                 "sandbox {id} is suspended, and a macOS guest's saved memory restores only on \

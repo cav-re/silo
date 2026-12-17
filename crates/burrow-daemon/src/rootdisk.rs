@@ -819,7 +819,7 @@ pub struct Wanted {
     pub mib: u32,
     /// An ext4 root, which the host fills to the disk with `resize2fs`, and
     /// whose baked agent is replaced with the node's where it differs.
-    pub is_linux: bool,
+    pub is_ext4: bool,
     /// Keep the image's own agent: a build's disk becomes an image whose
     /// manifest names the agent it was built on.
     pub is_agent_kept: bool,
@@ -883,7 +883,7 @@ impl Spares {
         let dir = dest.parent().unwrap_or(Path::new("."));
         let version = image_version(&image).map_err(io)?;
         let is_agent_installed = match &self.agent {
-            Some(agent) if wanted.is_linux && !wanted.is_agent_kept => {
+            Some(agent) if wanted.is_ext4 && !wanted.is_agent_kept => {
                 crate::template::baked_agent(templates_dir, template).await != agent.digest
             }
             _ => false,
@@ -914,7 +914,7 @@ impl Spares {
             }
         };
         if made_mib != Some(wanted.mib) {
-            grow_filled(dest, wanted.mib, wanted.is_linux, false).await?;
+            grow_filled(dest, wanted.mib, wanted.is_ext4, false).await?;
         }
         sync_behind(dest);
         if let Some(made) = refill {
@@ -1467,7 +1467,7 @@ mod tests {
         };
         let wanted = |mib| Wanted {
             mib,
-            is_linux: false,
+            is_ext4: false,
             is_agent_kept: false,
         };
         let disk = root.join("disk");

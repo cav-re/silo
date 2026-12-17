@@ -33,6 +33,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use burrow_common::hypervisor::VolumeFilesystem;
 use burrow_proto::common::v1 as common;
 use serde::{Deserialize, Serialize};
 use tonic::Status;
@@ -463,7 +464,7 @@ impl VolumeStore {
                     "volume {name} holds the filesystem a {} guest made ({}), which a {guest_os} \
                      guest cannot mount",
                     meta.guest_os,
-                    filesystem(&meta.guest_os)
+                    filesystem(&meta.guest_os).as_str()
                 )));
             }
             if !mount.is_read_only {
@@ -980,13 +981,13 @@ impl VolumeStore {
     }
 }
 
-/// What a guest OS formats a volume with, for messages.
-fn filesystem(guest_os: &str) -> &'static str {
-    match guest_os {
-        "windows" => "NTFS",
-        "macos" => "HFS+",
-        _ => "ext4",
-    }
+/// What a guest OS formats a volume with. A volume with no OS recorded, or
+/// one this node does not know, holds the ext4 the node made.
+fn filesystem(guest_os: &str) -> VolumeFilesystem {
+    burrow_vmm::GuestOs::from_record(guest_os).map_or(
+        VolumeFilesystem::Ext4,
+        burrow_vmm::GuestOs::volume_filesystem,
+    )
 }
 
 /// What a guest left on an image, read by the node, and journals replayed
@@ -997,6 +998,8 @@ mod ondisk {
     use std::path::Path;
 
     use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
+    use super::VolumeFilesystem;
 
     async fn read_at(path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
         let mut file = tokio::fs::File::open(path).await.ok()?;
@@ -1014,15 +1017,14 @@ mod ondisk {
     /// A volume with no OS recorded has never been mounted writable, and
     /// holds the ext4 the node made.
     pub async fn is_needed(image: &Path, guest_os: &str) -> bool {
-        let is_hfs = match guest_os {
-            "windows" => return false,
-            "macos" => true,
-            _ => false,
-        };
-        if !is_hfs {
-            return read_at(image, 1024, 1024)
-                .await
-                .is_some_and(|superblock| is_ext4_dirty(&superblock));
+        match super::filesystem(guest_os) {
+            VolumeFilesystem::Ntfs => return false,
+            VolumeFilesystem::Ext4 => {
+                return read_at(image, 1024, 1024)
+                    .await
+                    .is_some_and(|superblock| is_ext4_dirty(&superblock));
+            }
+            VolumeFilesystem::HfsPlus => {}
         }
         let Some(start) = read_at(image, 0, GPT_BYTES)
             .await
@@ -1326,10 +1328,10 @@ pub fn is_volume_drive(id: &str) -> bool {
 
 /// The drive id a volume is attached under. A Linux guest finds its volumes
 /// by device name, so its drives keep the ids its snapshots were taken with.
-pub fn drive_id(index: usize, guest_os: burrow_vmm::GuestOs) -> String {
-    match guest_os {
-        burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::LinuxDisk => format!("volume{index}"),
-        _ => disk_id(index),
+pub fn drive_id(index: usize, guest_os: burrow_vmm::Guest) -> String {
+    match guest_os.os() {
+        burrow_vmm::GuestOs::Linux => format!("volume{index}"),
+        burrow_vmm::GuestOs::Windows | burrow_vmm::GuestOs::MacOs => disk_id(index),
     }
 }
 
@@ -1342,7 +1344,7 @@ pub fn drive_id(index: usize, guest_os: burrow_vmm::GuestOs) -> String {
 /// both come from the same slice.
 pub fn agent_mounts(
     mounts: &[common::VolumeMount],
-    guest_os: burrow_vmm::GuestOs,
+    guest_os: burrow_vmm::Guest,
 ) -> Vec<burrow_proto::guest::v1::VolumeMount> {
     let mut block = 0;
     mounts
@@ -1352,11 +1354,9 @@ pub fn agent_mounts(
                 String::new()
             } else {
                 block += 1;
-                match guest_os {
-                    burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::LinuxDisk => {
-                        device_for(block - 1)
-                    }
-                    _ => disk_id(block - 1),
+                match guest_os.os() {
+                    burrow_vmm::GuestOs::Linux => device_for(block - 1),
+                    burrow_vmm::GuestOs::Windows | burrow_vmm::GuestOs::MacOs => disk_id(block - 1),
                 }
             };
             burrow_proto::guest::v1::VolumeMount {
@@ -1489,7 +1489,7 @@ mod tests {
             tmpfs("/scratch", 256, "1777"),
             mount("b", "/b", true),
         ];
-        let agent = agent_mounts(&mounts, burrow_vmm::GuestOs::Linux);
+        let agent = agent_mounts(&mounts, burrow_vmm::Guest::LINUX);
         assert_eq!(agent[0].device, "/dev/vdb");
         assert_eq!(agent[1].device, "");
         assert!(agent[1].is_tmpfs);
@@ -1500,7 +1500,7 @@ mod tests {
 
         // A Windows or macOS guest is told which of the disks after its own
         // it is.
-        let mac = agent_mounts(&mounts, burrow_vmm::GuestOs::Windows);
+        let mac = agent_mounts(&mounts, burrow_vmm::Guest::WINDOWS);
         assert_eq!(mac[0].device, disk_id(0));
         assert_eq!(mac[1].device, "");
         assert_eq!(mac[2].device, "burrow-volume1");

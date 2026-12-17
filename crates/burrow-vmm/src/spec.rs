@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::{
-    Capabilities, CloudHypervisorConfig, DEFAULT_BOOT_ARGS, FirecrackerConfig, GuestOs, Hypervisor,
+    Capabilities, CloudHypervisorConfig, DEFAULT_BOOT_ARGS, FirecrackerConfig, Guest, Hypervisor,
     HypervisorExt, Layout, Limits, MemorySource,
 };
 #[cfg(target_os = "macos")]
@@ -123,7 +123,7 @@ pub struct MachineSpec {
     pub vm_id: String,
     pub workdir: PathBuf,
     pub backend: Backend,
-    pub guest_os: GuestOs,
+    pub guest: Guest,
     pub boot: Boot,
     pub cpu: CpuSpec,
     pub memory: MemorySpec,
@@ -295,7 +295,7 @@ impl MachineSpec {
             vm_id: vm_id.into(),
             workdir: workdir.into(),
             backend,
-            guest_os: GuestOs::Linux,
+            guest: Guest::LINUX,
             boot: Boot::default(),
             cpu: CpuSpec {
                 vcpus: 1,

@@ -8,13 +8,13 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use burrow_vmm::GuestOs;
+use burrow_vmm::Guest;
 
 pub const KERNEL: &str = "vmlinux";
 pub const FIRMWARE: &str = "firmware.fd";
 
 /// The boot file of a `guest_os` guest.
-pub fn file(guest_os: GuestOs) -> &'static str {
+pub fn file(guest_os: Guest) -> &'static str {
     match guest_os.profile().boots_firmware {
         true => FIRMWARE,
         false => KERNEL,

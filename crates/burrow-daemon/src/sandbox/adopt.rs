@@ -158,7 +158,7 @@ impl SandboxManager {
         self.move_into_jail(&row.id, hypervisor, row.lease_index, &workdir)
             .await;
         let layout = hypervisor.layout();
-        let guest_os = burrow_vmm::GuestOs::from_record(&stored.guest_os, &stored.template_kind)
+        let guest_os = burrow_vmm::Guest::from_record(&stored.guest_os, &stored.template_kind)
             .unwrap_or_default();
         let exists = async |file: &str| {
             tokio::fs::try_exists(workdir.join(file))
@@ -837,7 +837,7 @@ impl SandboxManager {
         let _cpu = self.admit_new_cpu(&resources).await?;
         crate::volume::validate_mounts(&policy.volumes)?;
         self.storage.require_volumes(&policy.volumes)?;
-        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
+        let guest_os = burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind)
             .unwrap_or_default();
         let mut guard = Provisioning::new(self, &id, &workdir);
         let sources = match self.storage.volume_sources(&mut policy.volumes, true).await {

@@ -858,7 +858,7 @@ impl SandboxManager {
             .get(id)
             .is_some_and(|held| Arc::ptr_eq(held, sandbox));
         if !is_held
-            || crate::macnode::is_macos(sandbox.guest_os())
+            || sandbox.guest_os().os().is_machine()
             || *sandbox.handshake.borrow() != Handshake::Pending
         {
             return ColdFallback::NotTried;
@@ -1011,7 +1011,7 @@ impl SandboxManager {
         template: &str,
         snapshot: &crate::warm::Warm,
         environment: &crate::oci::ImageEnvironment,
-        guest_os: burrow_vmm::GuestOs,
+        guest_os: burrow_vmm::Guest,
     ) {
         if !self.standbys.claim(&snapshot.dir) {
             return;
@@ -1060,7 +1060,7 @@ impl SandboxManager {
         template: &str,
         snapshot: &crate::warm::Warm,
         environment: &crate::oci::ImageEnvironment,
-        guest_os: burrow_vmm::GuestOs,
+        guest_os: burrow_vmm::Guest,
     ) -> Result<crate::standby::Standby, Status> {
         use std::os::unix::fs::MetadataExt as _;
         let began = std::time::Instant::now();

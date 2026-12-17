@@ -646,8 +646,8 @@ pub mod from_disk {
             )));
         }
         let (guest_os, cmd) = match request.guest_os.as_str() {
-            "linux" => (burrow_vmm::GuestOs::LinuxDisk, "/bin/sh"),
-            "windows" => (burrow_vmm::GuestOs::Windows, "cmd.exe"),
+            "linux" => (burrow_vmm::Guest::LINUX_DISK, "/bin/sh"),
+            "windows" => (burrow_vmm::Guest::WINDOWS, "cmd.exe"),
             os => {
                 return Err(Status::invalid_argument(format!(
                     "a disk import names the OS on the disk as guest_os \"linux\" or \
@@ -655,7 +655,11 @@ pub mod from_disk {
                 )));
             }
         };
-        if request.is_agent_installed && guest_os != burrow_vmm::GuestOs::LinuxDisk {
+        let installs_agent = match guest_os.os() {
+            burrow_vmm::GuestOs::Linux => true,
+            burrow_vmm::GuestOs::Windows | burrow_vmm::GuestOs::MacOs => false,
+        };
+        if request.is_agent_installed && !installs_agent {
             return Err(Status::invalid_argument(
                 "only a Linux disk import installs the agent; a Windows disk has it installed",
             ));
@@ -806,7 +810,7 @@ pub mod from_disk {
                 environment.machine().unwrap(),
                 (
                     burrow_vmm::Hypervisor::CloudHypervisor,
-                    burrow_vmm::GuestOs::LinuxDisk
+                    burrow_vmm::Guest::LINUX_DISK
                 )
             );
             assert_eq!(
@@ -839,7 +843,7 @@ pub mod from_disk {
         fn a_disk_import_records_windows_and_takes_only_a_file_name() {
             let windows = burrow_vmm::Hypervisor::CloudHypervisor
                 .capabilities()
-                .runs(burrow_vmm::GuestOs::Windows);
+                .runs(burrow_vmm::Guest::WINDOWS);
             match plan(&request("win.raw"), "cloud-hypervisor") {
                 Ok(environment) => {
                     assert!(windows);
@@ -872,7 +876,7 @@ pub mod from_disk {
         fn a_disk_import_records_its_display() {
             if !burrow_vmm::Hypervisor::CloudHypervisor
                 .capabilities()
-                .runs(burrow_vmm::GuestOs::Windows)
+                .runs(burrow_vmm::Guest::WINDOWS)
             {
                 return;
             }
@@ -1024,7 +1028,9 @@ pub async fn build(
     }
     // Whoever just built a template is about to create from it, and a build
     // with no snapshot cold-boots.
-    if built.manifest.guest_os != burrow_vmm::GuestOs::MacOs.as_str() {
+    if !burrow_vmm::GuestOs::from_record(&built.manifest.guest_os)
+        .is_some_and(burrow_vmm::GuestOs::is_machine)
+    {
         manager.warm_template(&built.key);
     }
 }
@@ -1139,12 +1145,15 @@ async fn run_build(
             .await
             .ok_or_else(|| Status::not_found(format!("no base build {}", request.from)))?;
         let base = crate::oci::image_environment(data_dir, &key).await;
-        if base.machine()?.1.kind() == burrow_vmm::TemplateKind::Disk {
-            return Err(Status::failed_precondition(format!(
-                "{} is a disk template, which a build cannot run steps on; change the disk \
-                 and import it again",
-                request.from
-            )));
+        match base.machine()?.1.kind() {
+            burrow_vmm::TemplateKind::Image => {}
+            burrow_vmm::TemplateKind::Disk => {
+                return Err(Status::failed_precondition(format!(
+                    "{} is a disk template, which a build cannot run steps on; change the disk \
+                     and import it again",
+                    request.from
+                )));
+            }
         }
         let hypervisor = chosen_hypervisor(manager, &request.hypervisor, &base.hypervisor)?;
         let display = match &request.display {

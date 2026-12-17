@@ -186,8 +186,8 @@ impl Manifest {
         self.hypervisor().map(burrow_vmm::Hypervisor::layout)
     }
 
-    pub fn guest_os(&self) -> burrow_vmm::GuestOs {
-        burrow_vmm::GuestOs::from_record(&self.guest_os, &self.kind).unwrap_or_default()
+    pub fn guest_os(&self) -> burrow_vmm::Guest {
+        burrow_vmm::Guest::from_record(&self.guest_os, &self.kind).unwrap_or_default()
     }
 
     /// The file the guest boots beside its disk.
@@ -406,7 +406,7 @@ pub struct Staged {
     pub is_nested_virt_enabled: bool,
     pub disk_mib: u32,
     pub hypervisor: burrow_vmm::Hypervisor,
-    pub guest_os: burrow_vmm::GuestOs,
+    pub guest_os: burrow_vmm::Guest,
     pub kernel: Option<common::Kernel>,
     /// Memory files in the staging directory, oldest first.
     pub chain: Vec<String>,
@@ -2289,7 +2289,7 @@ pub(crate) mod tests {
             is_nested_virt_enabled: false,
             disk_mib: 4,
             hypervisor: burrow_vmm::Hypervisor::Vz,
-            guest_os: burrow_vmm::GuestOs::MacOs,
+            guest_os: burrow_vmm::Guest::MACOS,
             kernel: None,
             chain: Vec::new(),
             inspection_root: String::new(),
@@ -2406,7 +2406,7 @@ pub(crate) mod tests {
             is_nested_virt_enabled: false,
             disk_mib: 1024,
             hypervisor: burrow_vmm::Hypervisor::Firecracker,
-            guest_os: burrow_vmm::GuestOs::Linux,
+            guest_os: burrow_vmm::Guest::LINUX,
             kernel: None,
             chain: vec![memory.to_string()],
             inspection_root: String::new(),

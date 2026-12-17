@@ -44,7 +44,7 @@ mod macos {
     use std::time::Instant;
 
     use burrow_vmm::vz::{self, VzConfig};
-    use burrow_vmm::{Backend, Boot, GuestOs, Layout, MachineSpec, NetSpec, Vm};
+    use burrow_vmm::{Backend, Boot, Guest, Layout, MachineSpec, NetSpec, Vm};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
@@ -121,7 +121,7 @@ mod macos {
             dir,
             Backend::Vz(node),
         );
-        spec.guest_os = GuestOs::MacOs;
+        spec.guest = Guest::MACOS;
         spec.cpu.vcpus = cpus.unwrap_or(boot.requirements.min_vcpus);
         spec.memory.mib = mem_mib.unwrap_or(boot.requirements.min_mem_mib);
         spec.boot = Boot::MacOs(boot);

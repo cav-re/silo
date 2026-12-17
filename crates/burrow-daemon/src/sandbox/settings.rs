@@ -983,7 +983,7 @@ impl SandboxManager {
     ) -> Result<(ResourceChange, u64, String), Status> {
         let id = sandbox.id();
         let record = sandbox.record();
-        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
+        let guest_os = burrow_vmm::Guest::from_record(&record.guest_os, &record.template_kind)
             .unwrap_or_default();
         let current = sandbox.disk_mib();
         if mib == current {
@@ -1005,7 +1005,7 @@ impl SandboxManager {
                  resume it or shut it down first"
             )));
         }
-        if guest_os == burrow_vmm::GuestOs::MacOs {
+        if guest_os.os().is_machine() {
             return self
                 .resize_mac_disk(sandbox, slot, current, mib, &record.node_id)
                 .await;
@@ -1442,7 +1442,7 @@ impl SandboxManager {
         &self,
         sandbox: &RunningSandbox,
         vm: &Vm,
-        guest_os: burrow_vmm::GuestOs,
+        guest_os: burrow_vmm::Guest,
         want: u32,
     ) -> Result<(), String> {
         let is_acpi = guest_os.profile().vcpu_resize == Some(VcpuResize::Acpi);

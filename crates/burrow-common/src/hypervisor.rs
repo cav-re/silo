@@ -134,6 +134,15 @@ impl TemplateKind {
             Self::Disk => "disk",
         }
     }
+
+    /// The root disk is a bare ext4 filesystem, which the host fills to the
+    /// disk with `resize2fs`, reads, and puts the node's agent in.
+    pub fn is_root_ext4(self) -> bool {
+        match self {
+            Self::Image => true,
+            Self::Disk => false,
+        }
+    }
 }
 
 impl std::fmt::Display for TemplateKind {
@@ -142,14 +151,11 @@ impl std::fmt::Display for TemplateKind {
     }
 }
 
-/// The operating system a guest runs, and for Linux the kind of template it
-/// boots from: how a node treats a guest follows from these.
+/// The operating system a guest runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum GuestOs {
     #[default]
     Linux,
-    /// Linux from a disk template, booted by UEFI firmware.
-    LinuxDisk,
     Windows,
     MacOs,
 }
@@ -158,35 +164,18 @@ impl GuestOs {
     /// The OS's name, as records and the API carry it beside the kind.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Linux | Self::LinuxDisk => "linux",
+            Self::Linux => "linux",
             Self::Windows => "windows",
             Self::MacOs => "macos",
         }
     }
 
-    pub fn kind(self) -> TemplateKind {
-        match self {
-            Self::Linux => TemplateKind::Image,
-            Self::LinuxDisk | Self::Windows | Self::MacOs => TemplateKind::Disk,
-        }
-    }
-
-    /// The OS whose agent the guest runs.
-    pub fn agent_os(self) -> Self {
-        match self {
-            Self::LinuxDisk => Self::Linux,
-            os => os,
-        }
-    }
-
-    /// The guest a record names by OS and kind. An empty OS is Linux and an
-    /// empty kind an image; Windows and macOS are always disks.
-    pub fn from_record(name: &str, kind: &str) -> Option<Self> {
-        match (name, kind) {
-            ("" | "linux", "" | "image") => Some(Self::Linux),
-            ("" | "linux", "disk") => Some(Self::LinuxDisk),
-            ("windows", _) => Some(Self::Windows),
-            ("macos", _) => Some(Self::MacOs),
+    /// The OS a record names. An empty name is Linux.
+    pub fn from_record(name: &str) -> Option<Self> {
+        match name {
+            "" | "linux" => Some(Self::Linux),
+            "windows" => Some(Self::Windows),
+            "macos" => Some(Self::MacOs),
             _ => None,
         }
     }
@@ -196,23 +185,141 @@ impl GuestOs {
     pub fn min_machine(self) -> (u32, u32) {
         match self {
             Self::Windows => (2, 4096),
-            Self::Linux | Self::LinuxDisk | Self::MacOs => (1, 0),
+            Self::Linux | Self::MacOs => (1, 0),
         }
     }
 
-    /// How long a sandbox of this OS gets for its agent to answer after its
-    /// VMM starts. Windows Server 2022 under Cloud Hypervisor answered 11 s
-    /// in at 4 vCPUs and 25-30 s at 2 vCPUs with its image in the page cache,
-    /// and later than 30 s without it, so it gets four times the worst seen.
-    /// macOS 27 under Virtualization.framework answered 8-17 s in on an idle
-    /// Mac and up to 117 s on one swapping heavily, so it gets twice that.
-    /// A Linux disk starts its firmware, bootloader and the image's own
+    /// A template of this OS is an installed machine, which a Mac node
+    /// clones and boots cold, with no warm pool.
+    pub fn is_machine(self) -> bool {
+        match self {
+            Self::MacOs => true,
+            Self::Linux | Self::Windows => false,
+        }
+    }
+
+    /// The agent can give the guest's Administrator a fresh password, turn
+    /// Remote Desktop on and activate the OS.
+    pub fn sets_up_remote_desktop(self) -> bool {
+        match self {
+            Self::Windows => true,
+            Self::Linux | Self::MacOs => false,
+        }
+    }
+
+    /// What a guest of this OS formats a volume with.
+    pub fn volume_filesystem(self) -> VolumeFilesystem {
+        match self {
+            Self::Linux => VolumeFilesystem::Ext4,
+            Self::Windows => VolumeFilesystem::Ntfs,
+            Self::MacOs => VolumeFilesystem::HfsPlus,
+        }
+    }
+}
+
+impl std::fmt::Display for GuestOs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A filesystem a guest formats its volumes with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeFilesystem {
+    Ext4,
+    Ntfs,
+    HfsPlus,
+}
+
+impl VolumeFilesystem {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Ntfs => "NTFS",
+            Self::HfsPlus => "HFS+",
+        }
+    }
+}
+
+/// What a guest is: its OS and the kind of template it boots from. Only the
+/// pairs a node can run are made: Linux from an image or a disk, and Windows
+/// and macOS from a disk. How a node treats a guest follows from these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Guest {
+    os: GuestOs,
+    kind: TemplateKind,
+}
+
+impl Guest {
+    pub const LINUX: Self = Self {
+        os: GuestOs::Linux,
+        kind: TemplateKind::Image,
+    };
+    /// Linux from a disk template, booted by UEFI firmware.
+    pub const LINUX_DISK: Self = Self {
+        os: GuestOs::Linux,
+        kind: TemplateKind::Disk,
+    };
+    pub const WINDOWS: Self = Self {
+        os: GuestOs::Windows,
+        kind: TemplateKind::Disk,
+    };
+    pub const MACOS: Self = Self {
+        os: GuestOs::MacOs,
+        kind: TemplateKind::Disk,
+    };
+
+    /// The guest `os` from a template of `kind`, if a node can run one.
+    pub fn new(os: GuestOs, kind: TemplateKind) -> Option<Self> {
+        match (os, kind) {
+            (GuestOs::Linux, TemplateKind::Image | TemplateKind::Disk)
+            | (GuestOs::Windows | GuestOs::MacOs, TemplateKind::Disk) => Some(Self { os, kind }),
+            (GuestOs::Windows | GuestOs::MacOs, TemplateKind::Image) => None,
+        }
+    }
+
+    /// The guest a record names by OS and kind. An empty OS is Linux and an
+    /// empty kind an image; Windows and macOS are always disks.
+    pub fn from_record(name: &str, kind: &str) -> Option<Self> {
+        let os = GuestOs::from_record(name)?;
+        let kind = match (os, kind) {
+            (GuestOs::Linux, "" | "image") => TemplateKind::Image,
+            (GuestOs::Linux, "disk") => TemplateKind::Disk,
+            (GuestOs::Linux, _) => return None,
+            (GuestOs::Windows | GuestOs::MacOs, _) => TemplateKind::Disk,
+        };
+        Self::new(os, kind)
+    }
+
+    pub fn os(self) -> GuestOs {
+        self.os
+    }
+
+    pub fn kind(self) -> TemplateKind {
+        self.kind
+    }
+
+    /// The OS's name, as records and the API carry it beside the kind.
+    pub fn as_str(self) -> &'static str {
+        self.os.as_str()
+    }
+
+    /// How long a sandbox of this guest gets for its agent to answer after
+    /// its VMM starts. Windows Server 2022 under Cloud Hypervisor answered
+    /// 11 s in at 4 vCPUs and 25-30 s at 2 vCPUs with its image in the page
+    /// cache, and later than 30 s without it, so it gets four times the worst
+    /// seen. macOS 27 under Virtualization.framework answered 8-17 s in on an
+    /// idle Mac and up to 117 s on one swapping heavily, so it gets twice
+    /// that. A Linux disk starts its firmware, bootloader and the image's own
     /// services before the agent's unit, so it gets what Windows does.
     pub fn agent_timeout(self) -> std::time::Duration {
-        match self {
-            Self::Windows | Self::LinuxDisk => std::time::Duration::from_secs(120),
-            Self::MacOs => std::time::Duration::from_secs(240),
-            Self::Linux => std::time::Duration::from_secs(30),
+        match self.os {
+            GuestOs::Linux => match self.kind {
+                TemplateKind::Image => std::time::Duration::from_secs(30),
+                TemplateKind::Disk => std::time::Duration::from_secs(120),
+            },
+            GuestOs::Windows => std::time::Duration::from_secs(120),
+            GuestOs::MacOs => std::time::Duration::from_secs(240),
         }
     }
 
@@ -222,42 +329,44 @@ impl GuestOs {
         at_least.max(self.agent_timeout())
     }
 
-    /// How the node treats a guest of this OS.
+    /// How the node treats this guest.
     pub fn profile(self) -> GuestProfile {
-        match self {
-            Self::Linux => GuestProfile {
-                flush_command: &["sync"],
-                warm_command: &["sh", "-c", "true"],
-                boots_firmware: false,
-                is_root_freezable: true,
-                memory_hotplug: Some(MemoryHotplug::VirtioMem),
-                vcpu_resize: Some(VcpuResize::Online),
-                can_shrink_running: true,
-                can_shrink_disk: true,
-                can_reshape_restored: true,
-                restarts_for_name: false,
-                settles_after_boot: false,
-                is_network_clearable: true,
-                is_disk_only_snapshot: false,
+        match self.os {
+            GuestOs::Linux => match self.kind {
+                TemplateKind::Image => GuestProfile {
+                    flush_command: &["sync"],
+                    warm_command: &["sh", "-c", "true"],
+                    boots_firmware: false,
+                    is_root_freezable: true,
+                    memory_hotplug: Some(MemoryHotplug::VirtioMem),
+                    vcpu_resize: Some(VcpuResize::Online),
+                    can_shrink_running: true,
+                    can_shrink_disk: true,
+                    can_reshape_restored: true,
+                    restarts_for_name: false,
+                    settles_after_boot: false,
+                    is_network_clearable: true,
+                    is_disk_only_snapshot: false,
+                },
+                // The image's kernel brings up only the vCPUs it boots with,
+                // and its root is a partition the host cannot resize.
+                TemplateKind::Disk => GuestProfile {
+                    flush_command: &["sync"],
+                    warm_command: &["sh", "-c", "true"],
+                    boots_firmware: true,
+                    is_root_freezable: true,
+                    memory_hotplug: None,
+                    vcpu_resize: None,
+                    can_shrink_running: false,
+                    can_shrink_disk: false,
+                    can_reshape_restored: false,
+                    restarts_for_name: false,
+                    settles_after_boot: false,
+                    is_network_clearable: true,
+                    is_disk_only_snapshot: false,
+                },
             },
-            // The image's kernel brings up only the vCPUs it boots with, and
-            // its root is a partition the host cannot resize.
-            Self::LinuxDisk => GuestProfile {
-                flush_command: &["sync"],
-                warm_command: &["sh", "-c", "true"],
-                boots_firmware: true,
-                is_root_freezable: true,
-                memory_hotplug: None,
-                vcpu_resize: None,
-                can_shrink_running: false,
-                can_shrink_disk: false,
-                can_reshape_restored: false,
-                restarts_for_name: false,
-                settles_after_boot: false,
-                is_network_clearable: true,
-                is_disk_only_snapshot: false,
-            },
-            Self::Windows => GuestProfile {
+            GuestOs::Windows => GuestProfile {
                 flush_command: &[
                     "powershell.exe",
                     "-NoProfile",
@@ -278,7 +387,7 @@ impl GuestOs {
                 is_network_clearable: false,
                 is_disk_only_snapshot: false,
             },
-            Self::MacOs => GuestProfile {
+            GuestOs::MacOs => GuestProfile {
                 flush_command: &["sync"],
                 warm_command: &["sh", "-c", "true"],
                 boots_firmware: false,
@@ -296,13 +405,29 @@ impl GuestOs {
         }
     }
 
-    /// The hypervisor a template of this OS gets when its build names none.
+    /// The hypervisor a template of this guest gets when its build names
+    /// none.
     pub fn default_hypervisor(self) -> Hypervisor {
-        match self {
-            Self::Linux => Hypervisor::Firecracker,
-            Self::LinuxDisk | Self::Windows => Hypervisor::CloudHypervisor,
-            Self::MacOs => Hypervisor::Vz,
+        match self.os {
+            GuestOs::Linux => match self.kind {
+                TemplateKind::Image => Hypervisor::Firecracker,
+                TemplateKind::Disk => Hypervisor::CloudHypervisor,
+            },
+            GuestOs::Windows => Hypervisor::CloudHypervisor,
+            GuestOs::MacOs => Hypervisor::Vz,
         }
+    }
+}
+
+impl Default for Guest {
+    fn default() -> Self {
+        Self::LINUX
+    }
+}
+
+impl std::fmt::Display for Guest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -362,12 +487,6 @@ pub enum VcpuResize {
     Acpi,
 }
 
-impl std::fmt::Display for GuestOs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,7 +503,7 @@ mod tests {
     #[test]
     fn an_override_only_raises_a_guests_agent_timeout() {
         use std::time::Duration;
-        let linux = GuestOs::Linux;
+        let linux = Guest::LINUX;
         assert_eq!(
             linux.agent_timeout_at_least(Duration::ZERO),
             Duration::from_secs(30)
@@ -398,29 +517,34 @@ mod tests {
             Duration::from_secs(90)
         );
         assert_eq!(
-            GuestOs::Windows.agent_timeout_at_least(Duration::from_secs(90)),
+            Guest::WINDOWS.agent_timeout_at_least(Duration::from_secs(90)),
             Duration::from_secs(120)
         );
     }
 
     #[test]
     fn a_guest_is_named_by_its_os_and_kind() {
-        for os in [
-            GuestOs::Linux,
-            GuestOs::LinuxDisk,
-            GuestOs::Windows,
-            GuestOs::MacOs,
+        for guest in [
+            Guest::LINUX,
+            Guest::LINUX_DISK,
+            Guest::WINDOWS,
+            Guest::MACOS,
         ] {
             assert_eq!(
-                GuestOs::from_record(os.as_str(), os.kind().as_str()),
-                Some(os)
+                Guest::from_record(guest.as_str(), guest.kind().as_str()),
+                Some(guest)
             );
+            assert_eq!(Guest::new(guest.os(), guest.kind()), Some(guest));
         }
-        assert_eq!(GuestOs::from_record("", ""), Some(GuestOs::Linux));
-        assert_eq!(GuestOs::from_record("windows", ""), Some(GuestOs::Windows));
-        assert_eq!(GuestOs::from_record("linux", "iso"), None);
-        assert_eq!(GuestOs::LinuxDisk.agent_os(), GuestOs::Linux);
-        assert!(GuestOs::LinuxDisk.profile().boots_firmware);
+        assert_eq!(Guest::from_record("", ""), Some(Guest::LINUX));
+        assert_eq!(Guest::from_record("windows", ""), Some(Guest::WINDOWS));
+        assert_eq!(Guest::from_record("macos", "image"), Some(Guest::MACOS));
+        assert_eq!(Guest::from_record("linux", "iso"), None);
+        assert_eq!(Guest::from_record("plan9", ""), None);
+        assert_eq!(Guest::new(GuestOs::Windows, TemplateKind::Image), None);
+        assert_eq!(Guest::new(GuestOs::MacOs, TemplateKind::Image), None);
+        assert_eq!(Guest::LINUX_DISK.os(), GuestOs::Linux);
+        assert!(Guest::LINUX_DISK.profile().boots_firmware);
     }
 
     #[test]
