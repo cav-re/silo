@@ -40,7 +40,7 @@ impl Hypervisor {
         match self {
             Self::Firecracker => &[BootMethod::Kernel],
             Self::CloudHypervisor => &[BootMethod::Kernel, BootMethod::Firmware],
-            Self::Vz => &[BootMethod::MacOs],
+            Self::Vz => &[BootMethod::Vz],
         }
     }
 }
@@ -170,8 +170,8 @@ pub enum BootMethod {
     Kernel,
     /// UEFI firmware, which starts the disk's own bootloader and kernel.
     Firmware,
-    /// Apple's macOS boot loader, under Virtualization.framework.
-    MacOs,
+    /// Virtualization.framework, which starts macOS through Apple's boot loader.
+    Vz,
 }
 
 impl BootMethod {
@@ -180,7 +180,7 @@ impl BootMethod {
         match self {
             Self::Kernel => "kernel",
             Self::Firmware => "firmware",
-            Self::MacOs => "macos",
+            Self::Vz => "vz",
         }
     }
 
@@ -188,7 +188,7 @@ impl BootMethod {
         match name {
             "kernel" => Some(Self::Kernel),
             "firmware" => Some(Self::Firmware),
-            "macos" => Some(Self::MacOs),
+            "vz" => Some(Self::Vz),
             _ => None,
         }
     }
@@ -328,7 +328,7 @@ impl Guest {
     pub const MACOS: Self = Self {
         os: GuestOs::MacOs,
         kind: TemplateKind::Disk,
-        boot: BootMethod::MacOs,
+        boot: BootMethod::Vz,
     };
 
     /// The guest `os` from a template of `kind` booted by `boot`, if a node
@@ -338,13 +338,11 @@ impl Guest {
             (GuestOs::Linux, TemplateKind::Image, BootMethod::Kernel)
             | (GuestOs::Linux, TemplateKind::Disk, BootMethod::Kernel | BootMethod::Firmware)
             | (GuestOs::Windows, TemplateKind::Disk, BootMethod::Firmware)
-            | (GuestOs::MacOs, TemplateKind::Disk, BootMethod::MacOs) => {
-                Some(Self { os, kind, boot })
-            }
-            (GuestOs::Linux, TemplateKind::Image, BootMethod::Firmware | BootMethod::MacOs)
-            | (GuestOs::Linux, TemplateKind::Disk, BootMethod::MacOs)
+            | (GuestOs::MacOs, TemplateKind::Disk, BootMethod::Vz) => Some(Self { os, kind, boot }),
+            (GuestOs::Linux, TemplateKind::Image, BootMethod::Firmware | BootMethod::Vz)
+            | (GuestOs::Linux, TemplateKind::Disk, BootMethod::Vz)
             | (GuestOs::Windows | GuestOs::MacOs, TemplateKind::Image, _)
-            | (GuestOs::Windows, TemplateKind::Disk, BootMethod::Kernel | BootMethod::MacOs)
+            | (GuestOs::Windows, TemplateKind::Disk, BootMethod::Kernel | BootMethod::Vz)
             | (GuestOs::MacOs, TemplateKind::Disk, BootMethod::Kernel | BootMethod::Firmware) => {
                 None
             }
@@ -366,7 +364,7 @@ impl Guest {
         let boot = match (os, boot) {
             (GuestOs::Linux, "") => BootMethod::Kernel,
             (GuestOs::Windows, "") => BootMethod::Firmware,
-            (GuestOs::MacOs, "") => BootMethod::MacOs,
+            (GuestOs::MacOs, "") => BootMethod::Vz,
             (GuestOs::Linux | GuestOs::Windows | GuestOs::MacOs, name) => BootMethod::parse(name)?,
         };
         Self::new(os, kind, boot)
@@ -500,7 +498,7 @@ impl Guest {
         match self.boot {
             BootMethod::Kernel => Hypervisor::Firecracker,
             BootMethod::Firmware => Hypervisor::CloudHypervisor,
-            BootMethod::MacOs => Hypervisor::Vz,
+            BootMethod::Vz => Hypervisor::Vz,
         }
     }
 }
@@ -650,7 +648,7 @@ mod tests {
         let mut made = Vec::new();
         for os in [GuestOs::Linux, GuestOs::Windows, GuestOs::MacOs] {
             for kind in [TemplateKind::Image, TemplateKind::Disk] {
-                for boot in [BootMethod::Kernel, BootMethod::Firmware, BootMethod::MacOs] {
+                for boot in [BootMethod::Kernel, BootMethod::Firmware, BootMethod::Vz] {
                     made.extend(Guest::new(os, kind, boot));
                 }
             }
@@ -669,7 +667,7 @@ mod tests {
             Hypervisor::CloudHypervisor.boots(),
             &[BootMethod::Kernel, BootMethod::Firmware]
         );
-        assert_eq!(Hypervisor::Vz.boots(), &[BootMethod::MacOs]);
+        assert_eq!(Hypervisor::Vz.boots(), &[BootMethod::Vz]);
         for guest in ALL_GUESTS {
             assert!(guest.default_hypervisor().boots().contains(&guest.boot()));
         }

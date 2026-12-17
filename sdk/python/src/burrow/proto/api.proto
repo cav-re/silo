@@ -854,7 +854,7 @@ message TemplateInfo {
   string kind = 15;
   // How its sandboxes boot, the same under every hypervisor offering it:
   // "kernel", the node's kernel; "firmware", UEFI firmware starting the
-  // disk's own bootloader and kernel; "macos", the macOS boot loader.
+  // disk's own bootloader and kernel; "vz", Virtualization.framework starting macOS.
   string boot = 16;
   // The hypervisor every sandbox from this template runs under.
   string hypervisor = 7;
@@ -899,7 +899,7 @@ message TemplateBuild {
   string guest_os = 8;
   // "image" or "disk", as `TemplateInfo.kind`.
   string kind = 14;
-  // "kernel", "firmware" or "macos", as `TemplateInfo.boot`.
+  // "kernel", "firmware" or "vz", as `TemplateInfo.boot`.
   string boot = 15;
   // Tags that currently resolve to it.
   repeated string tags = 9;

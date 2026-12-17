@@ -288,7 +288,7 @@ fn confine(
 fn boot(spec: &mut MachineSpec, root_partuuid: &str, agent_args: String, console_args: String) {
     spec.boot = match spec.guest.boot() {
         burrow_vmm::BootMethod::Firmware => crate::boot::firmware_boot(),
-        burrow_vmm::BootMethod::Kernel | burrow_vmm::BootMethod::MacOs => {
+        burrow_vmm::BootMethod::Kernel | burrow_vmm::BootMethod::Vz => {
             let root = match spec.guest.kind() {
                 burrow_vmm::TemplateKind::Image => format!(
                     "{} init=/usr/bin/burrow-guest {agent_args}",

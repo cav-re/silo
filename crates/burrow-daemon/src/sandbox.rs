@@ -4130,7 +4130,7 @@ fn require_nested_kernel(
 ) -> Result<(), Status> {
     let is_judged = match guest_os.boot() {
         burrow_vmm::BootMethod::Kernel => resources.is_nested_virt_enabled,
-        burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::MacOs => false,
+        burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::Vz => false,
     };
     if !is_judged {
         return Ok(());

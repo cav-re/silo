@@ -231,10 +231,10 @@ pub(crate) fn vm_config(
             json!({ "firmware": firmware(&spec.boot, config) })
         }
         #[cfg(target_os = "macos")]
-        (BootMethod::Kernel | BootMethod::Firmware | BootMethod::MacOs, Boot::MacOs(_)) => {
+        (BootMethod::Kernel | BootMethod::Firmware | BootMethod::Vz, Boot::MacOs(_)) => {
             return Err(boots_macos());
         }
-        (BootMethod::MacOs, Boot::Kernel { .. } | Boot::Firmware { .. }) => {
+        (BootMethod::Vz, Boot::Kernel { .. } | Boot::Firmware { .. }) => {
             return Err(boots_macos());
         }
     };

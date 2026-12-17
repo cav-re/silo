@@ -153,7 +153,7 @@ pub fn is_host_cpu(manifest: &Manifest) -> bool {
 pub fn boots_kernel(manifest: &Manifest) -> bool {
     match guest_of(manifest).boot() {
         BootMethod::Kernel => true,
-        BootMethod::Firmware | BootMethod::MacOs => false,
+        BootMethod::Firmware | BootMethod::Vz => false,
     }
 }
 

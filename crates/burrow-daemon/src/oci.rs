@@ -254,7 +254,7 @@ pub struct ImageEnvironment {
     /// template built from an image. Windows and macOS are always disks.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
-    /// "kernel", "firmware" or "macos": how its sandboxes boot. Empty is the
+    /// "kernel", "firmware" or "vz": how its sandboxes boot. Empty is the
     /// OS's own (see [`burrow_vmm::Guest::from_record`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub boot: String,

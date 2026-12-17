@@ -18,7 +18,7 @@ pub const FIRMWARE: &str = "firmware.fd";
 pub fn file(guest_os: Guest) -> &'static str {
     match guest_os.boot() {
         BootMethod::Firmware => FIRMWARE,
-        BootMethod::Kernel | BootMethod::MacOs => KERNEL,
+        BootMethod::Kernel | BootMethod::Vz => KERNEL,
     }
 }
 

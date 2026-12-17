@@ -674,7 +674,7 @@ pub mod from_disk {
         })?;
         let takes_kernel = match guest_os.boot() {
             burrow_vmm::BootMethod::Kernel => true,
-            burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::MacOs => false,
+            burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::Vz => false,
         };
         if !request.kernel.is_empty() && !takes_kernel {
             return Err(Status::invalid_argument(
@@ -754,7 +754,7 @@ pub mod from_disk {
                 &request.kernel,
                 environment.display.is_some(),
             )?),
-            burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::MacOs => None,
+            burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::Vz => None,
         };
         let agent = request.is_agent_installed.then_some(agent);
         stage(data_dir, request, &environment, kernel.as_ref(), agent, tx).await
