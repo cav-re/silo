@@ -116,30 +116,77 @@ impl std::str::FromStr for Hypervisor {
     }
 }
 
-/// The operating system a guest runs.
+/// Where a template comes from, and so how its guests boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TemplateKind {
+    /// A container image, booted on Burrow's kernel with the agent as init.
+    #[default]
+    Image,
+    /// A whole operating system on its own disk, booted by firmware or the
+    /// machine's own bootloader, with the agent installed as a service.
+    Disk,
+}
+
+impl TemplateKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Disk => "disk",
+        }
+    }
+}
+
+impl std::fmt::Display for TemplateKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The operating system a guest runs, and for Linux the kind of template it
+/// boots from: how a node treats a guest follows from these.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum GuestOs {
     #[default]
     Linux,
+    /// Linux from a disk template, booted by UEFI firmware.
+    LinuxDisk,
     Windows,
     MacOs,
 }
 
 impl GuestOs {
+    /// The OS's name, as records and the API carry it beside the kind.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Linux => "linux",
+            Self::Linux | Self::LinuxDisk => "linux",
             Self::Windows => "windows",
             Self::MacOs => "macos",
         }
     }
 
-    /// Empty is Linux, which is how an imported Linux template records it.
-    pub fn from_record(name: &str) -> Option<Self> {
-        match name {
-            "" | "linux" => Some(Self::Linux),
-            "windows" => Some(Self::Windows),
-            "macos" => Some(Self::MacOs),
+    pub fn kind(self) -> TemplateKind {
+        match self {
+            Self::Linux => TemplateKind::Image,
+            Self::LinuxDisk | Self::Windows | Self::MacOs => TemplateKind::Disk,
+        }
+    }
+
+    /// The OS whose agent the guest runs.
+    pub fn agent_os(self) -> Self {
+        match self {
+            Self::LinuxDisk => Self::Linux,
+            os => os,
+        }
+    }
+
+    /// The guest a record names by OS and kind. An empty OS is Linux and an
+    /// empty kind an image; Windows and macOS are always disks.
+    pub fn from_record(name: &str, kind: &str) -> Option<Self> {
+        match (name, kind) {
+            ("" | "linux", "" | "image") => Some(Self::Linux),
+            ("" | "linux", "disk") => Some(Self::LinuxDisk),
+            ("windows", _) => Some(Self::Windows),
+            ("macos", _) => Some(Self::MacOs),
             _ => None,
         }
     }
@@ -149,7 +196,7 @@ impl GuestOs {
     pub fn min_machine(self) -> (u32, u32) {
         match self {
             Self::Windows => (2, 4096),
-            Self::Linux | Self::MacOs => (1, 0),
+            Self::Linux | Self::LinuxDisk | Self::MacOs => (1, 0),
         }
     }
 
@@ -159,9 +206,11 @@ impl GuestOs {
     /// and later than 30 s without it, so it gets four times the worst seen.
     /// macOS 27 under Virtualization.framework answered 8-17 s in on an idle
     /// Mac and up to 117 s on one swapping heavily, so it gets twice that.
+    /// A Linux disk starts its firmware, bootloader and the image's own
+    /// services before the agent's unit, so it gets what Windows does.
     pub fn agent_timeout(self) -> std::time::Duration {
         match self {
-            Self::Windows => std::time::Duration::from_secs(120),
+            Self::Windows | Self::LinuxDisk => std::time::Duration::from_secs(120),
             Self::MacOs => std::time::Duration::from_secs(240),
             Self::Linux => std::time::Duration::from_secs(30),
         }
@@ -186,6 +235,23 @@ impl GuestOs {
                 can_shrink_running: true,
                 can_shrink_disk: true,
                 can_reshape_restored: true,
+                restarts_for_name: false,
+                settles_after_boot: false,
+                is_network_clearable: true,
+                is_disk_only_snapshot: false,
+            },
+            // The image's kernel brings up only the vCPUs it boots with, and
+            // its root is a partition the host cannot resize.
+            Self::LinuxDisk => GuestProfile {
+                flush_command: &["sync"],
+                warm_command: &["sh", "-c", "true"],
+                boots_firmware: true,
+                is_root_freezable: true,
+                memory_hotplug: None,
+                vcpu_resize: None,
+                can_shrink_running: false,
+                can_shrink_disk: false,
+                can_reshape_restored: false,
                 restarts_for_name: false,
                 settles_after_boot: false,
                 is_network_clearable: true,
@@ -234,7 +300,7 @@ impl GuestOs {
     pub fn default_hypervisor(self) -> Hypervisor {
         match self {
             Self::Linux => Hypervisor::Firecracker,
-            Self::Windows => Hypervisor::CloudHypervisor,
+            Self::LinuxDisk | Self::Windows => Hypervisor::CloudHypervisor,
             Self::MacOs => Hypervisor::Vz,
         }
     }
@@ -335,6 +401,26 @@ mod tests {
             GuestOs::Windows.agent_timeout_at_least(Duration::from_secs(90)),
             Duration::from_secs(120)
         );
+    }
+
+    #[test]
+    fn a_guest_is_named_by_its_os_and_kind() {
+        for os in [
+            GuestOs::Linux,
+            GuestOs::LinuxDisk,
+            GuestOs::Windows,
+            GuestOs::MacOs,
+        ] {
+            assert_eq!(
+                GuestOs::from_record(os.as_str(), os.kind().as_str()),
+                Some(os)
+            );
+        }
+        assert_eq!(GuestOs::from_record("", ""), Some(GuestOs::Linux));
+        assert_eq!(GuestOs::from_record("windows", ""), Some(GuestOs::Windows));
+        assert_eq!(GuestOs::from_record("linux", "iso"), None);
+        assert_eq!(GuestOs::LinuxDisk.agent_os(), GuestOs::Linux);
+        assert!(GuestOs::LinuxDisk.profile().boots_firmware);
     }
 
     #[test]

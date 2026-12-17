@@ -255,7 +255,7 @@ impl SandboxManager {
         )?;
         let from = RestoredShape {
             hypervisor,
-            guest_os: burrow_vmm::GuestOs::from_record(&manifest.guest_os).unwrap_or_default(),
+            guest_os: manifest.guest_os(),
             vcpus: manifest.vcpus,
             max_vcpus: manifest.max_vcpus.max(manifest.vcpus),
             mem_mib: manifest.mem_mib,
@@ -1041,9 +1041,7 @@ impl SandboxManager {
         crate::volume::validate_mounts(&policy.volumes)?;
         self.storage.require_volumes(&policy.volumes)?;
         let guest_os = match &source {
-            RestoreSource::Sandbox(source, _) => {
-                burrow_vmm::GuestOs::from_record(&source.record().guest_os).unwrap_or_default()
-            }
+            RestoreSource::Sandbox(source, _) => source.guest_os(),
             RestoreSource::Stored { manifest, .. } => manifest
                 .image
                 .machine()
@@ -1242,6 +1240,7 @@ impl SandboxManager {
                 guest_ip: lease.guest_ip.to_string(),
                 hypervisor: hypervisor.to_string(),
                 guest_os: guest_os.as_str().to_string(),
+                template_kind: guest_os.kind().as_str().to_string(),
                 kernel,
                 public_ips,
                 is_tpm,
@@ -1381,6 +1380,7 @@ impl SandboxManager {
             is_agent_unconfirmed: true,
             hypervisor: hypervisor.to_string(),
             guest_os: guest_os.as_str().to_string(),
+            template_kind: guest_os.kind().as_str().to_string(),
             inspection_root_fingerprint: inspection_root,
             kernel,
             public_ips,

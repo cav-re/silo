@@ -15,20 +15,34 @@ test("a listing names the tag and the build it resolves to", () => {
   assert.equal(toSandboxInfo({ id: "s", buildDigest: digest }).buildDigest, digest);
 });
 
-test("a disk import names the disk, its node and the TPM", () => {
-  const request = new TemplateBuilder().fromDisk("win.raw", "node_a", { tpm: true }).toRequest("win11", {});
+test("a disk import names the disk, its node, its OS and the TPM", () => {
+  const request = new TemplateBuilder()
+    .fromDisk("win.raw", "node_a", { guestOs: "windows", tpm: true })
+    .toRequest("win11", {});
   assert.deepEqual(
-    [request.from, request.fromDisk, request.nodeId, request.isTpm],
-    ["", "win.raw", "node_a", true],
+    [request.from, request.fromDisk, request.nodeId, request.guestOs, request.isAgentInstalled, request.isTpm],
+    ["", "win.raw", "node_a", "windows", false, true],
   );
+});
+
+test("a Linux disk import can install the agent, and a listing names the kind", () => {
+  const request = new TemplateBuilder()
+    .fromDisk("noble.raw", "node_a", { guestOs: "linux", installAgent: true })
+    .toRequest("noble", {});
+  assert.deepEqual([request.guestOs, request.isAgentInstalled], ["linux", true]);
+  const info = toTemplateInfo({ name: "noble", guestOs: "linux", kind: "disk" });
+  assert.deepEqual([info.guestOs, info.kind], ["linux", "disk"]);
 });
 
 test("a disk import asks for a display and a sandbox reports it", () => {
   const request = new TemplateBuilder()
-    .fromDisk("win.raw", "node_a", { display: { width: 1280, height: 800 } })
+    .fromDisk("win.raw", "node_a", { guestOs: "windows", display: { width: 1280, height: 800 } })
     .toRequest("win22", {});
   assert.deepEqual(request.display, { width: 1280, height: 800 });
-  assert.equal(new TemplateBuilder().fromDisk("win.raw", "node_a").toRequest("win22", {}).display, undefined);
+  assert.equal(
+    new TemplateBuilder().fromDisk("win.raw", "node_a", { guestOs: "windows" }).toRequest("win22", {}).display,
+    undefined,
+  );
   assert.deepEqual(toSandboxInfo({ id: "s", display: { width: 1920, height: 1080 } }).display, {
     width: 1920,
     height: 1080,

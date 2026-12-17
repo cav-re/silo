@@ -79,14 +79,17 @@ pub fn write_machine_id() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Has a running systemd and its journal read the new machine ID.
+/// Has a running systemd and its journal read the new machine ID: the one the
+/// agent started, or the guest's init when the agent is its service.
 async fn refresh_systemd() -> std::io::Result<()> {
-    let Some(namespaces) = Namespaces::current()? else {
+    let namespaces = Namespaces::current()?;
+    if namespaces.is_none() && std::process::id() == 1 {
         return Ok(());
-    };
+    }
+    let namespaces = namespaces.as_ref();
     let mut command = Command::new("systemctl");
     command.arg("daemon-reexec");
-    let code = run(&mut command, Some(&namespaces), SYSTEMCTL_TIMEOUT).await?;
+    let code = run(&mut command, namespaces, SYSTEMCTL_TIMEOUT).await?;
     if code != Some(0) {
         return Err(std::io::Error::other(format!(
             "systemctl daemon-reexec exited with {code:?}"
@@ -98,7 +101,7 @@ async fn refresh_systemd() -> std::io::Result<()> {
     loop {
         let mut command = Command::new("systemctl");
         command.args(["--no-block", "try-restart", "systemd-journald.service"]);
-        let code = run(&mut command, Some(&namespaces), SYSTEMCTL_TIMEOUT).await?;
+        let code = run(&mut command, namespaces, SYSTEMCTL_TIMEOUT).await?;
         if code == Some(0) {
             return Ok(());
         }

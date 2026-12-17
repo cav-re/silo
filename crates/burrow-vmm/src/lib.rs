@@ -186,7 +186,7 @@ impl Restoring {
     }
 }
 
-pub use burrow_common::hypervisor::{GuestOs, Hypervisor};
+pub use burrow_common::hypervisor::{GuestOs, Hypervisor, TemplateKind};
 
 /// One drive's I/O as its VMM counted it, since the VM started.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

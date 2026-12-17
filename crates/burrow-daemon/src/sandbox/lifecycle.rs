@@ -238,7 +238,8 @@ impl SandboxManager {
             None
         };
         let record = sandbox.record();
-        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
+        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
+            .unwrap_or_default();
         let _slot = self.hold_slot(id, &sandbox.hypervisor.to_string()).await?;
         // Sent again, so a guest given another root before this node's
         // changed has the one its leaves now chain to. A guest that already
@@ -482,7 +483,8 @@ impl SandboxManager {
         } else {
             None
         };
-        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
+        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
+            .unwrap_or_default();
         let _slot = self.hold_slot(id, &sandbox.hypervisor.to_string()).await?;
         match (&take, &named) {
             (KernelTake::Build, _) => self.take_template_kernel(&sandbox).await?,

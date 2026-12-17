@@ -178,7 +178,7 @@ pub(crate) fn require_min_machine(
 /// killed next leaves them as the guest last saw them. Best effort: a guest
 /// that has stopped answering is stopped all the same.
 async fn flush_guest(sandbox: &RunningSandbox) {
-    let guest_os = burrow_vmm::GuestOs::from_record(&sandbox.record().guest_os).unwrap_or_default();
+    let guest_os = sandbox.guest_os();
     let start = burrow_proto::guest::v1::ExecStart {
         cmd: guest_os
             .profile()
@@ -407,7 +407,7 @@ impl NodeConfig {
         self.guest_upgrades
             .iter()
             .map(Arc::as_ref)
-            .find(|upgrade| upgrade.guest_os == guest_os)
+            .find(|upgrade| upgrade.guest_os == guest_os.agent_os())
     }
 
     pub(crate) fn builds_dir(&self) -> PathBuf {

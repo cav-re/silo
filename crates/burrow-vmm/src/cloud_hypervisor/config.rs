@@ -54,13 +54,13 @@ pub(crate) fn disk(
         "id": drive.id,
         "path": drive.path,
         "readonly": drive.is_read_only,
-        "direct": guest_os == GuestOs::Linux,
+        "direct": matches!(guest_os, GuestOs::Linux | GuestOs::LinuxDisk),
         "image_type": "Raw",
         "sparse": true,
         // What a Windows guest finds a volume's disk by.
         "serial": drive.id,
     });
-    if guest_os == GuestOs::Linux {
+    if matches!(guest_os, GuestOs::Linux | GuestOs::LinuxDisk) {
         disk["num_queues"] = json!(vcpus);
     }
     limit_disk(&mut disk, disk_io);
@@ -200,6 +200,12 @@ pub(crate) fn vm_config(
         (Boot::Firmware { .. }, GuestOs::Linux) => {
             json!({ "firmware": firmware(&spec.boot, config) })
         }
+        // A disk's own kernel takes its console from the firmware's UART.
+        (Boot::Kernel { .. } | Boot::Firmware { .. }, GuestOs::LinuxDisk) => {
+            serial = json!({ "mode": "File", "file": CONSOLE_PIPE });
+            console = json!({ "mode": "Off" });
+            json!({ "firmware": firmware(&spec.boot, config) })
+        }
         // UEFI firmware boots Windows from the first disk. The firmware,
         // bootmgr and EMS all write to the UART (a PL011 on aarch64), and
         // Windows has no virtio-console driver.
@@ -269,7 +275,7 @@ pub(crate) fn vm_config(
     }
     if let Some(net) = &spec.devices.net {
         let pairs = match spec.guest_os {
-            GuestOs::Linux => spec.cpu.vcpus,
+            GuestOs::Linux | GuestOs::LinuxDisk => spec.cpu.vcpus,
             _ => 1,
         };
         vm["net"] = json!([nic(net, pairs)]);
@@ -640,6 +646,20 @@ mod tests {
         let x86 = vm_config(&spec, &jailed, "x86_64").unwrap();
         assert_eq!(x86["serial"]["socket"], "/work/console.sock");
         assert_eq!(x86["console"]["mode"], "Off");
+    }
+
+    /// A Linux disk boots the firmware, not a kernel, whatever boot it is
+    /// given, and its own kernel's console is the UART the firmware uses.
+    #[test]
+    fn a_linux_disk_boots_firmware_on_the_uart() {
+        let mut disk = spec();
+        disk.guest_os = GuestOs::LinuxDisk;
+        disk.cpu.vcpus = 2;
+        let vm = vm_config(&disk, &config(), "aarch64").unwrap();
+        assert_eq!(vm["payload"], json!({ "firmware": DEFAULT_FIRMWARE }));
+        assert_eq!(vm["serial"]["mode"], "File");
+        assert_eq!(vm["console"]["mode"], "Off");
+        assert_eq!(vm["cpus"], json!({ "boot_vcpus": 2, "max_vcpus": 2 }));
     }
 
     #[test]

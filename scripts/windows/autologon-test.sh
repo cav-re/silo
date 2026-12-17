@@ -23,7 +23,7 @@ mkdir -p "$out"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 in_guest() { $b exec "$sbx" -- powershell.exe -NoProfile -NonInteractive -Command "$1"; }
 
-$b templates import-disk --disk "$disk" --node "$node" --display "$mode" "$template"
+$b templates import-disk --os windows --disk "$disk" --node "$node" --display "$mode" "$template"
 
 echo "waiting for the warm snapshot"
 deadline=$(( $(date +%s) + ${WARM_TIMEOUT:-2400} ))

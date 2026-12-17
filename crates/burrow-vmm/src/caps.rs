@@ -75,9 +75,9 @@ impl HypervisorExt for Hypervisor {
                 // Windows on arm64 needs a vPMU, which KVM on the hosts tried
                 // could not give it.
                 guest_oses: if cfg!(target_arch = "x86_64") {
-                    &[GuestOs::Linux, GuestOs::Windows]
+                    &[GuestOs::Linux, GuestOs::LinuxDisk, GuestOs::Windows]
                 } else {
-                    &[GuestOs::Linux]
+                    &[GuestOs::Linux, GuestOs::LinuxDisk]
                 },
                 is_warm_pool_supported: true,
                 is_standby_supported: true,
@@ -353,7 +353,7 @@ mod tests {
         }
         assert_eq!(Hypervisor::from_record(""), None);
         assert_eq!(Hypervisor::from_record("kvmtool"), None);
-        assert_eq!(GuestOs::from_record(""), Some(GuestOs::Linux));
+        assert_eq!(GuestOs::from_record("", ""), Some(GuestOs::Linux));
     }
 
     /// A Windows template has no Firecracker to fall back on, and a Linux one

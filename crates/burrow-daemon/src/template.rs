@@ -449,10 +449,13 @@ async fn scan(data_dir: &Path) -> Vec<(api::TemplateInfo, bool)> {
         // Listed even when this build cannot read what it runs on, so an
         // operator can see it and delete it; the names it recorded are shown
         // as they are.
-        let (hypervisor, guest_os, is_bootable) = match environment.machine() {
-            Ok((hypervisor, guest_os)) => {
-                (hypervisor.to_string(), guest_os.as_str().to_string(), true)
-            }
+        let (hypervisor, guest_os, kind, is_bootable) = match environment.machine() {
+            Ok((hypervisor, guest_os)) => (
+                hypervisor.to_string(),
+                guest_os.as_str().to_string(),
+                guest_os.kind().as_str().to_string(),
+                true,
+            ),
             Err(err) => {
                 tracing::warn!(
                     build = key,
@@ -462,6 +465,7 @@ async fn scan(data_dir: &Path) -> Vec<(api::TemplateInfo, bool)> {
                 (
                     format!("unknown ({})", environment.hypervisor),
                     environment.guest_os.clone(),
+                    environment.kind.clone(),
                     false,
                 )
             }
@@ -480,6 +484,7 @@ async fn scan(data_dir: &Path) -> Vec<(api::TemplateInfo, bool)> {
             is_systemd: environment.systemd,
             is_host_cpu: environment.host_cpu,
             guest_os,
+            kind,
             hypervisor,
             kernel,
             status: burrow_store::READY.to_string(),
@@ -596,14 +601,16 @@ impl Built {
     }
 }
 
-/// Importing an installed Windows disk as a build.
+/// Importing an installed operating system's disk as a `disk` build.
 ///
-/// The disk is one `scripts/windows` installed: a GPT disk with the system
-/// partition last and the agent installed as a service. The node takes it
-/// from its `imports` directory, never from an arbitrary path, clones it as
-/// the build's image (a reflink where the filesystem has them) and records
-/// the image config every sandbox of the build boots with. The disk is left
-/// where it was.
+/// A Windows disk is one `scripts/windows` installed: a GPT disk with the
+/// system partition last and the agent installed as a service. A Linux disk
+/// is a UEFI GPT image, such as a distribution's cloud image, whose agent
+/// runs as a systemd service, installed by the import where asked. The node
+/// takes the disk from its `imports` directory, never from an arbitrary
+/// path, clones it as the build's image (a reflink where the filesystem has
+/// them) and records the image config every sandbox of the build boots with.
+/// The disk is left where it was.
 pub mod from_disk {
     use std::path::Path;
 
@@ -638,10 +645,26 @@ pub mod from_disk {
                 request.from_disk
             )));
         }
+        let (guest_os, cmd) = match request.guest_os.as_str() {
+            "linux" => (burrow_vmm::GuestOs::LinuxDisk, "/bin/sh"),
+            "windows" => (burrow_vmm::GuestOs::Windows, "cmd.exe"),
+            os => {
+                return Err(Status::invalid_argument(format!(
+                    "a disk import names the OS on the disk as guest_os \"linux\" or \
+                     \"windows\", not {os:?}"
+                )));
+            }
+        };
+        if request.is_agent_installed && guest_os != burrow_vmm::GuestOs::LinuxDisk {
+            return Err(Status::invalid_argument(
+                "only a Linux disk import installs the agent; a Windows disk has it installed",
+            ));
+        }
         let environment = crate::oci::ImageEnvironment {
-            cmd: vec!["cmd.exe".into()],
+            cmd: vec![cmd.into()],
             hypervisor: hypervisor.to_string(),
-            guest_os: burrow_vmm::GuestOs::Windows.as_str().to_string(),
+            guest_os: guest_os.as_str().to_string(),
+            kind: guest_os.kind().as_str().to_string(),
             tpm: request.is_tpm,
             display: request
                 .display
@@ -654,7 +677,8 @@ pub mod from_disk {
         let (hypervisor, guest_os) = environment.machine()?;
         if !hypervisor.capabilities().runs(guest_os) {
             return Err(Status::failed_precondition(format!(
-                "{hypervisor} on this node cannot run {guest_os} guests"
+                "{hypervisor} on this node cannot run {guest_os} {} templates",
+                guest_os.kind()
             )));
         }
         if environment.display.is_some() && !hypervisor.capabilities().is_display_supported {
@@ -665,11 +689,13 @@ pub mod from_disk {
         Ok(environment)
     }
 
-    /// Imports `request.from_disk` and publishes it as a build.
+    /// Imports `request.from_disk` and publishes it as a build, with the
+    /// Linux agent at `agent` installed in it where the request asks.
     pub(crate) async fn import(
         manager: &crate::sandbox::SandboxManager,
         data_dir: &Path,
         request: &api::BuildTemplateRequest,
+        agent: &Path,
         tx: &LogTx,
     ) -> Result<Built, Status> {
         let hypervisor = super::chosen_hypervisor(
@@ -678,14 +704,17 @@ pub mod from_disk {
             burrow_vmm::Hypervisor::CloudHypervisor.as_str(),
         )?;
         let environment = plan(request, &hypervisor)?;
-        stage(data_dir, request, &environment, tx).await
+        let agent = request.is_agent_installed.then_some(agent);
+        stage(data_dir, request, &environment, agent, tx).await
     }
 
-    /// Clones `request.from_disk` and publishes it with `environment`.
+    /// Clones `request.from_disk`, installs `agent` in it if given, and
+    /// publishes it with `environment`.
     async fn stage(
         data_dir: &Path,
         request: &api::BuildTemplateRequest,
         environment: &crate::oci::ImageEnvironment,
+        agent: Option<&Path>,
         tx: &LogTx,
     ) -> Result<Built, Status> {
         let dir = data_dir.join(IMPORTS_DIR);
@@ -711,9 +740,18 @@ pub mod from_disk {
         ))));
         let staging = super::staging_dir(data_dir, "disk").await?;
         let imported = async {
-            crate::rootdisk::clone(&source, &staging.join(crate::rootdisk::IMAGE))
+            let image = staging.join(crate::rootdisk::IMAGE);
+            crate::rootdisk::clone(&source, &image)
                 .await
                 .map_err(|err| Status::internal(format!("copying the disk: {err}")))?;
+            if let Some(agent) = agent {
+                let _ = tx.try_send(event(api::build_log::Event::Step(
+                    "installing the agent".into(),
+                )));
+                let scratch = staging.join("agent");
+                crate::diskagent::install(&image, agent, &scratch).await?;
+                let _ = tokio::fs::remove_dir_all(&scratch).await;
+            }
             let manifest = super::manifest_for(&staging, environment, String::new()).await?;
             let key = super::publish(data_dir, &staging, &manifest).await?;
             Ok::<_, Status>((key, manifest))
@@ -742,9 +780,57 @@ pub mod from_disk {
             api::BuildTemplateRequest {
                 name: "win11".into(),
                 from_disk: disk.into(),
+                guest_os: "windows".into(),
                 is_tpm: true,
                 ..Default::default()
             }
+        }
+
+        /// A Linux disk records a disk template under Cloud Hypervisor, which
+        /// Firecracker cannot boot, and an import names the OS it holds.
+        #[test]
+        fn a_linux_disk_import_records_a_disk_template() {
+            let linux = api::BuildTemplateRequest {
+                name: "noble".into(),
+                from_disk: "noble.raw".into(),
+                guest_os: "linux".into(),
+                is_agent_installed: true,
+                ..Default::default()
+            };
+            let environment = plan(&linux, "cloud-hypervisor").unwrap();
+            assert_eq!(
+                (environment.guest_os.as_str(), environment.kind.as_str()),
+                ("linux", "disk")
+            );
+            assert_eq!(
+                environment.machine().unwrap(),
+                (
+                    burrow_vmm::Hypervisor::CloudHypervisor,
+                    burrow_vmm::GuestOs::LinuxDisk
+                )
+            );
+            assert_eq!(
+                plan(&linux, "firecracker").unwrap_err().code(),
+                tonic::Code::FailedPrecondition
+            );
+            let unnamed = api::BuildTemplateRequest {
+                guest_os: String::new(),
+                ..linux.clone()
+            };
+            assert_eq!(
+                plan(&unnamed, "cloud-hypervisor").unwrap_err().code(),
+                tonic::Code::InvalidArgument
+            );
+            let windows_with_agent = api::BuildTemplateRequest {
+                is_agent_installed: true,
+                ..request("win.raw")
+            };
+            assert_eq!(
+                plan(&windows_with_agent, "cloud-hypervisor")
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
         }
 
         /// The import records a Windows Cloud Hypervisor image config with
@@ -837,7 +923,7 @@ pub mod from_disk {
                 ..Default::default()
             };
             let (tx, _rx) = tokio::sync::mpsc::channel(8);
-            let built = stage(&a, &request("win.raw"), &environment, &tx)
+            let built = stage(&a, &request("win.raw"), &environment, None, &tx)
                 .await
                 .unwrap();
             let (store, _, objects) = crate::objstore::fake::controlled().await;
@@ -901,7 +987,7 @@ pub async fn build(
     // neither captured nor warmed like one.
     let built = match crate::macnode::plan(&data_dir, &request).await {
         Ok(None) if !request.from_disk.is_empty() => {
-            from_disk::import(&manager, &data_dir, &request, &tx).await
+            from_disk::import(&manager, &data_dir, &request, &guest_binary, &tx).await
         }
         Ok(Some(plan)) => {
             crate::macnode::build(&manager, &data_dir, &node_id, plan, &guest_binary, &tx).await
@@ -1053,6 +1139,13 @@ async fn run_build(
             .await
             .ok_or_else(|| Status::not_found(format!("no base build {}", request.from)))?;
         let base = crate::oci::image_environment(data_dir, &key).await;
+        if base.machine()?.1.kind() == burrow_vmm::TemplateKind::Disk {
+            return Err(Status::failed_precondition(format!(
+                "{} is a disk template, which a build cannot run steps on; change the disk \
+                 and import it again",
+                request.from
+            )));
+        }
         let hypervisor = chosen_hypervisor(manager, &request.hypervisor, &base.hypervisor)?;
         let display = match &request.display {
             Some(display) => Some(*display),

@@ -180,7 +180,8 @@ impl RunningSandbox {
     }
 
     pub(super) fn guest_os(&self) -> burrow_vmm::GuestOs {
-        burrow_vmm::GuestOs::from_record(&self.base_record.lock().unwrap().guest_os)
+        let record = self.base_record.lock().unwrap();
+        burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
             .unwrap_or_default()
     }
 

@@ -1,7 +1,9 @@
 //! The Linux agent.
 //!
 //! Runs as PID 1 inside the microVM and serves the node daemon over vsock,
-//! alone or with the template's systemd under it (see [`systemd`]).
+//! alone or with the template's systemd under it (see [`systemd`]). In a
+//! guest booted from a disk template it is a systemd service instead, and
+//! takes its network from the handshake.
 
 mod cpus;
 mod identity;
@@ -223,9 +225,13 @@ pub async fn handshake(
     // a guest that fails this keeps the source's address and MAC for
     // whatever it does next, and the host needs to know the handshake
     // did not really succeed.
+    // An agent that is not init has no kernel command line of its own to
+    // take the private address from, so every boot takes it here.
+    let is_private = |network: &guestpb::NetworkConfig| {
+        !network.is_address_kept && (req.is_restored || std::process::id() != 1)
+    };
     if let Some(network) = &req.network
-        && let Err(err) =
-            resume::apply_network(network, req.is_restored && !network.is_address_kept).await
+        && let Err(err) = resume::apply_network(network, is_private(network)).await
     {
         tracing::error!(%err, "failed to apply the network");
         return Err(Status::internal(format!("applying the network: {err}")));

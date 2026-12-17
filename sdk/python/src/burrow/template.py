@@ -56,6 +56,7 @@ def to_template_info(raw: api_pb2.TemplateInfo) -> TemplateInfo:
         kit=raw.is_kit,
         systemd=raw.is_systemd,
         guest_os=raw.guest_os,
+        kind=raw.kind,
         hypervisor=raw.hypervisor,
         kernel=to_kernel(raw.kernel),
         tag=raw.tag,
@@ -96,10 +97,12 @@ def build_template(
         **{"from": "" if template._image or template._ipsw or template._disk else template._base},
         from_image=template._image,
         from_ipsw=template._ipsw,
-        # An installed Windows disk in the node's imports directory, which
-        # that node imports.
+        # An installed operating system's disk in the node's imports
+        # directory, which that node imports.
         from_disk=template._disk,
         node_id=template._disk_node,
+        guest_os=template._disk_os,
+        is_agent_installed=template._install_agent,
         is_tpm=template._tpm,
         display=(
             common_pb2.Display(width=template._display[0], height=template._display[1])
@@ -210,6 +213,8 @@ class TemplateBuilder:
         self._ipsw = ""
         self._disk = ""
         self._disk_node = ""
+        self._disk_os = ""
+        self._install_agent = False
         self._tpm = False
         self._display: Optional[Tuple[int, int]] = None
         self._steps: List[str] = []
@@ -230,19 +235,26 @@ class TemplateBuilder:
         disk: str,
         node: str,
         *,
+        guest_os: str,
+        install_agent: bool = False,
         tpm: bool = False,
         display: Optional[Tuple[int, int]] = None,
     ) -> "TemplateBuilder":
-        """Imports an installed Windows disk, made by `scripts/windows`, as a
-        Cloud Hypervisor template: `disk` is its file name in the imports
-        directory under `node`'s data directory. `tpm` gives each sandbox a
-        TPM 2.0 of its own, as Windows 11 expects. `display` gives each
-        sandbox a display of that (width, height), with a keyboard and a
-        tablet. The template takes no steps, and its build is distributed to
-        other nodes like any other.
+        """Imports an installed operating system's disk as a Cloud Hypervisor
+        `disk` template, booted by UEFI firmware: `disk` is the file name of a
+        raw GPT disk image in the imports directory under `node`'s data
+        directory, and `guest_os` is `"linux"` or `"windows"`.
+        `install_agent` installs the node's agent as a systemd service in a
+        Linux disk's root filesystem; without it the image must already run
+        the agent. `tpm` gives each sandbox a TPM 2.0 of its own, as Windows
+        11 expects. `display` gives each sandbox a display of that (width,
+        height), with a keyboard and a tablet. The template takes no steps,
+        and its build is distributed to other nodes like any other.
         """
         self._disk = disk
         self._disk_node = node
+        self._disk_os = guest_os
+        self._install_agent = install_agent
         self._tpm = tpm
         self._display = display
         self._image = ""

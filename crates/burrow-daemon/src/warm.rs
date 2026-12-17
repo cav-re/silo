@@ -137,7 +137,7 @@ pub fn set_vmm_versions(versions: std::collections::HashMap<Hypervisor, String>)
 /// The digest of the agent this node ships for `guest_os`, empty for none.
 pub fn shipped_agent(guest_os: burrow_vmm::GuestOs) -> String {
     agent()
-        .and_then(|agents| agents.get(&guest_os))
+        .and_then(|agents| agents.get(&guest_os.agent_os()))
         .cloned()
         .unwrap_or_default()
 }
@@ -569,7 +569,7 @@ fn read_any_cpu(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
     {
         return None;
     }
-    let guest_os = burrow_vmm::GuestOs::from_record(read(GUEST_OS_FILE)?.trim())?;
+    let guest_os = burrow_vmm::GuestOs::from_record(read(GUEST_OS_FILE)?.trim(), "")?;
     if let Some(shipped) = agents.and_then(|agents| agents.get(&guest_os))
         && read(AGENT_FILE)?.trim() != shipped
     {

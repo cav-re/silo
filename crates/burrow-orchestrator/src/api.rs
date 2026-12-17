@@ -4563,6 +4563,11 @@ impl Burrow for ApiService {
                     "node_id is taken only with from_disk; other builds are placed",
                 ));
             }
+            (true, true) if !req.guest_os.is_empty() || req.is_agent_installed => {
+                return Err(Status::invalid_argument(
+                    "guest_os and is_agent_installed are taken only with from_disk",
+                ));
+            }
             (true, true) => self
                 .0
                 .nodes

@@ -155,6 +155,7 @@ pub fn boots_kernel(manifest: &Manifest) -> bool {
 fn guest_os_of(manifest: &Manifest) -> burrow_common::hypervisor::GuestOs {
     burrow_common::hypervisor::GuestOs::from_record(
         manifest.config["guest_os"].as_str().unwrap_or_default(),
+        manifest.config["kind"].as_str().unwrap_or_default(),
     )
     .unwrap_or_default()
 }
@@ -451,6 +452,10 @@ fn info(build: &BuildRow, statuses: &[(String, common::NodeStatus)]) -> api::Tem
             true => String::new(),
             false => guest_os_of(&manifest).as_str().to_string(),
         },
+        kind: match build.digest.is_empty() {
+            true => String::new(),
+            false => guest_os_of(&manifest).kind().as_str().to_string(),
+        },
         hypervisor: match build.digest.is_empty() {
             true => String::new(),
             false => hypervisor_of(&manifest),
@@ -602,6 +607,10 @@ pub async fn detail(state: &OrchestratorState, name: &str) -> Result<api::Templa
                 guest_os: match build.digest.is_empty() {
                     true => String::new(),
                     false => guest_os_of(&manifest).as_str().to_string(),
+                },
+                kind: match build.digest.is_empty() {
+                    true => String::new(),
+                    false => guest_os_of(&manifest).kind().as_str().to_string(),
                 },
                 tags: resolved
                     .iter()

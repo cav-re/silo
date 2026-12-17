@@ -641,8 +641,10 @@ message Sandbox {
   // "cloud-hypervisor" or "vz".
   // Fixed for its life: snapshots, warm pools and moves stay within one.
   string hypervisor = 24;
-  // "linux" or "windows", from its template.
+  // "linux", "windows" or "macos", from its template.
   string guest_os = 25;
+  // "image" or "disk", its template's kind (TemplateInfo.kind).
+  string template_kind = 61;
   // Why the sandbox is in its state when nobody asked for it: set when a
   // node's recovery could not bring it back as it was, and cleared when it
   // next runs.

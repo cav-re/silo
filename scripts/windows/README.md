@@ -261,8 +261,8 @@ it there; the build is distributed to other nodes as any other is:
 
 ```sh
 mv win.raw /var/lib/burrow/imports/win2022.raw
-burrow templates import-disk win2022 --disk win2022.raw --node node_a
-burrow templates import-disk win11 --disk win11.raw --node node_a --tpm
+burrow templates import-disk win2022 --os windows --disk win2022.raw --node node_a
+burrow templates import-disk win11 --os windows --disk win11.raw --node node_a --tpm
 ```
 
 The import takes a file name, never a path, so a caller cannot have a node

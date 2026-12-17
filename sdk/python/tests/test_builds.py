@@ -28,26 +28,46 @@ class Recorder:
         yield api_pb2.BuildLog(done=api_pb2.BuildDone(template="win11", digest=DIGEST))
 
 
-def test_a_disk_import_names_the_disk_its_node_and_the_tpm():
+def test_a_disk_import_names_the_disk_its_node_its_os_and_the_tpm():
     recorder = Recorder()
     built = build_template(
-        recorder, TemplateBuilder().from_disk("win.raw", "node_a", tpm=True), "win11"
+        recorder,
+        TemplateBuilder().from_disk("win.raw", "node_a", guest_os="windows", tpm=True),
+        "win11",
     )
     request = recorder.requests[0]
     assert built.digest == DIGEST
     assert (request.from_disk, request.node_id, request.is_tpm) == ("win.raw", "node_a", True)
+    assert (request.guest_os, request.is_agent_installed) == ("windows", False)
     assert getattr(request, "from") == ""
+
+
+def test_a_linux_disk_import_can_install_the_agent():
+    recorder = Recorder()
+    build_template(
+        recorder,
+        TemplateBuilder().from_disk("noble.raw", "node_a", guest_os="linux", install_agent=True),
+        "noble",
+    )
+    request = recorder.requests[0]
+    assert (request.guest_os, request.is_agent_installed) == ("linux", True)
+    info = to_template_info(api_pb2.TemplateInfo(name="noble", guest_os="linux", kind="disk"))
+    assert (info.guest_os, info.kind) == ("linux", "disk")
 
 
 def test_a_disk_import_asks_for_a_display_and_a_sandbox_reports_it():
     recorder = Recorder()
     build_template(
-        recorder, TemplateBuilder().from_disk("win.raw", "node_a", display=(1280, 800)), "win22"
+        recorder,
+        TemplateBuilder().from_disk("win.raw", "node_a", guest_os="windows", display=(1280, 800)),
+        "win22",
     )
     request = recorder.requests[0]
     assert (request.display.width, request.display.height) == (1280, 800)
     headless = Recorder()
-    build_template(headless, TemplateBuilder().from_disk("win.raw", "node_a"), "win22")
+    build_template(
+        headless, TemplateBuilder().from_disk("win.raw", "node_a", guest_os="windows"), "win22"
+    )
     assert not headless.requests[0].HasField("display")
     raw = common_pb2.Sandbox(id="s", display=common_pb2.Display(width=1920, height=1080))
     assert _to_sandbox_info(raw).display == (1920, 1080)

@@ -686,7 +686,7 @@ message BuildTemplateRequest {
   bool is_systemd = 9;
   // "firecracker", "cloud-hypervisor" or "vz": chosen here, once, for every
   // sandbox the template makes. Empty is the base template's, else
-  // Firecracker for a Linux image and Cloud Hypervisor for a Windows one,
+  // Firecracker for a Linux image and Cloud Hypervisor for a disk import,
   // which Firecracker cannot run. "vz" is macOS on a Mac node, built from
   // `from_ipsw` or on another vz template named by `from`.
   string hypervisor = 10;
@@ -706,10 +706,11 @@ message BuildTemplateRequest {
   // Hypervisor. Recorded with the template, by name and digest; every
   // sandbox and warm snapshot of it boots this kernel.
   string kernel = 13;
-  // An installed Windows disk to import as a Cloud Hypervisor template: the
-  // name of a raw disk image (`win.raw` from scripts/windows) in the
-  // `imports` directory under `node_id`'s data directory. Takes the place of
-  // `from`, `from_image`, `kits` and `from_ipsw`; `steps` must be empty.
+  // An installed operating system's disk to import as a Cloud Hypervisor
+  // `disk` template, booted by UEFI firmware: the name of a raw GPT disk image
+  // in the `imports` directory under `node_id`'s data directory. Takes the
+  // place of `from`, `from_image`, `kits` and `from_ipsw`; `steps` must be
+  // empty, and `guest_os` names its OS.
   string from_disk = 14;
   // The node holding `from_disk`, which imports it. Required with it, and
   // only taken with it.
@@ -746,6 +747,15 @@ message BuildTemplateRequest {
   // node's own registry auth. The values reach the build's node for this
   // build only and are kept in no build record, manifest, event or log.
   repeated string registry_secrets = 21;
+  // The OS on `from_disk`: "linux" or "windows". Required with `from_disk`,
+  // and only taken with it. A Linux disk runs the agent as a systemd
+  // service, installed in the image or by `is_agent_installed`.
+  string guest_os = 22;
+  // Install the node's agent and its systemd unit into a Linux `from_disk`
+  // image's root filesystem, the largest ext4 partition on the disk, before
+  // it is published. The image's cloud-init is disabled, and a restore hook
+  // gives each sandbox SSH host keys of its own.
+  bool is_agent_installed = 23;
 }
 
 message BuildDone {
@@ -786,6 +796,11 @@ message TemplateInfo {
   bool is_systemd = 5;
   // "linux", "windows" or "macos".
   string guest_os = 6;
+  // "image": built from a container image and booted on the node's kernel
+  // with the agent as init. "disk": a whole operating system on its own
+  // disk, booted by firmware or its own bootloader (Windows, macOS, and
+  // Linux imported from a disk image).
+  string kind = 15;
   // The hypervisor every sandbox from this template runs under.
   string hypervisor = 7;
   // Its warm snapshots, ready or not, by shape and, through the
@@ -827,6 +842,8 @@ message TemplateBuild {
   uint64 size_bytes = 6;
   string hypervisor = 7;
   string guest_os = 8;
+  // "image" or "disk", as `TemplateInfo.kind`.
+  string kind = 14;
   // Tags that currently resolve to it.
   repeated string tags = 9;
   // Nodes that last reported holding it.

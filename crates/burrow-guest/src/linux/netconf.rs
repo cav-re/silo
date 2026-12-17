@@ -649,17 +649,24 @@ fn raise(handle: &Handle, index: u32, name: &str) -> Request {
     }
 }
 
+/// `eth0`, or in a guest whose own udev renamed it, the first Ethernet link.
 async fn link_index(handle: &Handle) -> anyhow::Result<u32> {
-    let mut links = handle
-        .link()
-        .get()
-        .match_name(INTERFACE.to_string())
-        .execute();
-    let link = links
-        .try_next()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no {INTERFACE} interface in the guest"))?;
-    Ok(link.header.index)
+    use netlink_packet_route::link::LinkLayerType;
+    let mut links = handle.link().get().execute();
+    let mut first = None;
+    while let Some(link) = links.try_next().await? {
+        if link.header.link_layer_type != LinkLayerType::Ether {
+            continue;
+        }
+        let is_named = link.attributes.iter().any(|attribute| {
+            matches!(attribute, netlink_packet_route::link::LinkAttribute::IfName(name) if name == INTERFACE)
+        });
+        if is_named {
+            return Ok(link.header.index);
+        }
+        first = Some(first.unwrap_or(link.header.index).min(link.header.index));
+    }
+    first.ok_or_else(|| anyhow::anyhow!("no Ethernet interface in the guest"))
 }
 
 #[cfg(test)]

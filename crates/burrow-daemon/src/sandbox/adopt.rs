@@ -158,7 +158,8 @@ impl SandboxManager {
         self.move_into_jail(&row.id, hypervisor, row.lease_index, &workdir)
             .await;
         let layout = hypervisor.layout();
-        let guest_os = burrow_vmm::GuestOs::from_record(&stored.guest_os).unwrap_or_default();
+        let guest_os = burrow_vmm::GuestOs::from_record(&stored.guest_os, &stored.template_kind)
+            .unwrap_or_default();
         let exists = async |file: &str| {
             tokio::fs::try_exists(workdir.join(file))
                 .await
@@ -836,7 +837,8 @@ impl SandboxManager {
         let _cpu = self.admit_new_cpu(&resources).await?;
         crate::volume::validate_mounts(&policy.volumes)?;
         self.storage.require_volumes(&policy.volumes)?;
-        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
+        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
+            .unwrap_or_default();
         let mut guard = Provisioning::new(self, &id, &workdir);
         let sources = match self.storage.volume_sources(&mut policy.volumes, true).await {
             Ok(sources) => sources,
@@ -926,6 +928,7 @@ impl SandboxManager {
             guest_ip: lease.guest_ip.to_string(),
             hypervisor: hypervisor.to_string(),
             guest_os: guest_os.as_str().to_string(),
+            template_kind: guest_os.kind().as_str().to_string(),
             state_reason: String::new(),
             kernel: match crate::kernels::in_dir(&workdir, &manifest.kernel).await {
                 Ok(kernel) => kernel,
@@ -1228,10 +1231,7 @@ impl SandboxManager {
         self.require_vmm(sandbox).await?;
         let is_memory = sandbox.lifetime().is_memory_checkpointed
             && sandbox.layout().memory.is_some()
-            && !burrow_vmm::GuestOs::from_record(&sandbox.record().guest_os)
-                .unwrap_or_default()
-                .profile()
-                .is_disk_only_snapshot;
+            && !sandbox.guest_os().profile().is_disk_only_snapshot;
         if self.is_unchanged_since(sandbox, since, is_memory).await {
             tracing::debug!(
                 sandbox = sandbox.id(),

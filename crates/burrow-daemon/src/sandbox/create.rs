@@ -138,7 +138,7 @@ impl SandboxManager {
     /// trust the inspection root: curl and OpenSSL tools there verify the
     /// proxy, while URLSession, Safari, Swift and Go reject it.
     fn warn_if_root_untrusted(&self, record: &common::Sandbox) {
-        let is_macos = burrow_vmm::GuestOs::from_record(&record.guest_os)
+        let is_macos = burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
             .is_some_and(crate::macnode::is_macos);
         if !is_macos || record.inspection_root_fingerprint.is_empty() {
             return;
@@ -1123,6 +1123,7 @@ impl SandboxManager {
             guest_ip: lease.guest_ip.to_string(),
             hypervisor: hypervisor.to_string(),
             guest_os: guest_os.as_str().to_string(),
+            template_kind: guest_os.kind().as_str().to_string(),
             inspection_root_fingerprint: inspection_root,
             kernel,
             is_tpm: environment.tpm,

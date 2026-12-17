@@ -200,7 +200,8 @@ impl Manifest {
     /// The file the guest boots beside its disk; see [`crate::boot`].
     fn boot_file(&self) -> &'static str {
         crate::boot::file(
-            burrow_vmm::GuestOs::from_record(&self.image.guest_os).unwrap_or_default(),
+            burrow_vmm::GuestOs::from_record(&self.image.guest_os, &self.image.kind)
+                .unwrap_or_default(),
         )
     }
 

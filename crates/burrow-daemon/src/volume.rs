@@ -1328,7 +1328,7 @@ pub fn is_volume_drive(id: &str) -> bool {
 /// by device name, so its drives keep the ids its snapshots were taken with.
 pub fn drive_id(index: usize, guest_os: burrow_vmm::GuestOs) -> String {
     match guest_os {
-        burrow_vmm::GuestOs::Linux => format!("volume{index}"),
+        burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::LinuxDisk => format!("volume{index}"),
         _ => disk_id(index),
     }
 }
@@ -1353,7 +1353,9 @@ pub fn agent_mounts(
             } else {
                 block += 1;
                 match guest_os {
-                    burrow_vmm::GuestOs::Linux => device_for(block - 1),
+                    burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::LinuxDisk => {
+                        device_for(block - 1)
+                    }
                     _ => disk_id(block - 1),
                 }
             };

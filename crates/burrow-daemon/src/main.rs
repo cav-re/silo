@@ -17,6 +17,7 @@ mod cpuid;
 mod credential;
 mod delivery;
 mod devvm;
+mod diskagent;
 mod diskcap;
 mod diskio;
 mod display;

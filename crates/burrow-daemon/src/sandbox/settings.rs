@@ -983,7 +983,8 @@ impl SandboxManager {
     ) -> Result<(ResourceChange, u64, String), Status> {
         let id = sandbox.id();
         let record = sandbox.record();
-        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
+        let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os, &record.template_kind)
+            .unwrap_or_default();
         let current = sandbox.disk_mib();
         if mib == current {
             return Ok((ResourceChange::Unchanged, 0, String::new()));
@@ -1252,8 +1253,7 @@ impl SandboxManager {
     ) -> Result<(Option<ResourceOutcome>, Option<ResourceOutcome>), Status> {
         let id = sandbox.id();
         let (current_vcpus, current_mem) = (sandbox.vcpus(), sandbox.mem_mib());
-        let guest_os =
-            burrow_vmm::GuestOs::from_record(&sandbox.record().guest_os).unwrap_or_default();
+        let guest_os = sandbox.guest_os();
         let (asked_vcpus, asked_mem) = (vcpus, mem_mib);
         let slot = sandbox.vm.lock().await;
         let is_stopped = slot.is_none()

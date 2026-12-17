@@ -892,6 +892,9 @@ class TemplateInfo:
     systemd: bool = False
     # "linux", "windows" or "macos".
     guest_os: str = ""
+    # "image": built from a container image, booted on the node's kernel with
+    # the agent as init. "disk": a whole operating system on its own disk.
+    kind: str = ""
     hypervisor: str = ""
     # The kernel its sandboxes boot. None for a template booted from firmware
     # or installed whole (Windows, macOS).

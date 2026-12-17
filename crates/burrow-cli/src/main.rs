@@ -2395,10 +2395,11 @@ enum TemplatesCommand {
         #[arg(long = "registry-secret")]
         registry_secrets: Vec<String>,
     },
-    /// Import an installed Windows disk as a template: a raw disk made by
-    /// scripts/windows, placed in the node's imports directory
-    /// (`<data-dir>/imports`). The build is distributed to other nodes as
-    /// any other is.
+    /// Import an installed operating system's disk as a `disk` template,
+    /// booted by UEFI firmware under Cloud Hypervisor: a raw GPT disk image
+    /// placed in the node's imports directory (`<data-dir>/imports`), such as
+    /// a Linux cloud image or a Windows disk made by scripts/windows. The
+    /// build is distributed to other nodes as any other is.
     ImportDisk {
         /// Template to publish the build under, `name` or `name:tag`.
         name: String,
@@ -2408,6 +2409,15 @@ enum TemplatesCommand {
         /// The node holding the disk.
         #[arg(long)]
         node: String,
+        /// The operating system on the disk.
+        #[arg(long = "os", value_enum)]
+        os: DiskOs,
+        /// Install the node's agent and its systemd unit into a Linux
+        /// disk's root filesystem, the largest ext4 partition, and disable
+        /// the image's cloud-init. Without it the image must already run the
+        /// agent as a service.
+        #[arg(long)]
+        install_agent: bool,
         /// Give each sandbox of the template a TPM 2.0 of its own, as
         /// Windows 11 expects.
         #[arg(long)]
@@ -2997,6 +3007,22 @@ enum BaselineCommand {
         #[arg(long)]
         vendor: Option<String>,
     },
+}
+
+/// The operating system on a disk to import.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DiskOs {
+    Linux,
+    Windows,
+}
+
+impl DiskOs {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+        }
+    }
 }
 
 /// The CPU a template's sandboxes are shown.
@@ -4261,6 +4287,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
             name,
             disk,
             node,
+            os,
+            install_agent,
             tpm,
             display,
             cpu_baseline,
@@ -4269,6 +4297,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 name,
                 from_disk: disk,
                 node_id: node,
+                guest_os: os.as_str().to_string(),
+                is_agent_installed: install_agent,
                 is_tpm: tpm,
                 display,
                 is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
@@ -6785,28 +6815,35 @@ async fn list_templates(client: &mut Client) -> anyhow::Result<()> {
         return Ok(());
     }
     println!(
-        "{:<24} {:<16} {:<19}  {:<8} {:>10}  {:<7}  {:<16}  WARM",
-        "TEMPLATE", "TAG", "BUILD", "STATUS", "SIZE", "INIT", "HYPERVISOR"
+        "{:<24} {:<16} {:<19}  {:<8} {:<5}  {:>10}  {:<7}  {:<16}  WARM",
+        "TEMPLATE", "TAG", "BUILD", "STATUS", "KIND", "SIZE", "INIT", "HYPERVISOR"
     );
     for template in resp.templates {
         let warm = warm_column(&template.warm_shapes);
         println!(
-            "{:<24} {:<16} {:<19}  {:<8} {:>9}M  {:<7}  {:<16}  {}",
+            "{:<24} {:<16} {:<19}  {:<8} {:<5}  {:>9}M  {:<7}  {:<16}  {}",
             truncate(&template.name, 24),
             or_dash(&template.tag),
             or_dash(&short_digest(&template.digest)),
             template.status,
+            or_dash(&template.kind),
             template.size_bytes / (1024 * 1024),
-            if template.is_systemd {
-                "systemd"
-            } else {
-                "agent"
-            },
+            init_column(&template),
             or_dash(&template.hypervisor),
             warm,
         );
     }
     Ok(())
+}
+
+/// What runs as the guest's init: the agent alone or systemd under it for
+/// an image, the guest's own for a disk.
+fn init_column(template: &api::TemplateInfo) -> &'static str {
+    match (template.kind.as_str(), template.is_systemd) {
+        ("disk", _) => "os",
+        (_, true) => "systemd",
+        (_, false) => "agent",
+    }
 }
 
 /// The ready shapes, then a word for the most pressing build of a shape not
@@ -6878,18 +6915,19 @@ async fn show_template(client: &mut Client, name: String) -> anyhow::Result<()> 
     println!("template {}", detail.name);
     println!();
     println!(
-        "{:<19}  {:<8} {:<20} {:<24} {:>10}  {:<16}  NODES",
-        "BUILD", "STATUS", "TAGS", "CREATED", "SIZE", "HYPERVISOR"
+        "{:<19}  {:<8} {:<20} {:<24} {:<5}  {:>10}  {:<16}  NODES",
+        "BUILD", "STATUS", "TAGS", "CREATED", "KIND", "SIZE", "HYPERVISOR"
     );
     for build in &detail.builds {
         let tags = build.tags.join(",");
         let nodes = build.node_ids.join(",");
         println!(
-            "{:<19}  {:<8} {:<20} {:<24} {:>9}M  {:<16}  {}",
+            "{:<19}  {:<8} {:<20} {:<24} {:<5}  {:>9}M  {:<16}  {}",
             or_dash(&short_digest(&build.digest)),
             build.status,
             or_dash(&tags),
             rfc3339_from_unix_ms(build.created_at_unix_ms),
+            or_dash(&build.kind),
             build.size_bytes / (1024 * 1024),
             or_dash(&build.hypervisor),
             or_dash(&nodes),

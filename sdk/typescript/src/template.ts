@@ -97,6 +97,11 @@ export interface TemplateInfo {
   systemd: boolean;
   /** `linux`, `windows` or `macos`. */
   guestOs: string;
+  /**
+   * `image`: built from a container image, booted on the node's kernel with
+   * the agent as init. `disk`: a whole operating system on its own disk.
+   */
+  kind: string;
   /** The hypervisor every sandbox from this template runs under. */
   hypervisor: string;
   /**
@@ -156,6 +161,8 @@ export class TemplateBuilder {
   private ipsw = "";
   private disk = "";
   private diskNode = "";
+  private diskOs = "";
+  private installAgent = false;
   private tpm = false;
   private display: DisplayResolution | undefined;
   private readonly steps: BuildStep[] = [];
@@ -175,20 +182,30 @@ export class TemplateBuilder {
   }
 
   /**
-   * Imports an installed Windows disk, made by `scripts/windows`, as a Cloud
-   * Hypervisor template: `disk` is its file name in the imports directory
-   * under `node`'s data directory. `tpm` gives each sandbox a TPM 2.0 of its
-   * own, as Windows 11 expects. `display` gives each sandbox a display of
-   * that resolution, with a keyboard and a tablet. The template takes no
+   * Imports an installed operating system's disk as a Cloud Hypervisor `disk`
+   * template, booted by UEFI firmware: `disk` is the file name of a raw GPT
+   * disk image in the imports directory under `node`'s data directory, and
+   * `guestOs` is `"linux"` or `"windows"`. `installAgent` installs the node's
+   * agent as a systemd service in a Linux disk's root filesystem; without it
+   * the image must already run the agent. `tpm` gives each sandbox a TPM 2.0
+   * of its own, as Windows 11 expects. `display` gives each sandbox a display
+   * of that resolution, with a keyboard and a tablet. The template takes no
    * steps, and its build is distributed to other nodes like any other.
    */
   fromDisk(
     disk: string,
     node: string,
-    options: { tpm?: boolean; display?: DisplayResolution } = {},
+    options: {
+      guestOs: "linux" | "windows";
+      installAgent?: boolean;
+      tpm?: boolean;
+      display?: DisplayResolution;
+    },
   ): this {
     this.disk = disk;
     this.diskNode = node;
+    this.diskOs = options.guestOs;
+    this.installAgent = options.installAgent ?? false;
     this.tpm = options.tpm ?? false;
     this.display = options.display;
     this.image = "";
@@ -311,6 +328,8 @@ export class TemplateBuilder {
       fromIpsw: this.ipsw,
       fromDisk: this.disk,
       nodeId: this.diskNode,
+      guestOs: this.diskOs,
+      isAgentInstalled: this.installAgent,
       isTpm: this.tpm,
       display: this.display,
       steps: this.steps,
@@ -358,6 +377,7 @@ export function toTemplateInfo(raw: any): TemplateInfo {
     kit: Boolean(raw.isKit),
     systemd: Boolean(raw.isSystemd),
     guestOs: raw.guestOs ?? "",
+    kind: raw.kind ?? "",
     hypervisor: raw.hypervisor ?? "",
     kernel: toKernelInfo(raw.kernel),
     tag: raw.tag ?? "",

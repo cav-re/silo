@@ -247,9 +247,13 @@ pub struct ImageEnvironment {
     /// when it was built. Empty takes the guest's default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hypervisor: String,
-    /// "linux" or "windows"; empty is Linux.
+    /// "linux", "windows" or "macos"; empty is Linux.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub guest_os: String,
+    /// "disk" for a template imported from a disk; empty is a Linux
+    /// template built from an image. Windows and macOS are always disks.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
     /// The kernel the template was built with: the node's name for it, and
     /// the digest of the `vmlinux` beside the image. Empty for a guest booted
     /// from firmware or installed whole.
@@ -430,9 +434,13 @@ impl ImageEnvironment {
     /// The hypervisor and guest this template's sandboxes run as.
     #[allow(clippy::result_large_err)]
     pub fn machine(&self) -> Result<(burrow_vmm::Hypervisor, burrow_vmm::GuestOs), tonic::Status> {
-        let guest_os = burrow_vmm::GuestOs::from_record(&self.guest_os).ok_or_else(|| {
-            tonic::Status::failed_precondition(format!("unknown guest os {:?}", self.guest_os))
-        })?;
+        let guest_os =
+            burrow_vmm::GuestOs::from_record(&self.guest_os, &self.kind).ok_or_else(|| {
+                tonic::Status::failed_precondition(format!(
+                    "unknown guest {:?} from a {:?} template",
+                    self.guest_os, self.kind
+                ))
+            })?;
         let hypervisor = match self.hypervisor.as_str() {
             "" => guest_os.default_hypervisor(),
             name => name.parse().map_err(tonic::Status::failed_precondition)?,
@@ -1057,6 +1065,7 @@ pub async fn pull(
             // The build's choice, not the image's.
             hypervisor: String::new(),
             guest_os: String::new(),
+            kind: String::new(),
             kernel: String::new(),
             kernel_digest: String::new(),
             tpm: false,
