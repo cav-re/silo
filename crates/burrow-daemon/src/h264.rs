@@ -74,8 +74,10 @@ const ACK: u8 = 0x86;
 const BITRATE: u8 = 0x87;
 
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
-/// Frames sent and not yet shown before encoding waits.
-const MAX_IN_FLIGHT: usize = 3;
+/// Frames sent and not yet shown before encoding waits, until a round trip
+/// is measured; then enough to cover it at the frame rate, up to the most.
+const MIN_IN_FLIGHT: usize = 3;
+const MAX_IN_FLIGHT: usize = 32;
 /// How long the screen stays still before the refining frame.
 const REFINE_AFTER: Duration = Duration::from_millis(300);
 const MIN_BITRATE: u32 = 250_000;
@@ -375,8 +377,9 @@ impl Session {
         }
         loop {
             let has_work = !self.dirty.is_empty() || self.wants_key;
-            let can_encode =
-                !self.is_encoding && self.frame.is_some() && self.in_flight.len() < MAX_IN_FLIGHT;
+            let can_encode = !self.is_encoding
+                && self.frame.is_some()
+                && self.in_flight.len() < self.rate.window();
             let encode_at = self.last_encode + FRAME_INTERVAL;
             let refine_at = self.last_encode + REFINE_AFTER;
             tokio::select! {
@@ -410,8 +413,8 @@ impl Session {
             return;
         };
         let now = Instant::now();
-        self.rate
-            .adapt(now, self.in_flight.len() + 1 >= MAX_IN_FLIGHT);
+        let is_full = self.in_flight.len() + 1 >= self.rate.window();
+        self.rate.adapt(now, is_full);
         let request = Request::Encode {
             is_key: std::mem::take(&mut self.wants_key),
             bitrate: self.rate.current,
@@ -746,6 +749,16 @@ impl Rate {
         self.last_rtt = rtt;
     }
 
+    /// How many frames may be in flight: a round trip's worth at the frame
+    /// rate, so a distant viewer is limited by its bandwidth, not its latency.
+    fn window(&self) -> usize {
+        if self.min_rtt == Duration::MAX {
+            return MIN_IN_FLIGHT;
+        }
+        let per_trip = self.min_rtt.as_micros() / FRAME_INTERVAL.as_micros() + 1;
+        (per_trip as usize + MIN_IN_FLIGHT - 1).clamp(MIN_IN_FLIGHT, MAX_IN_FLIGHT)
+    }
+
     fn adapt(&mut self, now: Instant, is_full: bool) {
         if self.fixed.is_some() {
             return;
@@ -781,6 +794,21 @@ mod tests {
         assert_eq!(&message[..9], &[CURSOR, 0, 64, 0, 64, 0, 3, 0, 63]);
         assert_eq!(&message[9..13], &[30, 20, 10, 40]);
         assert_eq!(message.len(), 9 + 64 * 64 * 4);
+    }
+
+    #[test]
+    fn the_window_covers_a_round_trip() {
+        let window = |rtt: Option<Duration>| {
+            let mut rate = Rate::new(1280, 800);
+            if let Some(rtt) = rtt {
+                rate.acked(rtt);
+            }
+            rate.window()
+        };
+        assert_eq!(window(None), MIN_IN_FLIGHT);
+        assert_eq!(window(Some(Duration::from_millis(2))), MIN_IN_FLIGHT);
+        assert_eq!(window(Some(Duration::from_millis(264))), 18);
+        assert_eq!(window(Some(Duration::from_secs(2))), MAX_IN_FLIGHT);
     }
 
     #[test]
