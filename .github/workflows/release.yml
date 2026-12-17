@@ -150,8 +150,8 @@ jobs:
 
   # What a node installed without the image needs from it, from the node
   # image's own stages and cache (the `assets` target), so the files are the
-  # ones the image ships: the patched Cloud Hypervisor, Firecracker and
-  # jailer, each kernel with its source and configuration, and Cloud
+  # ones the image ships: Cloud Hypervisor, Firecracker and jailer from the
+  # cav-re forks, each kernel with its source and configuration, and Cloud
   # Hypervisor's firmware. They join the architecture's binaries, its
   # checksums and, on a tag, the release and its attestation. OpenH264 is
   # not among them: the image fetches Cisco's binary from Cisco, and a node
@@ -249,7 +249,7 @@ jobs:
   # under emulation, and pushed by digest alone. The layer cache is the one
   # CI's hypervisors job writes from main (hypervisor-<stage>-<arch>), which
   # a tag can read, so a release compiles again only the stages whose inputs
-  # changed since main last built them: the patched VMMs, the guest kernel,
+  # changed since main last built them: the VMM forks, the guest kernel,
   # and the image's own layers in node-<arch>.
   images:
     needs: build

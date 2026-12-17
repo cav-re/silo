@@ -40,9 +40,10 @@ impl Hypervisor {
 pub const VZ_MAX_SANDBOXES: u32 = 2;
 
 /// Whether a VMM reporting version `running` restores a snapshot that one
-/// reporting `written` took. Burrow builds each VMM from an upstream release
-/// with its own patch series, `<release>-burrow.<patches>+<digest>`, and
-/// only the build that wrote a snapshot is known to read it back.
+/// reporting `written` took. Burrow builds each VMM from a tag of its cav-re
+/// fork, an upstream release with a series of commits on top,
+/// `<release>-burrow.<commits>+<commit>`, and only the build that wrote a
+/// snapshot is known to read it back.
 pub fn restores_under(written: &str, running: &str) -> bool {
     written == running
 }

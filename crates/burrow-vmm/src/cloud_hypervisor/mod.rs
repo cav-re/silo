@@ -67,9 +67,9 @@ const POLL: Duration = Duration::from_millis(2);
 /// How long a restore gets to load the VM's state: device state, and where
 /// memory is copied in, about a second for 512 MiB of it.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
-/// The first Burrow build of Cloud Hypervisor whose on-demand restore fills
-/// guest memory in runs and huge pages and lets a snapshot wait for it rather
-/// than refusing (deploy/cloud-hypervisor/patches/0010).
+/// The first build of Cloud Hypervisor's cav-re fork whose on-demand restore
+/// fills guest memory in runs and huge pages and lets a snapshot wait for it
+/// rather than refusing: the series' tenth commit.
 const ON_DEMAND_PATCHES: u32 = 10;
 /// The host port Cloud Hypervisor gives the first host-initiated vsock
 /// connection, and the next one each after it. A fresh VMM starts here again.

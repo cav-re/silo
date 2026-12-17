@@ -63,10 +63,12 @@ jobs:
       - name: Audit
         run: cargo audit
 
-  # Whether anything the patched hypervisors or the guest kernel are built
-  # from changed: their patch series, configuration and build scripts, the
-  # node image that pins their sources, the display crate the patches compile
-  # against, or this workflow. Every push to main builds them regardless.
+  # Whether anything the hypervisors or the guest kernel are built from
+  # changed: their build scripts and configuration, the node image that pins
+  # the cav-re fork tags and other sources, the display crate the forks
+  # compile, or this workflow. Every push to main builds them regardless. The
+  # forks pin burrow-display by rev, so a change to it reaches them only once
+  # that rev is bumped there, which the run notes.
   hypervisor-changes:
     runs-on: ubuntu-latest
     outputs:
@@ -80,6 +82,10 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null &&
+            ! git diff --quiet "$BASE" HEAD -- crates/burrow-display; then
+            echo "::warning::crates/burrow-display changed: once this is pushed, bump the burrow-display rev in cav-re/cloud-hypervisor and cav-re/firecracker, tag them and bump the tags in deploy/node.Dockerfile."
+          fi
           if [ "$GITHUB_REF" = refs/heads/main ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null ||
             ! git diff --quiet "$BASE" HEAD -- deploy/firecracker deploy/cloud-hypervisor \
               deploy/kernel deploy/node.Dockerfile crates/burrow-display .github/workflows/ci.yml; then
@@ -88,10 +94,10 @@ jobs:
             echo changed=false >> "$GITHUB_OUTPUT"
           fi
 
-  # Each VMM as the node image builds it: its pinned source downloaded and
-  # checksummed, Burrow's patch series applied in order and a release binary
-  # built (deploy/<vmm>/build.sh). The build fails unless the binary reports
-  # the version the series names. The guest kernel likewise, which fails
+  # Each VMM as the node image builds it: the source of its pinned cav-re
+  # fork tag downloaded and checksummed and a release binary built
+  # (deploy/<vmm>/build.sh). The build fails unless the binary reports the
+  # version the tag names. The guest kernel likewise, which fails
   # unless its committed configuration resolves unchanged
   # (deploy/kernel/build.sh). Each architecture builds natively on a runner
   # of its own kind. The layer cache makes a run whose inputs did not change a

@@ -127,7 +127,7 @@ fn nic(net: &crate::NetSpec, pairs: u32) -> Value {
 
 /// Gives the NIC its limiters, the receive queue the guest's ingress and the
 /// transmit queue its egress, under keys the node's build of Cloud Hypervisor
-/// reads (deploy/cloud-hypervisor), its own `rate_limiter_config` putting one
+/// reads (its cav-re fork), its own `rate_limiter_config` putting one
 /// limit on both. An unlimited direction takes a limiter with no bucket,
 /// which [`net_rate_limiter`] can fill while the guest runs.
 fn limit(nic: &mut Value, bandwidth: &burrow_common::bandwidth::Bandwidth) {
@@ -306,7 +306,7 @@ fn memory(spec: &MachineSpec) -> Value {
 }
 
 /// The CPU the guest is shown: the bits hidden from it as `cpuid_masks`, a
-/// patch of Burrow's (deploy/cloud-hypervisor), and the address width as
+/// change in its cav-re fork, and the address width as
 /// `max_phys_bits`, which also bounds where devices are laid out. No MSR is
 /// set: Cloud Hypervisor shows the guest the host's IA32_ARCH_CAPABILITIES
 /// whatever value the template gives, unless it hides CPUID 7.EDX[29].

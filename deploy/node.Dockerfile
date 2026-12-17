@@ -14,52 +14,49 @@
 #   docker buildx build --target release -f deploy/node.Dockerfile -t burrow-node .
 
 
-# Cloud Hypervisor is built from its vendored release source with Burrow's
-# display device patched in (deploy/cloud-hypervisor). The source tarball is
-# checksummed like every binary below. Bump CH_VERSION and CH_SRC_SHA256
-# together, and rebase the patches onto the new release. The binary reports
-# the release's version and the patch series' (deploy/cloud-hypervisor/build.sh),
-# which every snapshot records.
+# Cloud Hypervisor is built from the source of a tag of Pixec's fork,
+# https://github.com/cav-re/cloud-hypervisor: the upstream release with the
+# display device, the rate limiter changes and the on-demand memory restore
+# on top. The source tarball is checksummed like every binary below. Bump
+# CH_TAG and CH_SRC_SHA256 together. The binary reports the release's version
+# and the fork's series (deploy/cloud-hypervisor/build.sh), which every
+# snapshot records.
 FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS cloud-hypervisor
-ARG CH_VERSION=v54.1
-ARG CH_SRC_SHA256=7f030190ea1d47c45d1a6eff02b94378987091cf60c2462ee0a6105e5dfdb78a
+ARG CH_TAG=v54.1-cav.12
+ARG CH_SRC_SHA256=a3804aa75a7de99532a84c839b2212c0572d976a65a7bfabdddcf5fddd835911
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl musl-tools patch xz-utils && \
+        ca-certificates curl musl-tools && \
     rm -rf /var/lib/apt/lists/* && \
     rustup target add "$(uname -m)-unknown-linux-musl"
-COPY deploy/cloud-hypervisor /build/cloud-hypervisor
-COPY crates/burrow-display /build/burrow-display
+COPY deploy/cloud-hypervisor/build.sh /build/cloud-hypervisor/build.sh
 RUN set -eu; \
-    curl -fsSL -o /build/src.tar.xz \
-        "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/cloud-hypervisor-${CH_VERSION}.tar.xz"; \
-    echo "${CH_SRC_SHA256}  /build/src.tar.xz" | sha256sum -c -; \
-    sh /build/cloud-hypervisor/build.sh /build/src.tar.xz /build/burrow-display /build/cloud-hypervisor-bin; \
-    rm -f /build/src.tar.xz
+    curl -fsSL -o /build/src.tar.gz \
+        "https://github.com/cav-re/cloud-hypervisor/archive/refs/tags/${CH_TAG}.tar.gz"; \
+    echo "${CH_SRC_SHA256}  /build/src.tar.gz" | sha256sum -c -; \
+    sh /build/cloud-hypervisor/build.sh /build/src.tar.gz "${CH_TAG}" /build/cloud-hypervisor-bin; \
+    rm -rf /build/src.tar.gz /usr/local/cargo/registry /usr/local/cargo/git
 
-# Firecracker and its jailer, built the same way from the release's source
-# with the same display device (deploy/firecracker). Firecracker publishes no
-# vendored source, so the build fetches the crates its patched Cargo.lock pins
-# and then compiles offline. The toolchain is the one the release pins in its
-# rust-toolchain.toml, which its seccomp filters are written against. Bump
-# FIRECRACKER_VERSION and FC_SRC_SHA256 together, and rebase the patches. Its
-# version names the series the same way.
+# Firecracker and its jailer, built the same way from a tag of Pixec's fork,
+# https://github.com/cav-re/firecracker, with the same display device. The
+# toolchain is the one the release pins in its rust-toolchain.toml, which its
+# seccomp filters are written against. Bump FC_TAG and FC_SRC_SHA256
+# together. Its version names the fork's series the same way.
 FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS firecracker
-ARG FIRECRACKER_VERSION=v1.16.2
-ARG FC_SRC_SHA256=a888e93142907a5570cb58814061d34f1b674fad578b91a7b1751f271d1b670e
+ARG FC_TAG=v1.16.2-cav.4
+ARG FC_SRC_SHA256=4adc9e74232bd7a1bffdf3fcbe9b3186ed94d52d4650d1b00e6d7e97452dc049
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates clang curl git libclang-dev libseccomp-dev make musl-tools patch && \
+        ca-certificates clang curl git libclang-dev libseccomp-dev make musl-tools && \
     rm -rf /var/lib/apt/lists/* && \
     arch="$(uname -m)" && \
     rustup target add "$arch-unknown-linux-musl" && \
     cd "/usr/include/$arch-linux-musl" && \
     ln -s "../$arch-linux-gnu/asm" asm && ln -s ../linux linux && ln -s ../asm-generic asm-generic
-COPY deploy/firecracker /build/firecracker
-COPY crates/burrow-display /build/burrow-display
+COPY deploy/firecracker/build.sh /build/firecracker/build.sh
 RUN set -eu; \
     curl -fsSL -o /build/src.tar.gz \
-        "https://github.com/firecracker-microvm/firecracker/archive/refs/tags/${FIRECRACKER_VERSION}.tar.gz"; \
+        "https://github.com/cav-re/firecracker/archive/refs/tags/${FC_TAG}.tar.gz"; \
     echo "${FC_SRC_SHA256}  /build/src.tar.gz" | sha256sum -c -; \
-    sh /build/firecracker/build.sh /build/src.tar.gz /build/burrow-display /build/firecracker-bin; \
+    sh /build/firecracker/build.sh /build/src.tar.gz "${FC_TAG}" /build/firecracker-bin; \
     rm -rf /build/src.tar.gz /usr/local/cargo/registry /usr/local/cargo/git
 
 # The Burrow guest kernel, built from Cloud Hypervisor's Linux release source
