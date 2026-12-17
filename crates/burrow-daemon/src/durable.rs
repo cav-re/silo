@@ -1513,6 +1513,7 @@ pub async fn collect_garbage(
     }
 
     stale += crate::volstore::collect_refs(store, GARBAGE_GRACE, &mut referenced).await?;
+    stale += crate::snapshot::collect_unfinished(store, GARBAGE_GRACE).await?;
     stale += crate::buildstore::collect_staged(store, GARBAGE_GRACE).await?;
     crate::buildstore::remote_refs(store, &mut images).await?;
     let images =

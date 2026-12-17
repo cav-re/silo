@@ -313,6 +313,39 @@ async fn delete_remote(remote: &crate::objstore::ObjectStore, id: &str) -> Resul
     Ok(())
 }
 
+/// Deletes what an upload that never wrote its manifest, or a delete cut
+/// short after removing it, left of a snapshot, once older than `grace`.
+/// Returns how many objects went.
+pub async fn collect_unfinished(
+    remote: &crate::objstore::ObjectStore,
+    grace: std::time::Duration,
+) -> Result<usize, Status> {
+    let cutoff = std::time::SystemTime::now() - grace;
+    let objects = remote.list_aged("snapshots/").await?;
+    let stored: std::collections::HashSet<&str> = objects
+        .iter()
+        .filter_map(|(key, _)| {
+            key.strip_prefix("snapshots/")?
+                .strip_suffix(&format!("/{MANIFEST}"))
+        })
+        .collect();
+    let mut removed = 0;
+    for (key, modified) in &objects {
+        let Some((id, _)) = key
+            .strip_prefix("snapshots/")
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            continue;
+        };
+        if stored.contains(id) || modified.is_none_or(|at| at > cutoff) {
+            continue;
+        }
+        remote.delete(key).await?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 /// Checks an id before it becomes a path.
 ///
 /// Only the orchestrator mints snapshot ids, so the accepted shape is exactly
@@ -1728,6 +1761,36 @@ impl SnapshotStore {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A snapshot whose upload never wrote its manifest is collected once
+    /// past the grace; one with a manifest, or still recent, is not.
+    #[tokio::test]
+    async fn an_unfinished_snapshot_upload_is_collected() {
+        let (store, _, objects) = crate::objstore::fake::controlled().await;
+        let grace = std::time::Duration::from_secs(3600);
+        for key in [
+            "snapshots/snap_done/manifest.json",
+            "snapshots/snap_done/vmstate",
+            "snapshots/snap_cut/vmstate",
+            "snapshots/snap_cut/memory.caibx",
+        ] {
+            store.put_bytes(key, b"x".to_vec()).await.unwrap();
+        }
+        objects.lock().unwrap().age("", 2 * grace);
+        store
+            .put_bytes("snapshots/snap_busy/vmstate", b"x".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(collect_unfinished(&store, grace).await.unwrap(), 2);
+        assert_eq!(
+            objects.lock().unwrap().keys("snapshots/"),
+            [
+                "snapshots/snap_busy/vmstate",
+                "snapshots/snap_done/manifest.json",
+                "snapshots/snap_done/vmstate",
+            ]
+        );
+    }
 
     pub(crate) fn manifest(id: &str, sandbox: &str, created_at: &str) -> Manifest {
         Manifest {
