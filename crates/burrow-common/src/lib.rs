@@ -22,6 +22,7 @@ pub mod registry;
 pub mod tags;
 pub mod telemetry;
 pub mod vault;
+pub mod windows;
 
 use serde::{Deserialize, Serialize};
 

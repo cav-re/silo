@@ -2324,25 +2324,28 @@ enum TemplatesCommand {
         #[arg(long)]
         lessee: Option<String>,
     },
-    /// Build a template: steps run on another template, or macOS installed
-    /// from a restore image on a Mac node.
+    /// Build a template: steps run on another template, macOS installed
+    /// from a restore image on a Mac node, or Windows installed from
+    /// Microsoft's installer.
     Build {
         /// Template to publish the build under, `name` or `name:tag`.
         name: String,
         /// Template to start from: `name`, `name:tag` or
         /// `name@sha256:<digest>`.
-        #[arg(long, conflicts_with_all = ["from_ipsw", "from_image"])]
+        #[arg(long, conflicts_with_all = ["from_ipsw", "from_image", "windows"])]
         from: Option<String>,
         /// OCI image to start from, e.g. `ghcr.io/org/app:1`, converted
         /// before the steps run.
-        #[arg(long, conflicts_with = "from_ipsw")]
+        #[arg(long, conflicts_with_all = ["from_ipsw", "windows"])]
         from_image: Option<String>,
         /// macOS restore image to install, as a path on the Mac node or
         /// `latest`, which the node downloads from Apple and keeps.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "windows")]
         from_ipsw: Option<String>,
+        #[command(flatten)]
+        windows: Box<WindowsArgs>,
         /// Shell command to run in the build, in order. Repeatable.
-        #[arg(long = "step", conflicts_with = "from_ipsw")]
+        #[arg(long = "step", conflicts_with_all = ["from_ipsw", "windows"])]
         steps: Vec<String>,
         /// Hypervisor every sandbox from the template runs under:
         /// `firecracker`, `cloud-hypervisor` or `vz`. Defaults to the base
@@ -2353,18 +2356,20 @@ enum TemplatesCommand {
         /// template's.
         #[arg(long, conflicts_with = "from_ipsw")]
         kernel: Option<String>,
-        /// vCPUs of the build machine. Defaults to 1 for Linux and the
-        /// restore image's minimum for macOS.
+        /// vCPUs of the build machine. Defaults to 1 for Linux, 4 for a
+        /// Windows install and the restore image's minimum for macOS.
         #[arg(long, default_value_t = 0)]
         vcpus: u32,
-        /// Memory of the build machine, in MiB. Defaults to 1024 for Linux
-        /// and the restore image's minimum for macOS.
+        /// Memory of the build machine, in MiB. Defaults to 1024 for Linux,
+        /// 6144 for a Windows install and the restore image's minimum for
+        /// macOS.
         #[arg(long = "mem", default_value_t = 0)]
         mem_mib: u32,
         /// Size of the build's root disk in MiB, which is the size of the image
         /// it makes. Defaults to the base image plus 1024. With --from-ipsw,
         /// the installed macOS disk: 65536 by default, and macOS needs 28672
-        /// to install.
+        /// to install. With --windows, the disk Windows is installed on:
+        /// 32768 by default and at least.
         #[arg(long, default_value_t = 0)]
         disk_mib: u32,
         /// Domain the build may reach. Repeatable; none means any.
@@ -2398,7 +2403,7 @@ enum TemplatesCommand {
     /// Import an installed operating system's disk as a `disk` template,
     /// booted by UEFI firmware under Cloud Hypervisor: a raw GPT disk image
     /// placed in the node's imports directory (`<data-dir>/imports`), such as
-    /// a Linux cloud image or a Windows disk made by scripts/windows. The
+    /// a Linux cloud image or an installed Windows disk. The
     /// build is distributed to other nodes as any other is.
     ImportDisk {
         /// Template to publish the build under, `name` or `name:tag`.
@@ -2434,6 +2439,54 @@ enum TemplatesCommand {
     /// Remove a template, or one tag of it as `name:tag`. Builds no tag
     /// keeps are dropped once nothing uses them.
     Rm { name: String },
+}
+
+/// `templates build --windows` and what goes with it.
+#[derive(clap::Args)]
+struct WindowsArgs {
+    /// Windows edition to install: `server-2022`, `server-2025`,
+    /// `win11-enterprise`, `win11-ltsc`, `win11-iot-ltsc` or
+    /// `win11-iot-ltsc-arm64`. The node downloads Microsoft's evaluation
+    /// media for it unless --iso or --iso-file names another installer
+    /// of the edition.
+    #[arg(long)]
+    windows: Option<String>,
+    /// Installer ISO to download over HTTPS in place of the edition's
+    /// evaluation media.
+    #[arg(long, requires = "windows", conflicts_with = "iso_file")]
+    iso: Option<String>,
+    /// SHA-256 of --iso or --iso-file. The node checks the installer
+    /// against it, and keeps a download for later builds naming it.
+    #[arg(long = "iso-sha256", requires = "windows")]
+    iso_sha256: Option<String>,
+    /// Installer ISO in the imports directory of --node, by file name.
+    #[arg(long, requires_all = ["windows", "node"])]
+    iso_file: Option<String>,
+    /// The node holding --iso-file, which runs the build.
+    #[arg(long, requires = "iso_file")]
+    node: Option<String>,
+    /// Image in the installer's install.wim to install, by name or part
+    /// of it. Defaults to the edition's.
+    #[arg(long, requires = "windows")]
+    image: Option<String>,
+    /// Product key for the installer. Evaluation media takes none.
+    #[arg(long = "product-key", requires = "windows")]
+    product_key: Option<String>,
+    /// The Administrator's password in the image. Without it the node
+    /// generates one and prints it once.
+    #[arg(long = "admin-password", requires = "windows")]
+    admin_password: Option<String>,
+    /// Turn Remote Desktop on in the image.
+    #[arg(long, requires = "windows")]
+    rdp: bool,
+    /// Log Administrator on at every boot, so sandboxes start at the
+    /// desktop.
+    #[arg(long, requires = "windows")]
+    autologon: bool,
+    /// Give each sandbox of the template a TPM 2.0 of its own, as
+    /// Windows 11 expects.
+    #[arg(long, requires = "windows")]
+    tpm: bool,
 }
 
 #[derive(Subcommand)]
@@ -4246,6 +4299,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             from,
             from_image,
             from_ipsw,
+            windows,
             steps,
             hypervisor,
             kernel,
@@ -4259,6 +4313,19 @@ async fn run(args: Args) -> anyhow::Result<()> {
             cpu_baseline,
             registry_secrets,
         }) => {
+            let WindowsArgs {
+                windows: edition,
+                iso,
+                iso_sha256,
+                iso_file,
+                node,
+                image,
+                product_key,
+                admin_password,
+                rdp,
+                autologon,
+                tpm,
+            } = *windows;
             let request = api::BuildTemplateRequest {
                 name,
                 from_image: from_image.unwrap_or_default(),
@@ -4268,6 +4335,19 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 node_labels: parse_pairs("--node-label", &node_labels)?,
                 from: from.unwrap_or_default(),
                 from_ipsw: from_ipsw.unwrap_or_default(),
+                node_id: node.unwrap_or_default(),
+                is_tpm: tpm,
+                windows: edition.map(|edition| api::WindowsBuild {
+                    edition,
+                    iso_url: iso.unwrap_or_default(),
+                    iso_sha256: iso_sha256.unwrap_or_default(),
+                    iso_file: iso_file.unwrap_or_default(),
+                    image: image.unwrap_or_default(),
+                    product_key: product_key.unwrap_or_default(),
+                    admin_password: admin_password.unwrap_or_default(),
+                    is_rdp_enabled: rdp,
+                    is_autologon: autologon,
+                }),
                 steps: steps
                     .into_iter()
                     .map(|run| api::BuildStep { run })
@@ -9370,6 +9450,98 @@ mod tests {
 
     fn parse(args: &[&str]) -> Args {
         Args::try_parse_from(args).unwrap()
+    }
+
+    /// A Windows build takes its options only with --windows, and an
+    /// installer file only with the node holding it.
+    #[test]
+    fn windows_build_flags_go_with_an_edition() {
+        let Command::Templates(TemplatesCommand::Build {
+            windows, display, ..
+        }) = parse(&[
+            "burrow",
+            "templates",
+            "build",
+            "win11",
+            "--windows",
+            "win11-iot-ltsc",
+            "--iso",
+            "https://example.com/win11.iso",
+            "--iso-sha256",
+            "ab",
+            "--product-key",
+            "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
+            "--tpm",
+            "--rdp",
+            "--autologon",
+            "--display",
+            "1920x1080",
+        ])
+        .command
+        else {
+            panic!("not a build");
+        };
+        assert_eq!(windows.windows.as_deref(), Some("win11-iot-ltsc"));
+        assert_eq!(
+            windows.iso.as_deref(),
+            Some("https://example.com/win11.iso")
+        );
+        assert_eq!(windows.iso_sha256.as_deref(), Some("ab"));
+        assert_eq!(
+            windows.product_key.as_deref(),
+            Some("AAAAA-BBBBB-CCCCC-DDDDD-EEEEE")
+        );
+        assert!(windows.tpm && windows.rdp && windows.autologon);
+        assert_eq!(display.map(|d| (d.width, d.height)), Some((1920, 1080)));
+        for refused in [
+            &["burrow", "templates", "build", "w", "--tpm"][..],
+            &[
+                "burrow",
+                "templates",
+                "build",
+                "w",
+                "--from",
+                "b",
+                "--windows",
+                "server-2022",
+            ],
+            &[
+                "burrow",
+                "templates",
+                "build",
+                "w",
+                "--windows",
+                "server-2022",
+                "--iso-file",
+                "w.iso",
+            ],
+            &[
+                "burrow",
+                "templates",
+                "build",
+                "w",
+                "--windows",
+                "server-2022",
+                "--step",
+                "ver",
+            ],
+            &[
+                "burrow",
+                "templates",
+                "build",
+                "w",
+                "--windows",
+                "server-2022",
+                "--iso",
+                "x",
+                "--iso-file",
+                "w.iso",
+                "--node",
+                "n",
+            ],
+        ] {
+            assert!(Args::try_parse_from(refused).is_err(), "{refused:?}");
+        }
     }
 
     /// `ps` is the sandbox list, and the names it replaced still reach it.

@@ -164,6 +164,49 @@ pub(crate) fn profile(
     spec
 }
 
+/// What a Windows install boots: its firmware, the empty disk Windows is
+/// installed on and the install disk after it, vsock for the agent Setup
+/// installs, and no network.
+pub(crate) struct Install<'a> {
+    pub id: &'a str,
+    pub workdir: &'a Path,
+    pub lease_index: u32,
+    pub media: &'a str,
+    pub vcpus: u32,
+    pub mem_mib: u32,
+    pub tpm: Option<TpmSpec>,
+    pub display: Option<crate::oci::Display>,
+}
+
+pub(crate) fn install(config: &NodeConfig, install: &Install) -> MachineSpec {
+    let hypervisor = Hypervisor::CloudHypervisor;
+    let mut spec = MachineSpec::new(
+        install.id.to_string(),
+        install.workdir,
+        config.backend(hypervisor, install.lease_index),
+    );
+    spec.guest = burrow_vmm::Guest::WINDOWS;
+    spec.boot = crate::boot::firmware_boot();
+    spec.devices.drives = crate::rootdisk::drives();
+    spec.devices.drives.push(DriveSpec {
+        id: "media".into(),
+        path: install.media.to_string(),
+        is_root: false,
+        is_read_only: false,
+    });
+    spec.devices.is_vsock_enabled = true;
+    spec.devices.tpm = install.tpm.clone();
+    spec.devices.display = install.display.map(crate::oci::Display::spec);
+    spec.cpu.vcpus = install.vcpus;
+    spec.memory.mib = install.mem_mib;
+    let resources = common::ResourcePolicy {
+        vcpus: install.vcpus,
+        ..Default::default()
+    };
+    confine(&mut spec, config, &resources, install.mem_mib);
+    spec
+}
+
 /// The devices every template guest has: its root disk, vsock to its agent,
 /// and its tap.
 fn base(config: &NodeConfig, guest: &Guest) -> MachineSpec {

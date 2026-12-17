@@ -121,10 +121,14 @@ ARG OPENH264_SHA256_X86_64=1522f873a482923c5ec018a4415e1866898197528828c50f90fd3
 ARG OPENH264_SHA256_AARCH64=9ac664b0154fd0868491c2a904397b8a05779874c0603b8b1f16ad15de1ffd82
 
 # e2fsprogs builds the ext4 images that OCI imports and volumes are made of
-# without mounting them (mkfs.ext4 -d).
+# without mounting them (mkfs.ext4 -d). For `burrow templates build
+# --windows`, p7zip-full reads the Windows installer and virtio-win ISOs,
+# wimtools (wimlib-imagex) changes their images, and dosfstools and mtools
+# write the FAT32 install disk, none of them mounting anything.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bzip2 ca-certificates curl iproute2 libstdc++6 nftables e2fsprogs \
-        wireguard-tools conntrack swtpm && \
+        wireguard-tools conntrack swtpm p7zip-full wimtools \\
+        dosfstools mtools && \
     rm -rf /var/lib/apt/lists/*
 
 RUN set -eu; \

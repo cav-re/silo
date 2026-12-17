@@ -14,7 +14,7 @@ One binary covers Linux, macOS and Windows guests, and the node upgrades it in p
 | --- | --- | --- |
 | Linux | PID 1, with the image's systemd as its child in systemd templates | the node, at template import |
 | macOS | the LaunchDaemon `dev.burrow.guest` | the macOS template build, in `scripts/macos` |
-| Windows | the LocalSystem service `burrow-guest` | the Windows template build, in `scripts/windows` |
+| Windows | the LocalSystem service `burrow-guest` | the Windows template build (`burrow templates build --windows`), as Setup's last step |
 
 ## Building
 
@@ -36,7 +36,7 @@ The platform-independent tests run on every host. On Linux and macOS, the file o
 
 ## Windows templates
 
-[scripts/windows](../../scripts/windows/README.md) builds a Windows template unattended, with the virtio-win drivers and the agent installed as a service.
+`burrow templates build --windows` installs Windows unattended on the node, with the virtio-win drivers and the agent installed as a service; [scripts/windows](../../scripts/windows/README.md) describes the install and the development scripts.
 
 The service logs to `%ProgramData%\burrow\burrow-guest.log`. Set the machine environment variable `BURROW_SH` to a POSIX shell to run `sh -c` commands under it instead of `cmd.exe`.
 

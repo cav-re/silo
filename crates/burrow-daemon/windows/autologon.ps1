@@ -1,8 +1,8 @@
 # Run once by SetupComplete.cmd, as SYSTEM, in an image built with
-# AUTOLOGON=1: Winlogon logs Administrator on at every boot. The password is
+# automatic logon: Winlogon logs Administrator on at every boot. The password is
 # the LSA secret DefaultPassword, never the registry value of that name,
-# which is plain text any authenticated user can read. build-media.sh puts
-# the image's Administrator password in place of the marker below.
+# which is plain text any authenticated user can read. The node puts the
+# image's Administrator password in place of the marker below.
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;

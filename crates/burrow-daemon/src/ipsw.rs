@@ -192,7 +192,7 @@ pub async fn fetch_latest(data_dir: &Path, progress: impl Fn(String)) -> Result<
 }
 
 /// Downloads `url` into `partial`, from where it left off.
-async fn download(
+pub(crate) async fn download(
     client: &reqwest::Client,
     url: &str,
     partial: &Path,
@@ -268,7 +268,7 @@ async fn download(
     Ok(())
 }
 
-fn gib(bytes: u64) -> f64 {
+pub(crate) fn gib(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
 }
 

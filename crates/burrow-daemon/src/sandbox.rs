@@ -26,6 +26,7 @@ use burrow_proto::api::v1::{LimitsOutcome, ResourceChange, ResourceOutcome};
 mod adopt;
 mod create;
 mod fork;
+mod install;
 mod leases;
 mod lifecycle;
 pub(crate) mod migrate_0_4;
@@ -39,6 +40,7 @@ mod settings;
 pub mod stats;
 pub(crate) mod storage;
 mod warm;
+pub(crate) use install::WindowsInstall;
 use net::{Ruled, Rules};
 pub use recreate::Replacement;
 

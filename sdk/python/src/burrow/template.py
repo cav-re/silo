@@ -84,23 +84,31 @@ def build_template(
     timeout: float = 30 * 60.0,
 ) -> BuiltTemplate:
     """Runs a build over `transport` and reports what the server published."""
-    if not (template._base or template._image or template._ipsw or template._disk):
+    if not (
+        template._base or template._image or template._ipsw or template._disk or template._windows
+    ):
         raise BurrowError(
-            "a template build needs a base: call from_template, from_image, from_ipsw or "
-            "from_disk",
+            "a template build needs a base: call from_template, from_image, from_ipsw, "
+            "from_disk or from_windows",
             "invalid_argument",
         )
     request = api_pb2.BuildTemplateRequest(
         name=name,
         # An OCI base takes the place of a template base; sending both
         # would leave the node to guess which was meant.
-        **{"from": "" if template._image or template._ipsw or template._disk else template._base},
+        **{
+            "from": ""
+            if template._image or template._ipsw or template._disk or template._windows
+            else template._base
+        },
         from_image=template._image,
         from_ipsw=template._ipsw,
         # An installed operating system's disk in the node's imports
         # directory, which that node imports.
         from_disk=template._disk,
         node_id=template._disk_node,
+        # Windows installed on the node from Microsoft's installer.
+        windows=template._windows,
         guest_os=template._disk_os,
         is_agent_installed=template._install_agent,
         is_tpm=template._tpm,
@@ -111,7 +119,8 @@ def build_template(
         ),
         steps=[api_pb2.BuildStep(run=step) for step in template._steps],
         # Zero is the node's default for the guest being built: 1 vCPU and
-        # 1024 MiB for Linux, the restore image's minimum for macOS.
+        # 1024 MiB for Linux, 4 vCPUs and 6144 MiB for a Windows install, the
+        # restore image's minimum for macOS.
         vcpus=vcpus,
         mem_mib=memory_mib,
         # "firecracker", "cloud-hypervisor" or "vz"; empty is the base's.
@@ -121,7 +130,8 @@ def build_template(
         # kernel for Firecracker, Cloud Hypervisor's own for Cloud Hypervisor).
         kernel=kernel,
         # The build's root disk in MiB, which is the image it makes; for
-        # `from_ipsw` the installed macOS disk.
+        # `from_ipsw` the installed macOS disk, and for `from_windows` the
+        # disk Windows is installed on, 32768 by default and at least.
         disk_mib=disk_mib,
         # Omitted means unrestricted, because a build that installs packages
         # needs the network by definition.
@@ -215,6 +225,7 @@ class TemplateBuilder:
         self._disk_node = ""
         self._disk_os = ""
         self._install_agent = False
+        self._windows: Optional[api_pb2.WindowsBuild] = None
         self._tpm = False
         self._display: Optional[Tuple[int, int]] = None
         self._steps: List[str] = []
@@ -222,12 +233,13 @@ class TemplateBuilder:
 
     def from_template(self, name: str) -> "TemplateBuilder":
         """Sets the burrow template to start from. A build needs a base: this,
-        `from_image`, `from_ipsw` or `from_disk`."""
+        `from_image`, `from_ipsw`, `from_disk` or `from_windows`."""
         self._base = name
         self._image = ""
         self._registry_secrets = []
         self._ipsw = ""
         self._disk = ""
+        self._windows = None
         return self
 
     def from_disk(
@@ -260,6 +272,59 @@ class TemplateBuilder:
         self._image = ""
         self._registry_secrets = []
         self._ipsw = ""
+        self._windows = None
+        return self
+
+    def from_windows(
+        self,
+        edition: str,
+        *,
+        iso_url: str = "",
+        iso_sha256: str = "",
+        iso_file: str = "",
+        node: str = "",
+        image: str = "",
+        product_key: str = "",
+        admin_password: str = "",
+        rdp: bool = False,
+        autologon: bool = False,
+        tpm: bool = False,
+        display: Optional[Tuple[int, int]] = None,
+    ) -> "TemplateBuilder":
+        """Installs Windows on a node from Microsoft's installer and keeps
+        the installed disk as a Cloud Hypervisor `disk` template.
+
+        `edition` is one of `"server-2022"`, `"server-2025"`,
+        `"win11-enterprise"`, `"win11-ltsc"`, `"win11-iot-ltsc"` and
+        `"win11-iot-ltsc-arm64"`; the node downloads Microsoft's evaluation
+        media for it. `iso_url` downloads another installer of the edition
+        over HTTPS instead, and `iso_file` takes one from the imports
+        directory of `node`; `iso_sha256` checks either, and lets the node
+        reuse a download. `image` picks the image in the installer by name,
+        `product_key` is passed to Setup, and `admin_password` is the
+        Administrator's, which the node generates and prints once when it is
+        empty. `rdp` turns Remote Desktop on, `autologon` logs Administrator
+        on at every boot, `tpm` gives each sandbox a TPM 2.0 and `display` a
+        display of that (width, height). The template takes no steps.
+        """
+        self._windows = api_pb2.WindowsBuild(
+            edition=edition,
+            iso_url=iso_url,
+            iso_sha256=iso_sha256,
+            iso_file=iso_file,
+            image=image,
+            product_key=product_key,
+            admin_password=admin_password,
+            is_rdp_enabled=rdp,
+            is_autologon=autologon,
+        )
+        self._disk_node = node
+        self._tpm = tpm
+        self._display = display
+        self._image = ""
+        self._registry_secrets = []
+        self._ipsw = ""
+        self._disk = ""
         return self
 
     def from_ipsw(self, source: str) -> "TemplateBuilder":
@@ -272,6 +337,7 @@ class TemplateBuilder:
         self._ipsw = source
         self._image = ""
         self._registry_secrets = []
+        self._windows = None
         return self
 
     def from_image(
@@ -292,6 +358,7 @@ class TemplateBuilder:
         self._image = reference
         self._registry_secrets = [registry_secret] if registry_secret else []
         self._ipsw = ""
+        self._windows = None
         return self
 
     def with_display(self, width: int, height: int) -> "TemplateBuilder":

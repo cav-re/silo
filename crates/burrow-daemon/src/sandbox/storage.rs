@@ -154,6 +154,7 @@ impl Storage {
         }
         crate::staged::Cache::new(&self.config.data_dir).prune();
         crate::template::sweep_pending(&self.config.data_dir).await;
+        crate::winbuild::sweep(&self.config.data_dir).await;
         let mut copies = 0;
         for workdir in workdirs {
             copies += crate::rootdisk::sweep_shrink_copies(workdir).await;

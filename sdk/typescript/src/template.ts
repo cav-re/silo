@@ -18,8 +18,8 @@ export interface BuildOptions extends CallOptions {
    */
   vcpus?: number;
   /**
-   * Memory given to the build sandbox, in MiB. Defaults to 1024 for Linux and
-   * the restore image's minimum for macOS.
+   * Memory given to the build sandbox, in MiB. Defaults to 1024 for Linux,
+   * 6144 for a Windows install and the restore image's minimum for macOS.
    */
   memoryMib?: number;
   /**
@@ -37,7 +37,9 @@ export interface BuildOptions extends CallOptions {
   /**
    * The build's root disk in MiB, which is the size of the image it makes:
    * the base image plus 1024 by default. For {@link TemplateBuilder.fromIpsw},
-   * the installed macOS disk: 65536 by default, and macOS needs 28672.
+   * the installed macOS disk: 65536 by default, and macOS needs 28672. For
+   * {@link TemplateBuilder.fromWindows}, the disk Windows is installed on:
+   * 32768 by default and at least.
    */
   diskMib?: number;
   /**
@@ -137,6 +139,19 @@ export function defaultBuildLogger(
   };
 }
 
+/** A Windows install, as {@link TemplateBuilder.fromWindows} describes it. */
+interface WindowsBuild {
+  edition: string;
+  isoUrl: string;
+  isoSha256: string;
+  isoFile: string;
+  image: string;
+  productKey: string;
+  adminPassword: string;
+  isRdpEnabled: boolean;
+  isAutologon: boolean;
+}
+
 /**
  * Describes a guest image as a base plus a list of steps.
  *
@@ -163,6 +178,7 @@ export class TemplateBuilder {
   private diskNode = "";
   private diskOs = "";
   private installAgent = false;
+  private windows: WindowsBuild | undefined;
   private tpm = false;
   private display: DisplayResolution | undefined;
   private readonly steps: BuildStep[] = [];
@@ -170,13 +186,15 @@ export class TemplateBuilder {
 
   /**
    * Sets the burrow template to start from. A build needs a base: this,
-   * {@link fromImage}, {@link fromIpsw} or {@link fromDisk}.
+   * {@link fromImage}, {@link fromIpsw}, {@link fromDisk} or
+   * {@link fromWindows}.
    */
   fromTemplate(name: string): this {
     this.base = name;
     this.image = "";
     this.ipsw = "";
     this.disk = "";
+    this.windows = undefined;
     this.registrySecrets = [];
     return this;
   }
@@ -210,6 +228,59 @@ export class TemplateBuilder {
     this.display = options.display;
     this.image = "";
     this.ipsw = "";
+    this.windows = undefined;
+    this.registrySecrets = [];
+    return this;
+  }
+
+  /**
+   * Installs Windows on a node from Microsoft's installer and keeps the
+   * installed disk as a Cloud Hypervisor `disk` template. `edition` is one of
+   * `"server-2022"`, `"server-2025"`, `"win11-enterprise"`, `"win11-ltsc"`,
+   * `"win11-iot-ltsc"` and `"win11-iot-ltsc-arm64"`; the node downloads
+   * Microsoft's evaluation media for it. `isoUrl` downloads another installer
+   * of the edition over HTTPS instead, and `isoFile` takes one from the
+   * imports directory of `node`; `isoSha256` checks either, and lets the node
+   * reuse a download. `image` picks the image in the installer by name,
+   * `productKey` is passed to Setup, and `adminPassword` is the
+   * Administrator's, which the node generates and prints once when it is
+   * empty. `rdp` turns Remote Desktop on, `autologon` logs Administrator on at
+   * every boot, `tpm` gives each sandbox a TPM 2.0 and `display` a display of
+   * that resolution. The template takes no steps.
+   */
+  fromWindows(
+    edition: string,
+    options: {
+      isoUrl?: string;
+      isoSha256?: string;
+      isoFile?: string;
+      node?: string;
+      image?: string;
+      productKey?: string;
+      adminPassword?: string;
+      rdp?: boolean;
+      autologon?: boolean;
+      tpm?: boolean;
+      display?: DisplayResolution;
+    } = {},
+  ): this {
+    this.windows = {
+      edition,
+      isoUrl: options.isoUrl ?? "",
+      isoSha256: options.isoSha256 ?? "",
+      isoFile: options.isoFile ?? "",
+      image: options.image ?? "",
+      productKey: options.productKey ?? "",
+      adminPassword: options.adminPassword ?? "",
+      isRdpEnabled: options.rdp ?? false,
+      isAutologon: options.autologon ?? false,
+    };
+    this.diskNode = options.node ?? "";
+    this.tpm = options.tpm ?? false;
+    this.display = options.display;
+    this.image = "";
+    this.ipsw = "";
+    this.disk = "";
     this.registrySecrets = [];
     return this;
   }
@@ -223,6 +294,7 @@ export class TemplateBuilder {
   fromIpsw(source: string): this {
     this.ipsw = source;
     this.image = "";
+    this.windows = undefined;
     this.registrySecrets = [];
     return this;
   }
@@ -243,6 +315,7 @@ export class TemplateBuilder {
   fromImage(reference: string, options: { registrySecret?: string } = {}): this {
     this.image = reference;
     this.ipsw = "";
+    this.windows = undefined;
     this.registrySecrets = options.registrySecret ? [options.registrySecret] : [];
     return this;
   }
@@ -313,9 +386,10 @@ export class TemplateBuilder {
 
   /** @internal The `BuildTemplateRequest` this builder describes. */
   toRequest(name: string, options: BuildOptions) {
-    if (!this.base && !this.image && !this.ipsw && !this.disk) {
+    if (!this.base && !this.image && !this.ipsw && !this.disk && !this.windows) {
       throw new BurrowError(
-        "a template build needs a base: call fromTemplate, fromImage, fromIpsw or fromDisk",
+        "a template build needs a base: call fromTemplate, fromImage, fromIpsw, fromDisk or " +
+          "fromWindows",
         "invalid_argument",
       );
     }
@@ -323,11 +397,12 @@ export class TemplateBuilder {
       name,
       // An OCI base takes the place of a template base; sending both would
       // leave the node to guess which was meant.
-      from: this.image || this.ipsw || this.disk ? "" : this.base,
+      from: this.image || this.ipsw || this.disk || this.windows ? "" : this.base,
       fromImage: this.image,
       fromIpsw: this.ipsw,
       fromDisk: this.disk,
       nodeId: this.diskNode,
+      windows: this.windows,
       guestOs: this.diskOs,
       isAgentInstalled: this.installAgent,
       isTpm: this.tpm,

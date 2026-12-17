@@ -6,6 +6,31 @@ durable state and moves, passwords, Remote Desktop, activation and a
 per-sandbox TPM all work through `burrow`. Windows on arm64 does not boot on
 the Mac harness; see the last section.
 
+## Building a template
+
+The node builds a Windows template itself, in one request:
+
+```sh
+burrow templates build win2022 --windows server-2022 --rdp
+burrow templates build win11 --windows win11-iot-ltsc --tpm --autologon --display 1920x1080
+burrow templates build win11 --windows win11-enterprise --iso https://.../file.iso \
+  --iso-sha256 <hex> --product-key XXXXX-XXXXX-XXXXX-XXXXX-XXXXX
+```
+
+`crates/burrow-daemon/src/winbuild` downloads the edition's evaluation ISO
+(the table and its checksums are `burrow_common::windows`) and virtio-win,
+keeping both under `<data-dir>/windows/iso/<sha256>.iso`; builds the media
+below, with `7z` and `wimlib-imagex` for the ISOs and WIMs and `mkfs.fat`
+and `mcopy` for the FAT32 disk; installs under Cloud Hypervisor with the
+install disk as a second drive and no NIC; waits for the agent
+`SetupComplete.cmd` installs, checks its health, runs `shutdown /s`; and
+publishes the disk as a `disk` build with `guest_os` `windows`. The
+unattend files are `crates/burrow-daemon/windows`.
+
+The scripts here are the development path: building media by hand, from a
+UUP set (`fetch-uup.sh`) as well as an ISO, and running the VM under Cloud
+Hypervisor without `burrow`.
+
 ## Results on x86_64
 
 Media: Windows Server 2022 Standard Evaluation (Desktop Experience), build
@@ -16,8 +41,7 @@ is activated.
   34 s. The unattended install at 4 vCPU / 6 GiB reaches SetupComplete in
   about 9 minutes and uses 9.0 GB of a 64 GiB sparse disk. SetupComplete
   installs virtio-win's 2k22 amd64 drivers (all but smbus, refused for its
-  certificate), opens ICMP, sets the static IP and installs the agent
-  service.
+  certificate), opens ICMP and installs the agent service.
 - **Boot**: serial shows edk2, bootmgr and the SAC console. The agent answers
   on vsock 12 s after CH starts, and a cold handshake takes 2.6 s, most of it
   configuring the NIC. With `RDP=1`, RDP (NLA) logs in. `VirtIO Socket Driver`
@@ -41,7 +65,7 @@ is activated.
 ## Windows 11
 
 Windows 11 IoT Enterprise LTSC 2024 (build 26100), from its evaluation ISO
-(`fetch-iso.sh win11`, fwlink 2270353), installs and runs as a template with
+(fwlink 2270353, edition `win11-iot-ltsc`), installs and runs as a template with
 `"tpm": true`. Cloud Hypervisor's documentation lists the same edition. Its
 requirements are UEFI (`CLOUDHV.fd`), a TPM 2.0, 2 vCPUs and a disk of about
 64 GiB; `run-vm.sh` defaults to all of them, and attaches swtpm unless
@@ -50,7 +74,8 @@ requirements are UEFI (`CLOUDHV.fd`), a TPM 2.0, 2 vCPUs and a disk of about
 since `CLOUDHV.fd` has no Secure Boot.
 
 ```sh
-sh fetch-iso.sh win11 ~/win/win11-iot-ltsc-eval.iso
+curl -fL -o ~/win/win11-iot-ltsc-eval.iso \
+  'https://go.microsoft.com/fwlink/?linkid=2270353&clcid=0x409&culture=en-us&country=us'
 VIRTIO_OS=w11 VIRTIO_ARCH=amd64 sh fetch-virtio.sh ~/win
 APPLY=1 ARCH=amd64 IMAGE="IoT Enterprise LTSC" PRODUCT_KEY= ADMIN_PASSWORD=... \
   sh build-media.sh ~/win/win11-iot-ltsc-eval.iso ~/win/virtio-amd64 \
@@ -64,7 +89,8 @@ DIR=/var/lib/burrow/win11-build VCPUS=4 MEMORY_MIB=6144 sh run-vm.sh install
   subsystem ID (`SUBSYS_11001AF4`), and Cloud Hypervisor's virtio-blk has
   `SUBSYS_10421AF4`, which matches only the INF's compatible ID. Loading
   the driver with `drvload` or `pnputil` in WinPE does not change Setup's
-  answer, and WinPE's Setup has no `/installdrivers`. So `APPLY=1` has
+  answer, and WinPE's Setup has no `/installdrivers`. So `APPLY=1`, and
+  the node for every Windows 11 edition, has
   `pe.cmd` do Setup's work itself: partition disk 0 as the unattend does,
   `dism /Apply-Image`, `dism /Add-Driver`, `bcdboot`, and the unattend in
   `Windows\Panther` with the `$OEM$` files in place for the specialize and
@@ -79,9 +105,10 @@ DIR=/var/lib/burrow/win11-build VCPUS=4 MEMORY_MIB=6144 sh run-vm.sh install
 
 ## Credentials and identity
 
-- The repo holds no password. `build-media.sh` sets the built-in
-  Administrator's from `ADMIN_PASSWORD`, or makes a random one and prints it
-  once, and every sandbox of the template starts with it.
+- The repo holds no password. The build sets the built-in
+  Administrator's from `--admin-password` (`ADMIN_PASSWORD` for
+  `build-media.sh`), or makes a random one and prints it once, and every
+  sandbox of the template starts with it.
 - `burrow passwd <sandbox> [--user NAME] [--create] [--stdin]` sets a local
   account's password through the agent (`NetUserSetInfo`), Administrator
   when no user is named, and enables the account if it was disabled. Without
@@ -94,7 +121,7 @@ DIR=/var/lib/burrow/win11-build VCPUS=4 MEMORY_MIB=6144 sh run-vm.sh install
   which NLA accepts. The port is the
   guest's 3389; publish it with `burrow expose` or reach it over a private
   network.
-- Automatic logon: `AUTOLOGON=1` builds an image whose Winlogon logs
+- Automatic logon: `--autologon` (`AUTOLOGON=1`) builds an image whose Winlogon logs
   Administrator on at every boot (`AutoAdminLogon` 1, `DefaultUserName`),
   with the image's Administrator password kept as the LSA secret
   `DefaultPassword` by `autologon.ps1`, which `SetupComplete.cmd` runs once
@@ -253,11 +280,12 @@ finds no Physical Presence Interface: the PPI methods of `Win32_Tpm` and
 adds no measured-boot log of its own. A `_DSM` in Cloud Hypervisor's TPM
 device, and a firmware build with the Tcg2 stack, would be needed.
 
-## Making a template
+## Importing a disk installed by hand
 
-A Windows template is a build imported from the installed disk. Put
-`win.raw` in the node's imports directory, `<data-dir>/imports`, and import
-it there; the build is distributed to other nodes as any other is:
+`burrow templates build --windows` imports the disk it installs itself. A
+disk installed with these scripts is imported the same way: put `win.raw`
+in the node's imports directory, `<data-dir>/imports`, and import it there;
+the build is distributed to other nodes as any other is:
 
 ```sh
 mv win.raw /var/lib/burrow/imports/win2022.raw
@@ -275,7 +303,8 @@ asked. The disk is left in place. The API is `BuildTemplateRequest` with
 `from_disk(disk, node, tpm=...)` and `fromDisk(disk, node, { tpm })`.
 
 Every sandbox's root disk is charged at its full size against the node's disk
-cap, so the 64 GiB install disk was shrunk to 24 GiB (NTFS shrunk inside, the
+cap. `--windows` installs on 32 GiB unless `--disk-mib` says otherwise; the
+64 GiB disk installed by hand was shrunk to 24 GiB (NTFS shrunk inside, the
 GPT rewritten with the same partition GUIDs, which the BCD names). It boots,
 and also boots grown. Warm snapshots are charged by what they add: their
 memory and the blocks of their disk not shared with the image.
@@ -345,11 +374,9 @@ raise these.
 
 | File | What |
 | --- | --- |
-| `fetch-iso.sh` | x86_64 evaluation ISO: Server 2022 or Windows 11 IoT Enterprise LTSC 2024 |
 | `fetch-uup.sh` | UUP set from Microsoft's CDN (Windows 11 arm64) |
 | `fetch-virtio.sh` | virtio-win drivers for `VIRTIO_OS` (w11, 2k22, ...) and `VIRTIO_ARCH` (ARM64, amd64); macOS or Linux |
-| `build-media.sh` | installer disk from an ISO or UUP set; `ARCH`, `IMAGE`, `PRODUCT_KEY`, `ADMIN_PASSWORD`, `RDP`, `AUTOLOGON`, `APPLY` |
-| `autounattend.xml`, `pe.cmd`, `winpeshl.ini`, `SetupComplete.cmd`, `autologon.ps1` | unattended install |
+| `build-media.sh` | installer disk from an ISO or UUP set, with the unattend files in `crates/burrow-daemon/windows`; `ARCH`, `IMAGE`, `PRODUCT_KEY`, `ADMIN_PASSWORD`, `RDP`, `AUTOLOGON`, `APPLY` |
 | `run-vm.sh`, `stop-vm.sh` | install/run/restore by hand under CH; `CH`, `FW`, `TPM`, `TPM_DIR`, `VCPUS`, `MEMORY_MIB`, `DISK_MIB` |
 | `restore-test.sh` | snapshot once, restore twice, time it and check clock, RNG and network |
 | `burrow-test.sh` | through `burrow`: warm create, exec, fork, stop/start, snapshot and create from it, timed |

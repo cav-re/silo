@@ -25,6 +25,39 @@ test("a disk import names the disk, its node, its OS and the TPM", () => {
   );
 });
 
+test("a Windows build names the edition and its options", () => {
+  const request = new TemplateBuilder()
+    .fromTemplate("base")
+    .fromWindows("win11-iot-ltsc", {
+      isoUrl: "https://example.com/win11.iso",
+      isoSha256: "ab".repeat(32),
+      productKey: "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
+      rdp: true,
+      autologon: true,
+      tpm: true,
+      display: { width: 1920, height: 1080 },
+    })
+    .toRequest("win11", { diskMib: 65536 });
+  assert.equal(request.from, "");
+  assert.equal(request.nodeId, "");
+  assert.deepEqual(
+    [request.windows.edition, request.windows.isoUrl, request.windows.productKey],
+    ["win11-iot-ltsc", "https://example.com/win11.iso", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE"],
+  );
+  assert.deepEqual([request.windows.isRdpEnabled, request.windows.isAutologon], [true, true]);
+  assert.deepEqual([request.isTpm, request.diskMib], [true, 65536]);
+  assert.deepEqual(request.display, { width: 1920, height: 1080 });
+
+  const fromFile = new TemplateBuilder()
+    .fromWindows("server-2022", { isoFile: "server.iso", node: "node_a" })
+    .toRequest("win2022", {});
+  assert.deepEqual([fromFile.windows.isoFile, fromFile.nodeId], ["server.iso", "node_a"]);
+  assert.equal(
+    new TemplateBuilder().fromWindows("server-2022").fromImage("alpine").toRequest("t", {}).windows,
+    undefined,
+  );
+});
+
 test("a Linux disk import can install the agent, and a listing names the kind", () => {
   const request = new TemplateBuilder()
     .fromDisk("noble.raw", "node_a", { guestOs: "linux", installAgent: true })

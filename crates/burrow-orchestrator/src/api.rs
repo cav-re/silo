@@ -4516,7 +4516,17 @@ impl Burrow for ApiService {
         let is_on_base = req.from_image.is_empty()
             && req.kits.is_empty()
             && req.from_ipsw.is_empty()
-            && req.from_disk.is_empty();
+            && req.from_disk.is_empty()
+            && req.windows.is_none();
+        if let Some(windows) = &req.windows
+            && burrow_common::windows::edition(&windows.edition).is_none()
+        {
+            return Err(Status::invalid_argument(format!(
+                "{:?} is not a Windows edition; the editions are {}",
+                windows.edition,
+                burrow_common::windows::names()
+            )));
+        }
         if is_on_base {
             let from = match req.from.is_empty() {
                 true => "default",
@@ -4531,9 +4541,23 @@ impl Burrow for ApiService {
             hypervisor => hypervisor,
         };
         self.require_lessee_for(&runs_under, &req.lessee)?;
-        let node_id = match (req.from_disk.is_empty(), req.node_id.is_empty()) {
-            // The disk is on one node, which imports it.
-            (false, false) if burrow_common::build::validate_name(&req.from_disk).is_ok() => {
+        let iso_file = req
+            .windows
+            .as_ref()
+            .map_or("", |windows| windows.iso_file.as_str());
+        let held = match (req.from_disk.as_str(), iso_file) {
+            ("", "") => None,
+            (disk, "") => Some(("from_disk", disk)),
+            ("", iso) => Some(("windows.iso_file", iso)),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "from_disk and windows.iso_file are two builds; give one",
+                ));
+            }
+        };
+        let node_id = match (held, req.node_id.is_empty()) {
+            // The file is on one node, which builds from it.
+            (Some((_, file)), false) if burrow_common::build::validate_name(file).is_ok() => {
                 let labels = self.0.nodes.labels(&req.node_id);
                 if let Some((key, value)) = req
                     .node_labels
@@ -4547,28 +4571,28 @@ impl Burrow for ApiService {
                 }
                 req.node_id.clone()
             }
-            (false, false) => {
+            (Some((field, file)), false) => {
                 return Err(Status::invalid_argument(format!(
-                    "from_disk {:?} names a file in the node's imports directory, not a path",
-                    req.from_disk
+                    "{field} {file:?} names a file in the node's imports directory, not a path"
                 )));
             }
-            (false, true) => {
+            (Some((field, _)), true) => {
+                return Err(Status::invalid_argument(format!(
+                    "a build from {field} names the node holding the file in node_id"
+                )));
+            }
+            (None, false) => {
                 return Err(Status::invalid_argument(
-                    "a disk import names the node holding the disk in node_id",
+                    "node_id is taken only with from_disk or windows.iso_file; other builds \
+                     are placed",
                 ));
             }
-            (true, false) => {
-                return Err(Status::invalid_argument(
-                    "node_id is taken only with from_disk; other builds are placed",
-                ));
-            }
-            (true, true) if !req.guest_os.is_empty() || req.is_agent_installed => {
+            (None, true) if !req.guest_os.is_empty() || req.is_agent_installed => {
                 return Err(Status::invalid_argument(
                     "guest_os and is_agent_installed are taken only with from_disk",
                 ));
             }
-            (true, true) => self
+            (None, true) => self
                 .0
                 .nodes
                 .place_for(&build_placement(&req))
@@ -5221,10 +5245,11 @@ impl Burrow for ApiService {
 fn build_placement(req: &api::BuildTemplateRequest) -> crate::registry::Placement {
     let hypervisor = match (req.hypervisor.as_str(), req.from_ipsw.is_empty()) {
         ("", false) => Hypervisor::Vz.as_str(),
+        ("", true) if req.windows.is_some() => Hypervisor::CloudHypervisor.as_str(),
         (hypervisor, _) => hypervisor,
     };
     let is_on_base = req.from_image.is_empty() && req.kits.is_empty() && req.from_ipsw.is_empty();
-    crate::registry::Placement {
+    let placement = crate::registry::Placement {
         template: match is_on_base {
             true => req.from.clone(),
             false => String::new(),
@@ -5236,6 +5261,27 @@ fn build_placement(req: &api::BuildTemplateRequest) -> crate::registry::Placemen
         lessee: req.lessee.clone(),
         node_labels: req.node_labels.clone(),
         ..Default::default()
+    };
+    // A Windows install runs on a node of its edition's architecture, as a
+    // VM of the shape it asks for, on a disk it fills.
+    match req
+        .windows
+        .as_ref()
+        .and_then(|windows| burrow_common::windows::edition(&windows.edition))
+    {
+        Some(edition) => {
+            use burrow_common::windows::{DEFAULT_DISK_MIB, DEFAULT_MEM_MIB, DEFAULT_VCPUS};
+            let or = |value: u32, default: u32| if value == 0 { default } else { value };
+            crate::registry::Placement {
+                arch: edition.arch.node_arch().to_string(),
+                vcpus: or(req.vcpus, DEFAULT_VCPUS),
+                mem_mib: u64::from(or(req.mem_mib, DEFAULT_MEM_MIB)),
+                disk_bytes: u64::from(or(req.disk_mib, DEFAULT_DISK_MIB))
+                    * burrow_common::disk::MIB,
+                ..placement
+            }
+        }
+        None => placement,
     }
 }
 
@@ -5894,6 +5940,57 @@ pub(crate) mod tests {
         );
         assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
         assert!(refused.message().contains("vz"), "{}", refused.message());
+    }
+
+    /// A Windows install goes to a node of its edition's architecture that
+    /// offers Cloud Hypervisor, charged for the VM it runs.
+    #[tokio::test]
+    async fn a_windows_build_is_placed_on_its_architecture_under_cloud_hypervisor() {
+        let windows = |edition: &str| api::BuildTemplateRequest {
+            name: "win".into(),
+            windows: Some(api::WindowsBuild {
+                edition: edition.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let want = build_placement(&windows("server-2022"));
+        assert_eq!(want.hypervisor, "cloud-hypervisor");
+        assert_eq!(want.arch, "x86_64");
+        assert_eq!(want.kernel, None);
+        assert_eq!((want.vcpus, want.mem_mib), (4, 6144));
+        assert_eq!(want.disk_bytes, 32768 << 20);
+        assert_eq!(
+            build_placement(&windows("win11-iot-ltsc-arm64")).arch,
+            "aarch64"
+        );
+
+        let api = replica(crate::sandboxes::SandboxRegistry::in_memory().await);
+        for (id, arch, hypervisors) in [
+            ("fc", "x86_64", vec!["firecracker"]),
+            ("arm", "aarch64", vec!["cloud-hypervisor"]),
+            ("x86", "x86_64", vec!["firecracker", "cloud-hypervisor"]),
+        ] {
+            let info = burrow_proto::common::v1::NodeInfo {
+                id: id.into(),
+                address: format!("{id}:7071"),
+                arch: arch.into(),
+                hypervisors: hypervisors.into_iter().map(String::from).collect(),
+                ..Default::default()
+            };
+            api.0
+                .nodes
+                .register(info, String::new(), String::new(), None)
+                .unwrap();
+        }
+        // The nodes report no capacity, which is not what is placed here.
+        let unsized_want = crate::registry::Placement {
+            vcpus: 0,
+            mem_mib: 0,
+            disk_bytes: 0,
+            ..want
+        };
+        assert_eq!(api.0.nodes.place_for(&unsized_want).unwrap(), "x86");
     }
 
     /// A fleet of nodes, each under the inspection root named beside it.

@@ -2,7 +2,9 @@
 # Builds the installer disk for an unattended Windows install under Cloud
 # Hypervisor, from a Microsoft ISO (an evaluation ISO's direct link) or a UUP
 # set (fetch-uup.sh), and virtio-win's drivers for the same arch
-# (fetch-virtio.sh).
+# (fetch-virtio.sh). For development: a node builds the same disk itself for
+# `burrow templates build --windows`, from the files in
+# crates/burrow-daemon/windows that this script uses too.
 #
 # Cloud Hypervisor has no CD-ROM, AHCI or NVMe, only virtio-blk, so the media
 # is a USB-stick style disk: MBR, one FAT32 partition, \EFI\BOOT\BOOT*.EFI,
@@ -30,7 +32,7 @@ img=$4
 arch=${ARCH:-arm64}
 image=${IMAGE:-Windows 11}
 key=${PRODUCT_KEY-VK7JG-NPHTM-C97JM-9MPGT-3V66T}
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(cd "$(dirname "$0")/../../crates/burrow-daemon/windows" && pwd)
 work=$(dirname "$img")/media-work
 rm -rf "$work"
 mkdir -p "$work/iso" "$work/pe"
@@ -111,7 +113,7 @@ if not password:
     print(f"Administrator password ({kept}): {password}", file=sys.stderr)
 rdp = os.environ["RDP"] == "1"
 text = open(sys.argv[1]).read()
-text = text.replace('processorArchitecture="arm64"', f'processorArchitecture="{os.environ["ARCH"]}"')
+text = text.replace("@ARCH@", os.environ["ARCH"])
 text = text.replace("@ADMIN_PASSWORD@", escape(password))
 text = text.replace("@RDP_DENY@", str(not rdp).lower()).replace("@RDP@", str(rdp).lower())
 key = os.environ["KEY"]

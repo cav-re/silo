@@ -63,6 +63,7 @@ mod volume;
 mod vtenc;
 mod warm;
 mod webrtc;
+mod winbuild;
 
 use clap::{Parser, Subcommand};
 

@@ -80,5 +80,8 @@ objc2-core-video = { version = "0.3", default-features = false, features = ["std
 objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "VTBase", "VTCompressionSession", "VTCompressionProperties", "VTErrors", "VTSession", "objc2-core-media", "objc2-core-video"] }
 
 [dev-dependencies]
+# Reads back the FAT32 install disk a Windows build writes. MIT.
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
+fscommon = "0.1.1"
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }

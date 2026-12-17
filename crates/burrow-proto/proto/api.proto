@@ -659,7 +659,7 @@ message BuildTemplateRequest {
   string name = 1;
   // Template to start from: `name`, `name:tag`, `name@sha256:<hex>` or
   // `sha256:<hex>`, resolved to one build before the build starts. Required unless
-  // `from_image`, `kits`, `from_ipsw` or `from_disk` takes its place: burrow has no
+  // `from_image`, `kits`, `from_ipsw`, `from_disk` or `windows` takes its place: burrow has no
   // built-in image to fall back on, and choosing one would boot something the
   // caller did not ask for.
   string from = 2;
@@ -712,14 +712,14 @@ message BuildTemplateRequest {
   // place of `from`, `from_image`, `kits` and `from_ipsw`; `steps` must be
   // empty, and `guest_os` names its OS.
   string from_disk = 14;
-  // The node holding `from_disk`, which imports it. Required with it, and
-  // only taken with it.
+  // The node holding `from_disk` or `windows.iso_file`, which builds it.
+  // Required with either, and only taken with them.
   string node_id = 15;
-  // Each sandbox of a `from_disk` build gets a TPM 2.0 of its own, as
+  // Each sandbox of a `from_disk` or `windows` build gets a TPM 2.0 of its own, as
   // Windows 11 expects. Recorded with the build.
   bool is_tpm = 16;
   // Each sandbox of the build gets a display of this resolution, with a
-  // keyboard and a tablet: a Windows `from_disk` import, a Linux build,
+  // keyboard and a tablet: a Windows build or `from_disk` import, a Linux build,
   // whose kernel then needs virtio-gpu and virtio-input, or a macOS build.
   // Unset builds a headless template, or one with its base's display.
   // Recorded with the build.
@@ -756,6 +756,48 @@ message BuildTemplateRequest {
   // it is published. The image's cloud-init is disabled, and a restore hook
   // gives each sandbox SSH host keys of its own.
   bool is_agent_installed = 23;
+  // Installs Windows on the node from Microsoft's installer and imports the
+  // installed disk as a Cloud Hypervisor `disk` template, as `from_disk`
+  // does. Takes the place of `from`, `from_image`, `kits`, `from_ipsw` and
+  // `from_disk`; `steps` must be empty. `vcpus`, `mem_mib` and `disk_mib`
+  // shape the install, `is_tpm` and `display` are recorded with the build as
+  // for a disk import, and `node_id` is taken only with `iso_file`.
+  WindowsBuild windows = 24;
+}
+
+// A Windows install. The node downloads the installer, builds an unattended
+// install disk from it with the virtio drivers and the agent, installs
+// Windows in a build VM, and shuts it down once the agent answers.
+message WindowsBuild {
+  // The edition to install, from the node's table of Microsoft's evaluation
+  // media: "server-2022", "server-2025", "win11-enterprise", "win11-ltsc",
+  // "win11-iot-ltsc" or "win11-iot-ltsc-arm64". It also decides the
+  // architecture, the drivers and how the image is applied, so it is
+  // required when the installer comes from `iso_url` or `iso_file`.
+  string edition = 1;
+  // An installer ISO to download over HTTPS in place of the edition's
+  // evaluation media.
+  string iso_url = 2;
+  // The SHA-256 of `iso_url` or `iso_file`, as hex. A download is verified
+  // against it, kept by it and reused by later builds naming it.
+  string iso_sha256 = 3;
+  // An installer ISO in the `imports` directory of `node_id`, by file name.
+  string iso_file = 4;
+  // The image in the installer's install.wim to install: its exact name, or
+  // the first whose name contains this. Empty is the edition's.
+  string image = 5;
+  // A product key for the installer, as XXXXX-XXXXX-XXXXX-XXXXX-XXXXX.
+  // Evaluation media takes none.
+  string product_key = 6;
+  // The built-in Administrator's password, which every sandbox of the
+  // template starts with. Empty has the node generate one and print it once
+  // in the build's output.
+  string admin_password = 7;
+  // Turn Remote Desktop on and open its firewall rule in the image.
+  bool is_rdp_enabled = 8;
+  // Log Administrator on at every boot, with the password kept as an LSA
+  // secret. Warm snapshots of the template are then taken at the desktop.
+  bool is_autologon = 9;
 }
 
 message BuildDone {

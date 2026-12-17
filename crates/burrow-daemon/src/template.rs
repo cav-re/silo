@@ -542,7 +542,7 @@ where
 ///
 /// Refused when this node cannot run it: a template is built by booting it,
 /// and one this node could not boot is one nothing here could use.
-fn chosen_hypervisor(
+pub(crate) fn chosen_hypervisor(
     manager: &SandboxManager,
     requested: &str,
     inherited: &str,
@@ -603,13 +603,14 @@ impl Built {
 
 /// Importing an installed operating system's disk as a `disk` build.
 ///
-/// A Windows disk is one `scripts/windows` installed: a GPT disk with the
-/// system partition last and the agent installed as a service. A Linux disk
-/// is a UEFI GPT image, such as a distribution's cloud image, whose agent
-/// runs as a systemd service, installed by the import where asked. The node
-/// takes the disk from its `imports` directory, never from an arbitrary
-/// path, clones it as the build's image (a reflink where the filesystem has
-/// them) and records the image config every sandbox of the build boots with.
+/// A Windows disk is one installed as [`crate::winbuild`] installs it: a GPT
+/// disk with the system partition last and the agent installed as a service.
+/// A Linux disk is a UEFI GPT image, such as a distribution's cloud image,
+/// whose agent runs as a systemd service, installed by the import where
+/// asked. The node takes the disk from its `imports` directory, never from an
+/// arbitrary path, clones it as the build's image (a reflink where the
+/// filesystem has them) and records the image config every sandbox of the
+/// build boots with.
 /// The disk is left where it was.
 pub mod from_disk {
     use std::path::Path;
@@ -664,6 +665,18 @@ pub mod from_disk {
                 "only a Linux disk import installs the agent; a Windows disk has it installed",
             ));
         }
+        environment(guest_os, cmd, request, hypervisor)
+    }
+
+    /// The image config a disk of `guest_os` records, booting `cmd`, with the
+    /// TPM, display and CPU `request` asks for, refused where `hypervisor`
+    /// cannot run it.
+    pub(crate) fn environment(
+        guest_os: burrow_vmm::Guest,
+        cmd: &str,
+        request: &api::BuildTemplateRequest,
+        hypervisor: &str,
+    ) -> Result<crate::oci::ImageEnvironment, Status> {
         let environment = crate::oci::ImageEnvironment {
             cmd: vec![cmd.into()],
             hypervisor: hypervisor.to_string(),
@@ -990,6 +1003,9 @@ pub async fn build(
     // A macOS template is a whole installed machine, not a rootfs, and is
     // neither captured nor warmed like one.
     let built = match crate::macnode::plan(&data_dir, &request).await {
+        Ok(None) if request.windows.is_some() => {
+            crate::winbuild::build(&manager, &data_dir, &request, &tx).await
+        }
         Ok(None) if !request.from_disk.is_empty() => {
             from_disk::import(&manager, &data_dir, &request, &guest_binary, &tx).await
         }

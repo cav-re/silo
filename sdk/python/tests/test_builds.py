@@ -74,6 +74,50 @@ def test_a_disk_import_asks_for_a_display_and_a_sandbox_reports_it():
     assert _to_sandbox_info(common_pb2.Sandbox(id="s")).display is None
 
 
+def test_a_windows_build_names_the_edition_and_its_options():
+    recorder = Recorder()
+    build_template(
+        recorder,
+        TemplateBuilder()
+        .from_template("base")
+        .from_windows(
+            "win11-iot-ltsc",
+            iso_url="https://example.com/win11.iso",
+            iso_sha256="ab" * 32,
+            product_key="AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
+            rdp=True,
+            autologon=True,
+            tpm=True,
+            display=(1920, 1080),
+        ),
+        "win11",
+        disk_mib=65536,
+    )
+    request = recorder.requests[0]
+    assert request.windows.edition == "win11-iot-ltsc"
+    assert request.windows.iso_url == "https://example.com/win11.iso"
+    assert request.windows.product_key == "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE"
+    assert (request.windows.is_rdp_enabled, request.windows.is_autologon) == (True, True)
+    assert (request.is_tpm, request.disk_mib) == (True, 65536)
+    assert (request.display.width, request.display.height) == (1920, 1080)
+    assert getattr(request, "from") == ""
+    assert request.node_id == ""
+
+    from_file = Recorder()
+    build_template(
+        from_file,
+        TemplateBuilder().from_windows("server-2022", iso_file="server.iso", node="node_a"),
+        "win2022",
+    )
+    assert (from_file.requests[0].windows.iso_file, from_file.requests[0].node_id) == (
+        "server.iso",
+        "node_a",
+    )
+    plain = Recorder()
+    build_template(plain, TemplateBuilder().from_windows("server-2022").from_image("alpine"), "t")
+    assert not plain.requests[0].HasField("windows")
+
+
 def test_a_listing_names_the_tag_and_the_build_it_resolves_to():
     info = to_template_info(api_pb2.TemplateInfo(name="t", tag="v1", digest=DIGEST, status="ready"))
     assert (info.tag, info.digest, info.status) == ("v1", DIGEST, "ready")
