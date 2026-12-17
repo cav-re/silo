@@ -3,7 +3,7 @@
   "version": "0.2.1",
   "description": "TypeScript client for Cav Silo, zero-trust fast microVM sandboxes for untrusted code on your own hardware",
   "license": "MIT",
-  "author": "Pixec Technologies <oss+burrow@pixec.net>",
+  "author": "Pixec Technologies <oss@cav.re>",
   "homepage": "https://cav.re/introduction/",
   "repository": {
     "type": "git",

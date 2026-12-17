@@ -75,7 +75,7 @@ The first time you open a pull request, a bot will ask you to sign the [Contribu
 I have read the CLA Document and I hereby sign the CLA.
 ```
 
-If the check doesn't update, comment `recheck`. If your employer owns the code you write, they need to sign too. Ask them to email oss+burrow@pixec.net.
+If the check doesn't update, comment `recheck`. If your employer owns the code you write, they need to sign too. Ask them to email oss@cav.re.
 
 You keep the copyright in your work. The CLA gives Pixec Technologies permission to use and share it, including under licenses other than the AGPL-3.0.
 

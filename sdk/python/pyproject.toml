@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-authors = [{ name = "Pixec Technologies", email = "oss+burrow@pixec.net" }]
+authors = [{ name = "Pixec Technologies", email = "oss@cav.re" }]
 keywords = ["sandbox", "microvm", "firecracker", "cloud-hypervisor", "agents"]
 classifiers = [
   "Development Status :: 4 - Beta",

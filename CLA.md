@@ -54,4 +54,4 @@ You'll tell Pixec about any facts or circumstances You become aware of that woul
 
 ## How to accept
 
-Comment on your pull request when the CLA check asks you to, as [CONTRIBUTING.md](CONTRIBUTING.md) describes. If you're contributing as part of your job and your employer owns what you write, your employer needs to accept this agreement too. Ask them to email oss+burrow@pixec.net and we'll send it for signing.
+Comment on your pull request when the CLA check asks you to, as [CONTRIBUTING.md](CONTRIBUTING.md) describes. If you're contributing as part of your job and your employer owns what you write, your employer needs to accept this agreement too. Ask them to email oss@cav.re and we'll send it for signing.
