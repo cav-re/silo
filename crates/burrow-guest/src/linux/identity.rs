@@ -8,8 +8,8 @@
 //! hooks. A resume of the same sandbox keeps the identity it had.
 //!
 //! Without restore hooks the handshake does not wait for systemd: it
-//! re-executes in the background, and what talks to it waits for that
-//! through [`settled`].
+//! re-executes in the background, and a client of systemd that reaches it
+//! then fails, so every exec waits for that through [`reexecuted`].
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -33,39 +33,6 @@ const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(10);
 const REEXEC_POLL: Duration = Duration::from_millis(10);
-/// Programs that talk to systemd, or start and stop services through it, and
-/// so fail while it re-executes: its clients, the init script and package
-/// manager front ends whose maintainer scripts call them, and the power
-/// commands that are links to `systemctl`.
-const SYSTEMD_CLIENTS: [&str; 26] = [
-    "systemctl",
-    "systemd-run",
-    "systemd-analyze",
-    "loginctl",
-    "hostnamectl",
-    "timedatectl",
-    "localectl",
-    "machinectl",
-    "busctl",
-    "service",
-    "invoke-rc.d",
-    "update-rc.d",
-    "deb-systemd-invoke",
-    "deb-systemd-helper",
-    "apt",
-    "apt-get",
-    "dpkg",
-    "dnf",
-    "yum",
-    "rpm",
-    "zypper",
-    "pacman",
-    "reboot",
-    "poweroff",
-    "halt",
-    "shutdown",
-];
-
 static CURRENT: Mutex<String> = Mutex::new(String::new());
 
 /// New identities whose systemd re-execution and SSH server restart are
@@ -73,6 +40,12 @@ static CURRENT: Mutex<String> = Mutex::new(String::new());
 fn refreshing() -> &'static tokio::sync::watch::Sender<u32> {
     static REFRESHING: OnceLock<tokio::sync::watch::Sender<u32>> = OnceLock::new();
     REFRESHING.get_or_init(|| tokio::sync::watch::Sender::new(0))
+}
+
+/// Re-executions of systemd under way or waiting their turn.
+fn reexecuting() -> &'static tokio::sync::watch::Sender<u32> {
+    static REEXECUTING: OnceLock<tokio::sync::watch::Sender<u32>> = OnceLock::new();
+    REEXECUTING.get_or_init(|| tokio::sync::watch::Sender::new(0))
 }
 
 /// One re-execution at a time: a fork taken during one wakes with it still
@@ -115,14 +88,18 @@ pub async fn assume(sandbox_id: &str, ssh_host_keys: &[SshHostKey]) {
         }
     };
     refreshing().send_modify(|count| *count += 1);
+    if systemd.is_some() {
+        reexecuting().send_modify(|count| *count += 1);
+    }
     tokio::spawn(async move {
-        let one = REEXEC.lock().await;
-        if let Some(namespaces) = systemd
-            && let Err(err) = refresh_systemd(namespaces).await
-        {
-            tracing::warn!(%err, "systemd did not take the new machine ID");
+        if let Some(namespaces) = systemd {
+            let one = REEXEC.lock().await;
+            if let Err(err) = refresh_systemd(namespaces).await {
+                tracing::warn!(%err, "systemd did not take the new machine ID");
+            }
+            drop(one);
+            reexecuting().send_modify(|count| *count -= 1);
         }
-        drop(one);
         let is_ssh = ssh.is_some();
         if let Some(ssh) = ssh {
             ssh.finish().await;
@@ -154,18 +131,12 @@ pub async fn settled() {
     let _ = refreshing().subscribe().wait_for(|count| *count == 0).await;
 }
 
-/// Waits for [`settled`] when `cmd` may talk to systemd, directly or through
-/// a shell command line.
-pub async fn settled_for(cmd: &[String]) {
-    if *refreshing().borrow() != 0 && is_systemd_client(cmd) {
-        settled().await;
-    }
-}
-
-fn is_systemd_client(cmd: &[String]) -> bool {
-    cmd.iter()
-        .flat_map(|arg| arg.split(|c: char| c.is_whitespace() || ";|&()`$'\"<>".contains(c)))
-        .any(|word| SYSTEMD_CLIENTS.contains(&word.rsplit('/').next().unwrap_or(word)))
+/// Waits until systemd answers again after re-executing for a new identity.
+pub async fn reexecuted() {
+    let _ = reexecuting()
+        .subscribe()
+        .wait_for(|count| *count == 0)
+        .await;
 }
 
 /// Writes a random machine ID, and the D-Bus copy where it is a file of its
@@ -298,44 +269,5 @@ pub(super) async fn run(
                 "still running after {timeout:?}"
             )))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn cmd(args: &[&str]) -> Vec<String> {
-        args.iter().map(|arg| arg.to_string()).collect()
-    }
-
-    #[test]
-    fn commands_that_talk_to_systemd_are_told_apart() {
-        assert!(is_systemd_client(&cmd(&["systemctl", "status"])));
-        assert!(is_systemd_client(&cmd(&[
-            "/usr/bin/systemctl",
-            "restart",
-            "nginx"
-        ])));
-        assert!(is_systemd_client(&cmd(&[
-            "bash",
-            "-lc",
-            "apt-get install -y nginx"
-        ])));
-        assert!(is_systemd_client(&cmd(&[
-            "sh",
-            "-c",
-            "cd /srv&&sudo service nginx reload"
-        ])));
-        assert!(!is_systemd_client(&cmd(&[
-            "bash",
-            "-lc",
-            "echo hello > /tmp/x"
-        ])));
-        assert!(!is_systemd_client(&cmd(&[
-            "cat",
-            "/etc/systemd/system.conf"
-        ])));
-        assert!(!is_systemd_client(&cmd(&["python3", "my-service.py"])));
     }
 }

@@ -62,7 +62,7 @@ pub async fn run(mut inbound: Streaming<guestpb::ExecInput>) -> Result<OutputRx,
         return Err(Status::invalid_argument("cmd must not be empty"));
     }
     #[cfg(target_os = "linux")]
-    crate::linux::identity::settled_for(&start.cmd).await;
+    crate::linux::identity::reexecuted().await;
 
     // Resolved before anything is spawned: a command asked to run as a user
     // who does not exist must fail as a request, not as a broken child.
