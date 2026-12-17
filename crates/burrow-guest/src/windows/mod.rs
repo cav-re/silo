@@ -18,6 +18,7 @@ pub mod files;
 pub mod fs;
 #[cfg(windows)]
 mod handshake;
+pub mod identity;
 #[cfg(windows)]
 pub mod machine;
 #[cfg(windows)]

@@ -102,6 +102,12 @@ DIR=/var/lib/burrow/win11-build VCPUS=4 MEMORY_MIB=6144 sh run-vm.sh install
   restored guest (warm create, fork, snapshot) keeps its old name until its
   next boot (`burrow shutdown` and `burrow boot`), which then takes the new
   one without a further restart.
+- MachineGuid: a guest answering as another sandbox than the one it last
+  answered as (a cold create, a warm create, a fork, a snapshot restore)
+  writes a fresh `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` in its
+  handshake, as a Linux guest writes a fresh `/etc/machine-id`, and notes the
+  sandbox in `%ProgramData%\burrow\sandbox-id`; `stop`/`start` and
+  `shutdown`/`boot` keep it.
 - Machine SID: every sandbox of a template still shares the template's.
   Microsoft supports exactly one way to give a Windows install a new SID,
   `sysprep /generalize`; NewSID was retired in 2009 and offline SID changers

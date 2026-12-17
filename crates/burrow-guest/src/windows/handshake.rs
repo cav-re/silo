@@ -63,6 +63,12 @@ pub async fn handshake(
     // Fatal, as on Linux: a sandbox whose volume is missing would write to
     // the directory beneath instead.
     crate::windows::volumes::mount(&req.volumes).await?;
+    let sandbox_id = req.sandbox_id.clone();
+    match tokio::task::spawn_blocking(move || crate::windows::identity::assume(&sandbox_id)).await {
+        Ok(Err(err)) => tracing::error!(%err, "could not take a new machine guid"),
+        Err(err) => tracing::error!(%err, "taking a new machine guid did not run"),
+        Ok(Ok(())) => {}
+    }
 
     // A cold boot restarts to take its name; a restored guest takes it at
     // its next boot rather than lose the state it was restored for. A TPM
