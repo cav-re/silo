@@ -6,7 +6,7 @@
 Copyright © {years} Pixec Technologies (LA0088227-U)
 
 Website:  https://burrow.pixec.net
- Source:  https://github.com/pixec/burrow
+ Source:  https://github.com/cav-re/silo
 License:  https://www.gnu.org/licenses/agpl-3.0.html
 
 This software is made available under the terms of the GNU Affero General

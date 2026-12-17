@@ -7,7 +7,7 @@
   "homepage": "https://burrow.pixec.net",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/pixec/burrow.git",
+    "url": "git+https://github.com/cav-re/silo.git",
     "directory": "sdk/typescript"
   },
   "keywords": ["sandbox", "microvm", "firecracker", "cloud-hypervisor", "agents"],

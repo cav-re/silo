@@ -1,6 +1,6 @@
 # burrow-guest
 
-The guest agent for [Burrow](https://github.com/pixec/burrow), running inside every sandbox to execute commands, transfer files and manage accounts on behalf of the node.
+The guest agent for [Burrow](https://github.com/cav-re/silo), running inside every sandbox to execute commands, transfer files and manage accounts on behalf of the node.
 
 The agent serves the `Guest` gRPC service over vsock and accepts connections only from the host.
 One binary covers Linux, macOS and Windows guests, and the node upgrades it in place when a sandbox runs an older build.
