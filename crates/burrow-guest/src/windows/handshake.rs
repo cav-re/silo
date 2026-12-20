@@ -60,6 +60,7 @@ pub async fn handshake(
                 Status::internal(format!("applying network: {err}"))
             })?;
     }
+    let networked = started.elapsed();
 
     // Fatal, as on Linux: a sandbox whose volume is missing would write to
     // the directory beneath instead.
@@ -115,7 +116,8 @@ pub async fn handshake(
         clock_us: (clocked - reseeded).as_micros() as u64,
         trust_us: (trusted - clocked).as_micros() as u64,
         trust_write_us: (trusted - clocked).as_micros() as u64,
-        network_us: (total - trusted).as_micros() as u64,
+        network_us: (networked - trusted).as_micros() as u64,
+        identity_us: (total - networked).as_micros() as u64,
         total_us: total.as_micros() as u64,
         ..Default::default()
     };
@@ -373,7 +375,7 @@ fn replace_in_root_store(wanted: &[Vec<u8>]) -> anyhow::Result<()> {
 
 /// [`adapter`], waited for: on the first boot that has a NIC, Plug and Play
 /// installs virtio-net's driver for it while the agent is already serving.
-fn wait_for_adapter() -> anyhow::Result<(u32, Vec<std::net::Ipv6Addr>)> {
+fn wait_for_adapter() -> anyhow::Result<Adapter> {
     let started = std::time::Instant::now();
     loop {
         match adapter() {
@@ -387,18 +389,27 @@ fn wait_for_adapter() -> anyhow::Result<(u32, Vec<std::net::Ipv6Addr>)> {
 /// How long a handshake waits for the NIC's driver to come up.
 const ADAPTER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The adapter the host's network is on, and the global IPv6 addresses it
-/// holds: the first Ethernet adapter, which in a burrow VM is the one
-/// virtio-net device.
-fn adapter() -> anyhow::Result<(u32, Vec<std::net::Ipv6Addr>)> {
+/// The adapter the host's network is on: the first Ethernet adapter, which
+/// in a burrow VM is the one virtio-net device.
+struct Adapter {
+    index: u32,
+    /// Whether DHCP still configures its IPv4 side.
+    is_dhcp: bool,
+    /// The global IPv6 addresses it holds.
+    v6: Vec<std::net::Ipv6Addr>,
+    /// The IPv4 resolvers it is set to, which are the ones netsh sets.
+    dns: Vec<std::net::IpAddr>,
+}
+
+fn adapter() -> anyhow::Result<Adapter> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-        GetAdaptersAddresses, IF_TYPE_ETHERNET_CSMACD, IP_ADAPTER_ADDRESSES_LH,
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+        IF_TYPE_ETHERNET_CSMACD, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_DHCP_ENABLED,
     };
-    use windows_sys::Win32::Networking::WinSock::{AF_INET6, AF_UNSPEC, SOCKADDR_IN6};
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
     let mut buf = vec![0u64; 2048];
     let mut size = (buf.len() * 8) as u32;
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     loop {
         // SAFETY: `buf` is `size` bytes and 8-aligned.
         let rc = unsafe {
@@ -427,29 +438,94 @@ fn adapter() -> anyhow::Result<(u32, Vec<std::net::Ipv6Addr>)> {
         if adapter.IfType == IF_TYPE_ETHERNET_CSMACD {
             // SAFETY: the union's second form is the one Windows fills.
             let index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+            // SAFETY: as above.
+            let is_dhcp = unsafe { adapter.Anonymous2.Flags } & IP_ADAPTER_DHCP_ENABLED != 0;
             let mut v6 = Vec::new();
             let mut unicast = adapter.FirstUnicastAddress;
             while !unicast.is_null() {
                 // SAFETY: as above.
                 let address = unsafe { &*unicast };
-                let sockaddr = address.Address.lpSockaddr;
-                // SAFETY: the family says which sockaddr it is.
-                if !sockaddr.is_null() && unsafe { (*sockaddr).sa_family } == AF_INET6 {
-                    let v6addr = unsafe { &*sockaddr.cast::<SOCKADDR_IN6>() };
-                    // SAFETY: the address's bytes, in either union form.
-                    let ip = std::net::Ipv6Addr::from(unsafe { v6addr.sin6_addr.u.Byte });
-                    // Link-local is the adapter's own and stays.
-                    if ip.segments()[0] & 0xffc0 != 0xfe80 {
-                        v6.push(ip);
-                    }
+                if let Some(std::net::IpAddr::V6(ip)) = ip_of(address.Address.lpSockaddr)
+                    && !netcfg::is_kept(ip.into())
+                {
+                    v6.push(ip);
                 }
                 unicast = address.Next;
             }
-            return Ok((index, v6));
+            let mut dns = Vec::new();
+            let mut server = adapter.FirstDnsServerAddress;
+            while !server.is_null() {
+                // SAFETY: as above.
+                let address = unsafe { &*server };
+                dns.extend(ip_of(address.Address.lpSockaddr).filter(std::net::IpAddr::is_ipv4));
+                server = address.Next;
+            }
+            return Ok(Adapter {
+                index,
+                is_dhcp,
+                v6,
+                dns,
+            });
         }
         at = adapter.Next;
     }
     anyhow::bail!("no Ethernet adapter; is the virtio-net driver installed?")
+}
+
+/// The address a `SOCKADDR` of either family holds.
+fn ip_of(
+    sockaddr: *const windows_sys::Win32::Networking::WinSock::SOCKADDR,
+) -> Option<std::net::IpAddr> {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
+    if sockaddr.is_null() {
+        return None;
+    }
+    // SAFETY: the family says which sockaddr it is, and so how long.
+    unsafe {
+        match (*sockaddr).sa_family {
+            AF_INET => {
+                let v4 = &*sockaddr.cast::<SOCKADDR_IN>();
+                Some(std::net::Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr)).into())
+            }
+            AF_INET6 => {
+                let v6 = &*sockaddr.cast::<SOCKADDR_IN6>();
+                Some(std::net::Ipv6Addr::from(v6.sin6_addr.u.Byte).into())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn from_inet(
+    inet: &windows_sys::Win32::Networking::WinSock::SOCKADDR_INET,
+) -> Option<std::net::IpAddr> {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    // SAFETY: the family says which form of the union is filled.
+    unsafe {
+        match inet.si_family {
+            AF_INET => {
+                Some(std::net::Ipv4Addr::from(u32::from_be(inet.Ipv4.sin_addr.S_un.S_addr)).into())
+            }
+            AF_INET6 => Some(std::net::Ipv6Addr::from(inet.Ipv6.sin6_addr.u.Byte).into()),
+            _ => None,
+        }
+    }
+}
+
+fn to_inet(ip: std::net::IpAddr) -> windows_sys::Win32::Networking::WinSock::SOCKADDR_INET {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
+    let mut inet = SOCKADDR_INET::default();
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            inet.Ipv4.sin_family = AF_INET;
+            inet.Ipv4.sin_addr.S_un.S_addr = u32::from(v4).to_be();
+        }
+        std::net::IpAddr::V6(v6) => {
+            inet.Ipv6.sin6_family = AF_INET6;
+            inet.Ipv6.sin6_addr.u.Byte = v6.octets();
+        }
+    }
+    inet
 }
 
 /// The network last applied, so a handshake that repeats it changes nothing.
@@ -502,28 +578,214 @@ pub async fn clear_network() -> Result<(), Status> {
 }
 
 fn apply_network(config: &guestpb::NetworkConfig) -> anyhow::Result<()> {
-    use std::os::windows::process::CommandExt as _;
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use prost::Message as _;
     let mut held = applied().lock().unwrap();
     if held.as_ref() == Some(config) {
         return Ok(());
     }
-    let (index, v6) = wait_for_adapter()?;
-    for step in netcfg::steps(index, config, &v6)? {
-        let output = std::process::Command::new("netsh")
-            .args(&step.args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()?;
-        if step.is_required && !output.status.success() {
-            anyhow::bail!(
-                "netsh {} exited {}: {}",
-                step.args.join(" "),
-                output.status,
-                String::from_utf8_lossy(&output.stdout).trim()
-            );
+    apply(config)?;
+    *held = Some(config.clone());
+    if let Err(err) = std::fs::create_dir_all(win::state_dir())
+        .and_then(|()| std::fs::write(saved_network(), config.encode_to_vec()))
+    {
+        tracing::warn!(%err, "could not keep the network for the next boot");
+    }
+    Ok(())
+}
+
+/// Where the network last applied is kept. The IP Helper API changes only
+/// the running configuration, so a guest that restarts on its own takes it up
+/// again from here before the host next handshakes it.
+fn saved_network() -> std::path::PathBuf {
+    win::state_dir().join("network.pb")
+}
+
+/// Applies the network kept by the last boot, unless a handshake got there
+/// first.
+pub fn restore_network() {
+    use prost::Message as _;
+    let Ok(bytes) = std::fs::read(saved_network()) else {
+        return;
+    };
+    let Ok(config) = guestpb::NetworkConfig::decode(bytes.as_slice()) else {
+        return;
+    };
+    let mut held = applied().lock().unwrap();
+    if held.is_some() {
+        return;
+    }
+    match apply(&config) {
+        Ok(()) => *held = Some(config),
+        Err(err) => tracing::warn!(%err, "could not apply the network kept from the last boot"),
+    }
+}
+
+/// Moves the adapter onto `config`: off DHCP with netsh the first time,
+/// and by the difference through the IP Helper API once it is static.
+fn apply(config: &guestpb::NetworkConfig) -> anyhow::Result<()> {
+    let adapter = wait_for_adapter()?;
+    if adapter.is_dhcp {
+        for step in netcfg::steps(adapter.index, config, &adapter.v6)? {
+            netsh(&step)?;
+        }
+    } else {
+        reconcile(adapter.index, config)?;
+        if adapter.dns != netcfg::dns_servers(config)? {
+            netsh(&netcfg::dns_step(adapter.index, config)?)?;
         }
     }
-    tracing::debug!(ip = config.ip, index, "network applied");
-    *held = Some(config.clone());
+    tracing::debug!(
+        ip = config.ip,
+        adapter.index,
+        adapter.is_dhcp,
+        "network applied"
+    );
+    Ok(())
+}
+
+fn netsh(step: &netcfg::Step) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    let output = std::process::Command::new("netsh")
+        .args(&step.args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if step.is_required && !output.status.success() {
+        anyhow::bail!(
+            "netsh {} exited {}: {}",
+            step.args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Moves a static adapter's addresses and routes to `config`'s through the
+/// IP Helper API, changing only what differs from what it holds.
+fn reconcile(index: u32, config: &guestpb::NetworkConfig) -> anyhow::Result<()> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
+        DeleteUnicastIpAddressEntry, FreeMibTable, GetIpForwardTable2, GetUnicastIpAddressTable,
+        InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
+        MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_UNSPEC, IpDadStatePreferred, MIB_IPPROTO_NETMGMT,
+    };
+    const ERROR_NOT_FOUND: u32 = 1168;
+    const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010;
+    // Something already there is what was wanted.
+    let check = |rc: u32, what: &str| match rc {
+        0 | ERROR_OBJECT_ALREADY_EXISTS => Ok(()),
+        rc => Err(anyhow::anyhow!(
+            "{what}: {}",
+            std::io::Error::from_raw_os_error(rc as i32)
+        )),
+    };
+
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    // SAFETY: the call allocates the table, freed below.
+    check(
+        unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) },
+        "listing addresses",
+    )?;
+    // SAFETY: `NumEntries` rows follow, as the call wrote them.
+    let held: Vec<(netcfg::Address, MIB_UNICASTIPADDRESS_ROW)> = unsafe {
+        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+    }
+    .iter()
+    .filter(|row| row.InterfaceIndex == index)
+    .filter_map(|row| {
+        let ip = from_inet(&row.Address).filter(|ip| !netcfg::is_kept(*ip))?;
+        let address = netcfg::Address {
+            ip,
+            prefix_len: row.OnLinkPrefixLength,
+            is_skip_as_source: row.SkipAsSource,
+        };
+        Some((address, *row))
+    })
+    .collect();
+    // SAFETY: allocated by the call above, and not read after.
+    unsafe { FreeMibTable(table.cast()) };
+
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: as above.
+    check(
+        unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) },
+        "listing routes",
+    )?;
+    // SAFETY: as above.
+    let held_routes: Vec<(netcfg::Route, MIB_IPFORWARD_ROW2)> = unsafe {
+        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+    }
+    .iter()
+    .filter(|row| row.InterfaceIndex == index)
+    .filter_map(|row| {
+        let route = netcfg::Route {
+            prefix: from_inet(&row.DestinationPrefix.Prefix)?,
+            prefix_len: row.DestinationPrefix.PrefixLength,
+            next_hop: from_inet(&row.NextHop)?,
+        };
+        route
+            .is_managed(row.Protocol == MIB_IPPROTO_NETMGMT)
+            .then_some((route, *row))
+    })
+    .collect();
+    // SAFETY: as above.
+    unsafe { FreeMibTable(table.cast()) };
+
+    let addresses: Vec<netcfg::Address> = held.iter().map(|(address, _)| *address).collect();
+    let (stale, missing) = netcfg::changes(&addresses, &netcfg::addresses(config)?);
+    let routes: Vec<netcfg::Route> = held_routes.iter().map(|(route, _)| *route).collect();
+    let (stale_routes, missing_routes) = netcfg::changes(&routes, &netcfg::routes(config)?);
+
+    // A removal that fails is logged and the rest goes on, as the netsh
+    // deletes this replaces were allowed to fail.
+    for (route, row) in held_routes.iter().filter(|(r, _)| stale_routes.contains(r)) {
+        // SAFETY: a row the table returned.
+        match unsafe { DeleteIpForwardEntry2(row) } {
+            0 | ERROR_NOT_FOUND => {}
+            rc => tracing::warn!(?route, rc, "could not remove a stale route"),
+        }
+    }
+    for (address, row) in held.iter().filter(|(a, _)| stale.contains(a)) {
+        // SAFETY: as above.
+        match unsafe { DeleteUnicastIpAddressEntry(row) } {
+            0 | ERROR_NOT_FOUND => {}
+            rc => tracing::warn!(?address, rc, "could not remove a stale address"),
+        }
+    }
+    for address in missing {
+        let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+        // SAFETY: `row` is a live local the call fills with defaults.
+        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+        row.InterfaceIndex = index;
+        row.Address = to_inet(address.ip);
+        row.OnLinkPrefixLength = address.prefix_len;
+        row.SkipAsSource = address.is_skip_as_source;
+        // The host leased the address to this sandbox alone, so it is
+        // usable at once rather than after duplicate address detection.
+        row.DadState = IpDadStatePreferred;
+        // SAFETY: as above.
+        let rc = unsafe { CreateUnicastIpAddressEntry(&row) };
+        check(rc, &format!("adding {}/{}", address.ip, address.prefix_len))?;
+    }
+    for route in missing_routes {
+        let mut row = MIB_IPFORWARD_ROW2::default();
+        // SAFETY: as above.
+        unsafe { InitializeIpForwardEntry(&mut row) };
+        row.InterfaceIndex = index;
+        row.DestinationPrefix.Prefix = to_inet(route.prefix);
+        row.DestinationPrefix.PrefixLength = route.prefix_len;
+        row.NextHop = to_inet(route.next_hop);
+        row.Protocol = MIB_IPPROTO_NETMGMT;
+        // SAFETY: as above.
+        let rc = unsafe { CreateIpForwardEntry2(&row) };
+        check(
+            rc,
+            &format!("routing {}/{}", route.prefix, route.prefix_len),
+        )?;
+    }
     Ok(())
 }

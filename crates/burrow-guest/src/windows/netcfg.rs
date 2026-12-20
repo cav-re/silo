@@ -1,11 +1,15 @@
-//! The `netsh` invocations that give the guest the address the host chose.
+//! What gives the guest the address the host chose.
 //!
-//! netsh rather than the IP Helper API because `set address source=static`
-//! is the one call that also turns DHCP off on the adapter: an address added
-//! beside a running DHCP client is one the client may take away again.
-//! Building the argv is kept apart from running it so it can be tested here.
+//! An adapter still on DHCP is moved off it with `netsh`, because
+//! `set address source=static` is the one call that also turns DHCP off: an
+//! address added beside a running DHCP client is one the client may take away
+//! again. Once the adapter is static, as it is in every template and every
+//! restore of one, the addresses and routes it holds are compared with the
+//! ones wanted and only the difference is applied, through the IP Helper API,
+//! with no process started. Deciding what to run is kept apart from running
+//! it so it can be tested here.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use burrow_proto::guest::v1::NetworkConfig;
 
@@ -128,25 +132,7 @@ pub fn steps(
         }
     }
 
-    let dns = if config.dns.is_empty() {
-        "address=none".to_string()
-    } else {
-        format!("address={}", config.dns.parse::<std::net::IpAddr>()?)
-    };
-    out.push(step(
-        true,
-        &[
-            "interface",
-            "ipv4",
-            "set",
-            "dnsservers",
-            &name,
-            "source=static",
-            &dns,
-            "register=none",
-            "validate=no",
-        ],
-    ));
+    out.push(dns_step(index, config)?);
 
     for held in held_v6 {
         let address = format!("address={held}");
@@ -199,6 +185,137 @@ pub fn steps(
         }
     }
     Ok(out)
+}
+
+/// The netsh call that sets the adapter's resolver to `config`'s.
+pub fn dns_step(index: u32, config: &NetworkConfig) -> anyhow::Result<Step> {
+    let name = format!("name={index}");
+    let dns = if config.dns.is_empty() {
+        "address=none".to_string()
+    } else {
+        format!("address={}", config.dns.parse::<IpAddr>()?)
+    };
+    Ok(step(
+        true,
+        &[
+            "interface",
+            "ipv4",
+            "set",
+            "dnsservers",
+            &name,
+            "source=static",
+            &dns,
+            "register=none",
+            "validate=no",
+        ],
+    ))
+}
+
+/// The resolvers `config` names, as the adapter reports them.
+pub fn dns_servers(config: &NetworkConfig) -> anyhow::Result<Vec<IpAddr>> {
+    match config.dns.is_empty() {
+        true => Ok(Vec::new()),
+        false => Ok(vec![config.dns.parse()?]),
+    }
+}
+
+/// A unicast address on the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Address {
+    pub ip: IpAddr,
+    pub prefix_len: u8,
+    pub is_skip_as_source: bool,
+}
+
+/// A route through the adapter. An unspecified next hop is on the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub prefix: IpAddr,
+    pub prefix_len: u8,
+    pub next_hop: IpAddr,
+}
+
+impl Route {
+    /// Whether the guest manages this route: a default route, or one added
+    /// by management rather than for an address of the adapter's own.
+    pub fn is_managed(&self, is_management_protocol: bool) -> bool {
+        self.prefix_len == 0 || is_management_protocol
+    }
+}
+
+/// The addresses an adapter holds under `config`, the same ones [`steps`]
+/// gives it.
+pub fn addresses(config: &NetworkConfig) -> anyhow::Result<Vec<Address>> {
+    let address = |ip: IpAddr, prefix_len: u32, is_skip_as_source| Address {
+        ip,
+        prefix_len: prefix_len as u8,
+        is_skip_as_source,
+    };
+    let ip: Ipv4Addr = config.ip.parse()?;
+    let mut out = vec![address(ip.into(), config.prefix_len.clamp(1, 32), false)];
+    for public in &config.public_addresses {
+        if let Ok(public) = public.address.parse::<Ipv4Addr>() {
+            out.push(address(public.into(), 32, true));
+        }
+    }
+    if !config.ip6.is_empty() {
+        let ip6: Ipv6Addr = config.ip6.parse()?;
+        out.push(address(ip6.into(), config.prefix_len6.clamp(1, 128), false));
+        for public in &config.public_addresses {
+            if let Ok(public) = public.address.parse::<Ipv6Addr>() {
+                out.push(address(public.into(), 128, false));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The routes an adapter holds under `config`, the same ones [`steps`] adds,
+/// the gateway's own route ahead of the default route through it.
+pub fn routes(config: &NetworkConfig) -> anyhow::Result<Vec<Route>> {
+    let mut out = Vec::new();
+    if !config.gateway.is_empty() {
+        let gateway: Ipv4Addr = config.gateway.parse()?;
+        out.push(Route {
+            prefix: gateway.into(),
+            prefix_len: 32,
+            next_hop: Ipv4Addr::UNSPECIFIED.into(),
+        });
+        out.push(Route {
+            prefix: Ipv4Addr::UNSPECIFIED.into(),
+            prefix_len: 0,
+            next_hop: gateway.into(),
+        });
+    }
+    if !config.ip6.is_empty() && !config.gateway6.is_empty() {
+        out.push(Route {
+            prefix: Ipv6Addr::UNSPECIFIED.into(),
+            prefix_len: 0,
+            next_hop: config.gateway6.parse::<Ipv6Addr>()?.into(),
+        });
+    }
+    Ok(out)
+}
+
+/// Whether the adapter keeps an address whatever the configuration: an IPv6
+/// link-local address is its own.
+pub fn is_kept(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80)
+}
+
+/// What to take away from `held` and what to add to it to have `wanted`.
+pub fn changes<T: Copy + PartialEq>(held: &[T], wanted: &[T]) -> (Vec<T>, Vec<T>) {
+    let remove = held
+        .iter()
+        .filter(|item| !wanted.contains(item))
+        .copied()
+        .collect();
+    let add = wanted
+        .iter()
+        .filter(|item| !held.contains(item))
+        .copied()
+        .collect();
+    (remove, add)
 }
 
 #[cfg(test)]
@@ -330,5 +447,93 @@ mod tests {
             ..config()
         };
         assert!(steps(1, &config, &[]).is_err());
+    }
+
+    /// A restore keeps what it already holds and moves only the private
+    /// address, from the template's to the sandbox's.
+    #[test]
+    fn a_restore_changes_only_what_differs() {
+        let template = config();
+        let sandbox = NetworkConfig {
+            ip: "10.64.0.9".into(),
+            ..config()
+        };
+        let held = addresses(&template).unwrap();
+        let (remove, add) = changes(&held, &addresses(&sandbox).unwrap());
+        let address = |ip: &str| Address {
+            ip: ip.parse().unwrap(),
+            prefix_len: 32,
+            is_skip_as_source: false,
+        };
+        assert_eq!(remove, [address("10.64.0.2")]);
+        assert_eq!(add, [address("10.64.0.9")]);
+        let routes = routes(&sandbox).unwrap();
+        assert_eq!(changes(&routes, &routes), (vec![], vec![]));
+    }
+
+    /// The fast path wants what the netsh path sets up.
+    #[test]
+    fn addresses_and_routes_match_the_netsh_steps() {
+        let config = NetworkConfig {
+            ip6: "fd00::2".into(),
+            prefix_len6: 64,
+            gateway6: "fd00::1".into(),
+            public_addresses: vec![burrow_proto::guest::v1::PublicAddress {
+                address: "203.0.113.17".into(),
+                prefix_len: 32,
+            }],
+            ..config()
+        };
+        let addresses: Vec<String> = addresses(&config)
+            .unwrap()
+            .iter()
+            .map(|a| format!("{}/{} {}", a.ip, a.prefix_len, a.is_skip_as_source))
+            .collect();
+        assert_eq!(
+            addresses,
+            [
+                "10.64.0.2/32 false",
+                "203.0.113.17/32 true",
+                "fd00::2/64 false"
+            ]
+        );
+        let routes: Vec<String> = routes(&config)
+            .unwrap()
+            .iter()
+            .map(|r| format!("{}/{} via {}", r.prefix, r.prefix_len, r.next_hop))
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                "169.254.0.1/32 via 0.0.0.0",
+                "0.0.0.0/0 via 169.254.0.1",
+                "::/0 via fd00::1"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_default_and_management_routes_are_managed() {
+        let route = |prefix: &str, prefix_len| Route {
+            prefix: prefix.parse().unwrap(),
+            prefix_len,
+            next_hop: "0.0.0.0".parse().unwrap(),
+        };
+        assert!(route("0.0.0.0", 0).is_managed(false));
+        assert!(route("169.254.0.1", 32).is_managed(true));
+        assert!(!route("10.64.0.2", 32).is_managed(false));
+        assert!(is_kept("fe80::1".parse().unwrap()));
+        assert!(!is_kept("fd00::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn no_resolver_is_an_empty_list() {
+        let resolver: IpAddr = "169.254.0.1".parse().unwrap();
+        assert_eq!(dns_servers(&config()).unwrap(), [resolver]);
+        let config = NetworkConfig {
+            dns: String::new(),
+            ..config()
+        };
+        assert!(dns_servers(&config).unwrap().is_empty());
     }
 }

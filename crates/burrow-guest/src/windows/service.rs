@@ -251,6 +251,7 @@ fn run(is_service: bool) -> i32 {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
         crate::windows::display::follow();
+        std::thread::spawn(crate::windows::restore_network);
         let listener = match vsock::listen_on(AGENT_PORT) {
             Ok(listener) => listener,
             Err(err) => {
