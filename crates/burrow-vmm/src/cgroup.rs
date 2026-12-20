@@ -18,8 +18,8 @@
 //!
 //! Memory is held at its ceiling by `memory.high`, which reclaims and
 //! throttles but never kills, and bounded by a `memory.max` well above it.
-//! Page cache the VMM fills is charged to it: its snapshot writes, a
-//! Firecracker guest's disk I/O, and on a buffered loop device even the
+//! Page cache the VMM fills is charged to it: its snapshot writes, a guest's
+//! disk I/O that is not 4 KiB aligned, and on a buffered loop device even the
 //! backing file's pages for `O_DIRECT` I/O, charged from a `GFP_NOIO` loop
 //! worker that cannot write them back. At a hard limit those dirty and
 //! writeback pages got the VMM killed; over `memory.high` they are throttled

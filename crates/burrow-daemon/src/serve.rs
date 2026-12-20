@@ -61,15 +61,14 @@ pub struct ServeArgs {
     pub data_dir: PathBuf,
     #[arg(long, default_value = "/usr/local/bin/firecracker")]
     pub firecracker: PathBuf,
-    /// Firecracker's block I/O engine for VMs booted from now on: `sync`, one
-    /// request at a time on the VMM thread, or `async`, io_uring, which
-    /// Firecracker calls a developer preview. On the test server `async`
-    /// served 4k random reads at queue depth 32 about 6 times faster and
-    /// random writes about a third slower. A snapshot, warm ones included,
-    /// restores with the engine it was taken with.
+    /// Firecracker's block I/O engine for VMs booted from now on: `async`,
+    /// io_uring, which keeps the guest's queue depth all the way to the disk,
+    /// or `sync`, one request at a time on the VMM thread. Both send aligned
+    /// I/O to the disk `O_DIRECT`. A snapshot, warm ones included, restores
+    /// with the engine it was taken with.
     #[arg(
         long,
-        default_value = "sync",
+        default_value = "async",
         value_parser = parse_io_engine,
         env = "BURROWD_FIRECRACKER_IO_ENGINE"
     )]

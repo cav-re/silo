@@ -41,6 +41,9 @@ pub struct BootSource {
     pub initrd_path: Option<String>,
 }
 
+/// The most request queues Firecracker gives a drive.
+const MAX_DRIVE_QUEUES: u16 = 16;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Drive {
     pub drive_id: String,
@@ -57,17 +60,21 @@ pub struct Drive {
     /// told were durable.
     pub cache_type: CacheType,
     pub io_engine: super::IoEngine,
+    /// A request queue per vCPU, each with an interrupt the guest routes to
+    /// that vCPU, so a request completes on the vCPU that issued it.
+    pub num_queues: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limiter: Option<DriveRateLimiter>,
 }
 
 impl Drive {
-    /// The drive Firecracker is given for `spec`, the one place a drive is
-    /// rendered, so a boot and a hotplug cannot disagree on its cache mode or
-    /// engine.
+    /// The drive Firecracker is given for `spec` in a guest of `vcpus`, the
+    /// one place a drive is rendered, so a boot and a hotplug cannot disagree
+    /// on its cache mode, engine or queues.
     pub fn from_spec(
         spec: &crate::DriveSpec,
         io_engine: super::IoEngine,
+        vcpus: u32,
         disk_io: &burrow_common::diskio::DiskIo,
     ) -> Self {
         Self {
@@ -78,6 +85,7 @@ impl Drive {
             is_read_only: spec.is_read_only,
             cache_type: CacheType::Writeback,
             io_engine,
+            num_queues: u16::try_from(vcpus.clamp(1, MAX_DRIVE_QUEUES.into())).unwrap(),
             rate_limiter: (!disk_io.is_unlimited()).then(|| DriveRateLimiter::new(disk_io)),
         }
     }
@@ -391,11 +399,13 @@ mod tests {
             let body = serde_json::to_value(Drive::from_spec(
                 &spec,
                 super::super::IoEngine::Sync,
+                2,
                 &Default::default(),
             ))
             .unwrap();
             assert_eq!(body["cache_type"], "Writeback", "{}", spec.id);
             assert_eq!(body["io_engine"], "Sync", "{}", spec.id);
+            assert_eq!(body["num_queues"], 2, "{}", spec.id);
             assert_eq!(body["drive_id"], spec.id.as_str());
             assert_eq!(body["path_on_host"], spec.path.as_str());
             assert_eq!(body["is_read_only"], spec.is_read_only);
@@ -416,6 +426,7 @@ mod tests {
         let body = serde_json::to_value(Drive::from_spec(
             &root,
             super::super::IoEngine::Sync,
+            2,
             &Default::default(),
         ))
         .unwrap();
@@ -484,6 +495,7 @@ mod tests {
         let body = serde_json::to_value(Drive::from_spec(
             &spec,
             super::super::IoEngine::Sync,
+            2,
             &disk_io,
         ))
         .unwrap();
@@ -497,6 +509,7 @@ mod tests {
         let body = serde_json::to_value(Drive::from_spec(
             &spec,
             super::super::IoEngine::Sync,
+            2,
             &DiskIo::default(),
         ))
         .unwrap();

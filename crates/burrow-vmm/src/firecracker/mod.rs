@@ -68,15 +68,18 @@ pub fn transport_version(version: &str, is_pci_enabled: bool) -> String {
 
 /// Firecracker's block I/O engine.
 ///
-/// `Sync` handles one request at a time on the VMM thread, so a guest's
-/// queue depth buys it nothing. `Async` submits them through io_uring.
-/// Firecracker calls it a developer preview: its io_uring workers count
-/// against the host's PID limit, and before Linux 5.12 they ran outside the
-/// VMM's cgroup. A snapshot restores with the engine it was taken with.
+/// `Async` submits a drive's requests through io_uring, so the guest's queue
+/// depth reaches the host disk. `Sync` handles one request at a time on the
+/// VMM thread. Under either, Burrow's Firecracker (its cav-re fork) serves
+/// 4 KiB aligned requests through an `O_DIRECT` handle on the image, so guest
+/// data stays out of the host page cache, takes requests of many segments in
+/// indirect descriptor tables, punches discarded ranges out of the image and
+/// gives each drive a queue per vCPU (`num_queues`). A
+/// snapshot restores with the engine it was taken with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub enum IoEngine {
-    #[default]
     Sync,
+    #[default]
     Async,
 }
 
@@ -320,6 +323,7 @@ impl MicroVm {
                 .add_drive(&Drive::from_spec(
                     drive,
                     self.config.io_engine,
+                    self.spec.cpu.vcpus,
                     &self.spec.devices.disk_io,
                 ))
                 .await?;
@@ -1017,6 +1021,7 @@ impl Driver for MicroVm {
             .add_drive(&Drive::from_spec(
                 drive,
                 self.config.io_engine,
+                self.spec.cpu.vcpus,
                 &self.spec.devices.disk_io,
             ))
             .await
