@@ -8,9 +8,11 @@
 //! - `0x01` mode: width u16, height u16, flags u8 (bit 0: input is accepted).
 //!   Sent first and whenever the frame changes size; 0 x 0 when the display
 //!   is off.
-//! - `0x02` video: flags u8 (bit 0: keyframe), frame u32, then one H.264
-//!   access unit in Annex B form, constrained baseline. The coded size is
-//!   the mode's, rounded up to even.
+//! - `0x02` video: flags u8 (bit 0: keyframe), frame u32, changed u32, then
+//!   one H.264 access unit in Annex B form, constrained baseline. The coded
+//!   size is the mode's, rounded up to even. `changed` is when the change the
+//!   frame shows happened, in milliseconds on the stream's own clock, so the
+//!   browser can tell a late frame from a still screen.
 //! - `0x03` cursor: width u16, height u16, hot x u16, hot y u16, then RGBA.
 //!   0 x 0 hides the cursor.
 //! - `0x04` cursor position: x u16, y u16, visible u8.
@@ -351,6 +353,12 @@ struct Session {
     /// Whether the last frame sent had damage, so a still screen is refined.
     wants_refine: bool,
     last_encode: Instant,
+    /// The stream's clock starts here.
+    started: Instant,
+    /// When the oldest change not yet encoded happened, and the one the
+    /// encode under way carries.
+    changed: Option<Instant>,
+    encoding_changed: Instant,
     seq: u32,
     in_flight: VecDeque<(u32, Instant)>,
     rate: Rate,
@@ -376,6 +384,9 @@ impl Session {
             is_encoding: false,
             wants_refine: false,
             last_encode: Instant::now(),
+            started: Instant::now(),
+            changed: None,
+            encoding_changed: Instant::now(),
             seq: 0,
             in_flight: VecDeque::new(),
             rate: Rate::new(0, 0),
@@ -534,13 +545,16 @@ impl Session {
             self.is_encoding = true;
             self.wants_refine = !is_refine;
             self.last_encode = now;
+            self.encoding_changed = self.changed.take().unwrap_or(now);
         }
     }
 
     async fn sent(&mut self, encoded: Encoded) -> io::Result<()> {
         if encoded.data.is_empty() {
-            // Rate control skipped the frame: what changed still has to go out.
+            // Rate control skipped the frame: what changed still has to go
+            // out, and is as old as it was.
             self.wants_refine = true;
+            self.changed = Some(self.encoding_changed);
             return Ok(());
         }
         if let Some(peer) = self.peer.as_ref().filter(|peer| peer.is_connected) {
@@ -548,20 +562,24 @@ impl Session {
             return Ok(());
         }
         self.seq = self.seq.wrapping_add(1);
-        let mut message = Vec::with_capacity(encoded.data.len() + 6);
+        let mut message = Vec::with_capacity(encoded.data.len() + 10);
         message.push(VIDEO);
         message.push(u8::from(encoded.is_key));
         message.extend_from_slice(&self.seq.to_be_bytes());
+        let changed = (self.encoding_changed - self.started).as_millis() as u32;
+        message.extend_from_slice(&changed.to_be_bytes());
         message.extend_from_slice(&encoded.data);
         self.in_flight.push_back((self.seq, Instant::now()));
         self.send(message).await
     }
 
     fn dirty_all(&mut self) {
+        self.changed.get_or_insert_with(Instant::now);
         self.dirty = vec![Rect::new(0, 0, self.size.0, self.size.1)];
     }
 
     fn add_dirty(&mut self, rect: Rect) {
+        self.changed.get_or_insert_with(Instant::now);
         burrow_display::add_damage(&mut self.dirty, rect, MAX_DIRTY);
     }
 

@@ -8,7 +8,7 @@
 :root { color-scheme: dark; }
 html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 body { display: flex; align-items: center; justify-content: center; font: 14px system-ui, sans-serif; color: #ddd; }
-canvas, video { display: block; outline: none; touch-action: none; }
+canvas, video { position: absolute; display: block; outline: none; touch-action: none; }
 video { display: none; }
 #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; text-align: center; pointer-events: none; }
 #stats { position: fixed; top: 8px; left: 8px; padding: 4px 8px; background: #000a; font: 12px ui-monospace, monospace; white-space: pre; display: none; pointer-events: none; }
@@ -61,13 +61,15 @@ let lastKeyRequest = 0;
 let width = 0, height = 0, control = false, isSized = false;
 let buttons = 0;
 const pressed = new Set();
-const stats = { frames: 0, bytes: 0, since: performance.now(), latency: 0, decoded: 0, freezes: 0, lastFrame: 0, interval: 0, disconnects: 0 };
+const stats = { frames: 0, bytes: 0, since: performance.now(), latency: 0, decoded: 0, freezes: 0, disconnects: 0 };
 const sentAt = new Map();
 let pc = null;
 let pcTimer = 0;
 let onPeer = false;
 let lastRtc = null;
+let frameCallback = 0;
 let surface = canvas;
+let cursor = null;
 
 function send(type, ...fields) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -98,6 +100,7 @@ function resetDecoder() {
   codec = "";
   waitingKey = true;
   sentAt.clear();
+  clock = null;
 }
 
 function codecOf(data) {
@@ -118,10 +121,12 @@ function makeDecoder(wanted) {
       frame.close();
       send(0x86, [4, seq]);
       stats.frames++;
-      countFrame(performance.now());
-      const at = sentAt.get(seq);
-      if (at !== undefined) {
-        stats.latency = performance.now() - at;
+      stats.decoded++;
+      const now = performance.now();
+      const sent = sentAt.get(seq);
+      if (sent !== undefined) {
+        stats.latency = now - sent.at;
+        shown(sent.changed, 1000, now);
         sentAt.delete(seq);
       }
     },
@@ -135,23 +140,32 @@ function makeDecoder(wanted) {
   return made;
 }
 
-// A freeze is a gap between frames longer than three times, and 150 ms
-// more than, the recent average: what WebRTC's freezeCount counts.
-function countFrame(now) {
-  stats.decoded++;
-  if (stats.lastFrame) {
-    const gap = now - stats.lastFrame;
-    if (stats.interval && gap > Math.max(3 * stats.interval, stats.interval + 150)) stats.freezes++;
-    stats.interval = stats.interval ? stats.interval * 0.9 + gap * 0.1 : gap;
-  }
-  stats.lastFrame = now;
+// A freeze is a change on the guest's screen shown at least FREEZE_MS later
+// than changes usually take to reach this page. Each frame carries when its
+// change happened, as a u32 count at `rate` a second on the sender's clock:
+// the node's over WebSocket, the RTP clock over WebRTC. The quickest frame
+// sets the usual delay, which creeps up a millisecond a second to follow the
+// two clocks apart. A still screen sends no frames and is no freeze, and
+// each late stretch counts once.
+const FREEZE_MS = 150;
+let clock = null;
+function shown(ticks, rate, now) {
+  if (!clock) clock = { ticks, ms: 0, best: Infinity, at: now, isLate: false };
+  clock.ms += ((ticks - clock.ticks) | 0) * 1000 / rate;
+  clock.ticks = ticks;
+  const delay = now - clock.ms;
+  clock.best = Math.min(clock.best + (now - clock.at) / 1000, delay);
+  clock.at = now;
+  const isLate = delay - clock.best >= FREEZE_MS;
+  if (isLate && !clock.isLate) stats.freezes++;
+  clock.isLate = isLate;
 }
 
 function onVideo(view, data) {
   if (transport === "webrtc" || !("VideoDecoder" in window)) return;
   const isKey = (view.getUint8(1) & 1) === 1;
   const seq = view.getUint32(2);
-  const payload = data.subarray(6);
+  const payload = data.subarray(10);
   stats.bytes += data.length;
   if (waitingKey && !isKey) return requestKeyframe();
   if (isKey) {
@@ -163,7 +177,7 @@ function onVideo(view, data) {
     }
     waitingKey = false;
   }
-  sentAt.set(seq, performance.now());
+  sentAt.set(seq, { at: performance.now(), changed: view.getUint32(6) });
   try {
     decoder.decode(new EncodedVideoChunk({ type: isKey ? "key" : "delta", timestamp: seq, data: payload }));
   } catch (err) {
@@ -196,6 +210,7 @@ function onCursor(view, data) {
   const w = view.getUint16(1), h = view.getUint16(3);
   const hx = view.getUint16(5), hy = view.getUint16(7);
   if (!w || !h) {
+    cursor = null;
     canvas.style.cursor = video.style.cursor = "none";
     pointerEl.removeAttribute("src");
     return;
@@ -204,11 +219,26 @@ function onCursor(view, data) {
   image.width = w;
   image.height = h;
   image.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset + 9, w * h * 4), w, h), 0, 0);
-  const url = image.toDataURL("image/png");
-  canvas.style.cursor = video.style.cursor = control ? `url(${url}) ${hx} ${hy}, default` : "default";
-  pointerEl.src = url;
-  pointerEl.dataset.hx = hx;
-  pointerEl.dataset.hy = hy;
+  cursor = { url: image.toDataURL("image/png"), w, hx, hy };
+  pointerEl.src = cursor.url;
+  showCursor();
+}
+
+// The pointer is drawn at the frame's scale, as the guest drew it.
+function showCursor() {
+  if (!cursor) return;
+  const scale = surface.getBoundingClientRect().width / (width || 1) || 1;
+  const { url, w, hx, hy } = cursor;
+  let style = "default";
+  if (control) {
+    style = `url(${url}) ${hx} ${hy}, default`;
+    const set = `image-set(url(${url}) ${1 / scale}x) ${Math.round(hx * scale)} ${Math.round(hy * scale)}, default`;
+    if (CSS.supports("cursor", set)) style = set;
+  }
+  canvas.style.cursor = video.style.cursor = style;
+  pointerEl.style.width = `${w * scale}px`;
+  pointerEl.dataset.hx = hx * scale;
+  pointerEl.dataset.hy = hy * scale;
 }
 
 function onCursorAt(view) {
@@ -233,6 +263,9 @@ function closePeer() {
   if (pc) pc.close();
   pc = null;
   onPeer = false;
+  clock = null;
+  if (frameCallback) video.cancelVideoFrameCallback(frameCallback);
+  frameCallback = 0;
   show(canvas);
 }
 
@@ -246,6 +279,7 @@ async function openPeer() {
   else receiver.playoutDelayHint = 0;
   peer.ontrack = (event) => {
     video.srcObject = new MediaStream([event.track]);
+    watchPeerFrames();
   };
   peer.onconnectionstatechange = () => {
     if (pc === peer && ["failed", "closed"].includes(peer.connectionState)) peerFailed();
@@ -257,6 +291,16 @@ async function openPeer() {
   pcTimer = setTimeout(() => {
     if (pc === peer && !onPeer) peerFailed();
   }, 10000);
+}
+
+function watchPeerFrames() {
+  if (!("requestVideoFrameCallback" in video)) return;
+  if (frameCallback) video.cancelVideoFrameCallback(frameCallback);
+  frameCallback = video.requestVideoFrameCallback((now, meta) => {
+    if (onPeer && meta.rtpTimestamp !== undefined) shown(meta.rtpTimestamp, 90000, now);
+    frameCallback = 0;
+    watchPeerFrames();
+  });
 }
 
 function peerFailed() {
@@ -337,17 +381,29 @@ function connect() {
   };
 }
 
+// The frame fills the window, keeping its shape. A frame up to a percent
+// smaller than the window, or a pixel larger, as one sized for it is, is
+// shown one guest pixel to one device pixel, on whole device pixels, so the
+// browser does not resample it.
 function layout() {
   if (!width) return;
-  const scale = Math.min(innerWidth / width, innerHeight / height);
+  const ratio = devicePixelRatio || 1;
+  let fit = Math.min((innerWidth * ratio) / width, (innerHeight * ratio) / height);
+  if (fit < 1.01 && fit >= 1 - 1 / Math.max(width, height)) fit = 1;
+  const w = Math.floor(width * fit), h = Math.floor(height * fit);
   for (const element of [canvas, video]) {
-    element.style.width = `${Math.floor(width * scale)}px`;
-    element.style.height = `${Math.floor(height * scale)}px`;
+    element.style.width = `${w / ratio}px`;
+    element.style.height = `${h / ratio}px`;
+    element.style.left = `${Math.floor((innerWidth * ratio - w) / 2) / ratio}px`;
+    element.style.top = `${Math.floor((innerHeight * ratio - h) / 2) / ratio}px`;
   }
+  showCursor();
 }
 
 // For a session with control, the display follows the window: one guest
-// pixel per CSS pixel, or ?scale= of them.
+// pixel per device pixel, or ?scale= guest pixels per CSS pixel. Sizes are
+// within 640x480 to 3840x2160, and a window too large for the most gets the
+// largest size of its own shape.
 let resizeTimer = 0;
 function sendSize() {
   if (!control || params.get("resize") === "0") return;
@@ -355,19 +411,30 @@ function sendSize() {
   // floor below would shrink the guest to 640x480.
   if (document.hidden || !innerWidth || !innerHeight) return;
   isSized = true;
-  const scale = Number(params.get("scale")) || 1;
-  const w = Math.min(3840, Math.max(640, Math.round(innerWidth * scale))) & ~1;
-  const h = Math.min(2160, Math.max(480, Math.round(innerHeight * scale))) & ~1;
+  let scale = Number(params.get("scale")) || devicePixelRatio || 1;
+  scale = Math.min(scale, 3840 / innerWidth, 2160 / innerHeight);
+  const w = Math.max(640, Math.round(innerWidth * scale)) & ~1;
+  const h = Math.max(480, Math.round(innerHeight * scale)) & ~1;
   if (w !== width || h !== height) send(0x84, [2, w], [2, h]);
+}
+function onResize() {
+  layout();
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(sendSize, 250);
 }
 document.addEventListener("visibilitychange", () => {
   if (!isSized) sendSize();
 });
-addEventListener("resize", () => {
-  layout();
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(sendSize, 250);
-});
+addEventListener("resize", onResize);
+// Moving the window to a screen of another density changes the ratio
+// without resizing the window.
+function watchRatio() {
+  matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener("change", () => {
+    onResize();
+    watchRatio();
+  }, { once: true });
+}
+watchRatio();
 
 function framePoint(event) {
   const rect = surface.getBoundingClientRect();
@@ -449,7 +516,6 @@ async function peerStats() {
     jitterMs: emitted > 0 ? (1000 * ((rtp.jitterBufferDelay || 0) - (last.jitterBufferDelay || 0))) / emitted : 0,
     framesDecoded: rtp.framesDecoded || 0,
     framesDropped: rtp.framesDropped || 0,
-    freezes: rtp.freezeCount || 0,
     codec: rtp.decoderImplementation || "",
   };
 }
@@ -467,7 +533,7 @@ setInterval(async () => {
     decodeMs: stats.latency,
     framesDecoded: stats.decoded + (peer ? peer.framesDecoded : 0),
     framesDropped: peer ? peer.framesDropped : 0,
-    freezes: stats.freezes + (peer ? peer.freezes : 0),
+    freezes: stats.freezes,
     disconnects: stats.disconnects,
     codec: peer ? peer.codec : codec,
     width,
