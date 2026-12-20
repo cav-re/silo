@@ -416,6 +416,14 @@ impl SandboxManager {
         }
     }
 
+    /// Whether a sandbox's guest draws two pixels per point, as macOS does on
+    /// the Retina display a Mac node gives it.
+    pub async fn is_hidpi(&self, id: &str) -> bool {
+        self.get(id)
+            .await
+            .is_ok_and(|sandbox| sandbox.guest_os().os() == burrow_vmm::GuestOs::MacOs)
+    }
+
     /// Where a sandbox's display is served, for a sandbox whose template
     /// gives it one.
     pub async fn display_socket(&self, id: &str) -> Result<std::path::PathBuf, Status> {

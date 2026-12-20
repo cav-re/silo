@@ -491,9 +491,11 @@ impl AccessApi {
     async fn viewer(&self, sandbox_id: &str) -> Result<crate::display::Viewer, Status> {
         let socket = self.api.sandboxes.display_socket(sandbox_id).await?;
         self.api.sandboxes.sync_scroll(sandbox_id).await;
-        crate::display::watch(&socket)
+        let mut viewer = crate::display::watch(&socket)
             .await
-            .map_err(|err| Status::unavailable(format!("{sandbox_id}'s display: {err}")))
+            .map_err(|err| Status::unavailable(format!("{sandbox_id}'s display: {err}")))?;
+        viewer.is_hidpi = self.api.sandboxes.is_hidpi(sandbox_id).await;
+        Ok(viewer)
     }
 
     async fn own(&self, sandbox_id: &str, command_id: &str, held: &Held) {

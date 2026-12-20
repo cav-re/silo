@@ -5,7 +5,8 @@
 //! message type, and numbers are big-endian.
 //!
 //! From the node:
-//! - `0x01` mode: width u16, height u16, flags u8 (bit 0: input is accepted).
+//! - `0x01` mode: width u16, height u16, flags u8 (bit 0: input is accepted,
+//!   bit 1: the guest draws two pixels per point, as macOS does).
 //!   Sent first and whenever the frame changes size; 0 x 0 when the display
 //!   is off.
 //! - `0x02` video: flags u8 (bit 0: keyframe), frame u32, changed u32, then
@@ -597,7 +598,9 @@ impl Session {
             let mut message = vec![MODE];
             message.extend_from_slice(&(size.0 as u16).to_be_bytes());
             message.extend_from_slice(&(size.1 as u16).to_be_bytes());
-            message.push(u8::from(self.access == Access::Control));
+            message.push(
+                u8::from(self.access == Access::Control) | u8::from(self.viewer.is_hidpi) << 1,
+            );
             self.send(message).await?;
         }
         self.wants_key = true;

@@ -204,6 +204,9 @@ pub struct Viewer {
     pub cursor_image: Option<Arc<CursorImage>>,
     /// The display's preferred mode when it was first watched.
     pub preferred: (u32, u32),
+    /// The guest draws two pixels per point, as macOS does on the Retina
+    /// display a Mac node gives it.
+    pub is_hidpi: bool,
     commands: mpsc::Sender<Command>,
     resized: Option<Resized>,
 }
@@ -331,6 +334,7 @@ fn viewer_of(shared: &Shared, commands: mpsc::Sender<Command>) -> Viewer {
         cursor: current.cursor,
         cursor_image: current.cursor_image.clone(),
         preferred: shared.preferred,
+        is_hidpi: false,
         commands,
         resized: None,
     }

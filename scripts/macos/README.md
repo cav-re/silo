@@ -90,6 +90,13 @@ echo suspend | nc -U "$M/base/ctl.sock"
 $VZ run "$M/base" --cpus 4 --memory-mib 8192   # restores snapshot.vzsave, then deletes it
 ```
 
+`--display WIDTHxHEIGHT` serves the guest's display at `<dir>/display.sock`,
+as a node does. With the machine under a directory named `sandboxes/<id>`,
+where `<id>` is a sandbox id such as `sbx_` and 32 hex digits, `burrowd
+display screenshot|resize --data-dir <that directory's parent> <id>` reads
+and resizes it. The socket path must be shorter than `SUN_LEN`, so keep such
+a machine under a short path such as `/tmp`.
+
 A restore needs the same vCPUs, memory, MAC and machine identity the state was
 saved with; the driver derives the MAC from the machine identifier, so pass
 the same `--cpus`/`--memory-mib` and leave `--mac` alone. The guest takes a

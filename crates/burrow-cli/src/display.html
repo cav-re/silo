@@ -58,7 +58,7 @@ let decoder = null;
 let codec = "";
 let waitingKey = true;
 let lastKeyRequest = 0;
-let width = 0, height = 0, control = false, isSized = false;
+let width = 0, height = 0, control = false, isHidpi = false, isSized = false;
 let buttons = 0;
 const pressed = new Set();
 const stats = { frames: 0, bytes: 0, since: performance.now(), latency: 0, decoded: 0, freezes: 0, disconnects: 0 };
@@ -191,6 +191,7 @@ function onMode(view) {
   width = view.getUint16(1);
   height = view.getUint16(3);
   control = (view.getUint8(5) & 1) === 1;
+  isHidpi = (view.getUint8(5) & 2) === 2;
   resetDecoder();
   if (!width || !height) {
     statusEl.textContent = "The display is off";
@@ -401,7 +402,9 @@ function layout() {
 }
 
 // For a session with control, the display follows the window: one guest
-// pixel per device pixel, or ?scale= guest pixels per CSS pixel. Sizes are
+// pixel per device pixel, or ?scale= guest pixels per CSS pixel. A guest
+// that draws two pixels per point, as macOS does, gets at least two per CSS
+// pixel, so its text is the size it would be on a Retina screen. Sizes are
 // within 640x480 to 3840x2160, and a window too large for the most gets the
 // largest size of its own shape.
 let resizeTimer = 0;
@@ -411,7 +414,7 @@ function sendSize() {
   // floor below would shrink the guest to 640x480.
   if (document.hidden || !innerWidth || !innerHeight) return;
   isSized = true;
-  let scale = Number(params.get("scale")) || devicePixelRatio || 1;
+  let scale = Number(params.get("scale")) || Math.max(devicePixelRatio || 1, isHidpi ? 2 : 1);
   scale = Math.min(scale, 3840 / innerWidth, 2160 / innerHeight);
   const w = Math.max(640, Math.round(innerWidth * scale)) & ~1;
   const h = Math.max(480, Math.round(innerHeight * scale)) & ~1;

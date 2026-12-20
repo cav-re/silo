@@ -56,7 +56,7 @@ mod macos {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--cpus" | "--memory-mib" | "--disk-gib" | "--mac" => {
+                "--cpus" | "--memory-mib" | "--disk-gib" | "--mac" | "--display" => {
                     let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
                     flags.insert(arg, value);
                 }
@@ -97,7 +97,15 @@ mod macos {
                 } else {
                     vz::Network::Nat
                 };
-                let spec = spec(dir, node, cpus, mem_mib, flags.get("--mac").cloned())?;
+                let mut spec = spec(dir, node, cpus, mem_mib, flags.get("--mac").cloned())?;
+                if let Some(size) = flags.get("--display") {
+                    let (width, height) =
+                        size.split_once('x').ok_or("--display is WIDTHxHEIGHT")?;
+                    spec.devices.display = Some(burrow_vmm::DisplaySpec {
+                        width: width.parse()?,
+                        height: height.parse()?,
+                    });
+                }
                 runtime()?.block_on(run(spec))
             }
             (Some("gui"), Some(dir), _) => gui::run(&spec(dir, node, cpus, mem_mib, None)?),

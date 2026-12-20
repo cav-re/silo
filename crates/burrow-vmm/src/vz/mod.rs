@@ -67,11 +67,12 @@ const DISK_SYNCHRONIZATION: VZDiskImageSynchronizationMode = VZDiskImageSynchron
 pub use crate::VZ_SAVE_FILE as SAVE_FILE;
 
 /// The display device a guest is given. Shown or not, a macOS guest gets the
-/// same one, Apple's sample's: a saved state only restores into an identical
-/// device set, and WindowServer wants a display to lay the login session out
-/// on. A shown guest is offered its own resolution once it is watched
-/// ([`display`]).
-const DISPLAY: (isize, isize, isize) = (1920, 1200, 80);
+/// same one, since WindowServer wants a display to lay the login session out
+/// on. At 220 pixels per inch macOS takes it for a Retina display and draws
+/// two pixels per point, at this size and at every size a viewer asks for
+/// later, so 2880x1800 looks like 1440x900. A shown guest is offered its own
+/// resolution once it is watched ([`display`]).
+const DISPLAY: (isize, isize, isize) = (2880, 1800, 220);
 
 /// What a volume's drive id starts with. Volumes are attached after the
 /// system disk, in order, which is how the guest agent tells them apart: a
