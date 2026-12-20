@@ -462,14 +462,17 @@ fn install(is_starting: bool) -> std::io::Result<()> {
     let description = SERVICE_DESCRIPTIONW {
         lpDescription: description.as_mut_ptr(),
     };
-    // Restarted a second after any exit that is not a clean stop, the last
-    // action repeating for every failure after the third: an upgrade exits
-    // with a failure on purpose, and a crash should not leave the sandbox
-    // without its agent.
-    let mut actions = [SC_ACTION {
+    // Restarted after any exit that is not a clean stop, the last action
+    // repeating for every failure after the third: an upgrade exits with a
+    // failure on purpose, and a crash should not leave the sandbox without its
+    // agent. The first restart is at once, since the host is waiting on that
+    // upgrade; a second within the reset period waits a second, so a crashing
+    // agent does not spin.
+    let restart = |delay| SC_ACTION {
         Type: SC_ACTION_RESTART,
-        Delay: 1000,
-    }; 3];
+        Delay: delay,
+    };
+    let mut actions = [restart(0), restart(1000), restart(1000)];
     let failure = SERVICE_FAILURE_ACTIONSW {
         dwResetPeriod: 86_400,
         lpRebootMsg: std::ptr::null_mut(),
