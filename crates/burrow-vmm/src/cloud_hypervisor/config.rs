@@ -42,7 +42,9 @@ const MIB: u64 = 1024 * 1024;
 /// `sparse` offers `VIRTIO_BLK_F_DISCARD` where the image's filesystem can
 /// punch holes, and leaves the image unallocated where the guest has not
 /// written: a discard punches the range out of the file, so blocks the guest
-/// frees go back to the host. A discard counts one operation against the
+/// frees go back to the host. Only a writable disk asks for it: Cloud
+/// Hypervisor probes for holes with `fallocate`, which a read-only image
+/// refuses, and it would warn on every boot. A discard counts one operation against the
 /// limiter and no bytes. Punching a hole in a reflinked image releases only
 /// that file's share of the blocks.
 pub(crate) fn disk(
@@ -61,7 +63,7 @@ pub(crate) fn disk(
         "readonly": drive.is_read_only,
         "direct": is_linux,
         "image_type": "Raw",
-        "sparse": true,
+        "sparse": !drive.is_read_only,
         // What a Windows guest finds a volume's disk by.
         "serial": drive.id,
     });
@@ -599,6 +601,13 @@ mod tests {
         assert_eq!(hotplugged["num_queues"], 2);
         assert_eq!(hotplugged["sparse"], true);
         assert_eq!(hotplugged.as_object().unwrap().len(), 9);
+        let read_only = disk(
+            &crate::DriveSpec::root_ro("rootfs.ext4"),
+            Guest::LINUX,
+            2,
+            &Default::default(),
+        );
+        assert_eq!(read_only["sparse"], false);
     }
 
     /// A Linux guest finds its disks by order, so the order is the spec's; a
