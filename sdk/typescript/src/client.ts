@@ -185,7 +185,7 @@ export class Sandboxes {
    *
    * ```ts
    * for await (const sandbox of burrow.sandboxes.list({ tag: "owner=ci" })) {
-   *   await sandbox.pause();
+   *   await sandbox.suspend();
    * }
    * ```
    */
@@ -340,7 +340,7 @@ const EVENT_KINDS: readonly EventKind[] = [
   "started",
   "agent_ready",
   "stopped",
-  "destroyed",
+  "deleted",
   "snapshot_created",
   "recovered",
   "ip_attached",
@@ -348,6 +348,8 @@ const EVENT_KINDS: readonly EventKind[] = [
   "memory_discarded",
   "resized",
   "slow_operation",
+  "suspended",
+  "resumed",
 ];
 
 const USAGE_STATES: readonly UsageState[] = ["running", "suspended", "stopped"];

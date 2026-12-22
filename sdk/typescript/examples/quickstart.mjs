@@ -116,15 +116,15 @@ try {
     await child.delete();
   }
 
-  // pause suspends; resume brings it back.
-  await sandbox.pause();
+  // suspend saves the memory; resume brings it back.
+  await sandbox.suspend();
   const started = Date.now();
   await sandbox.resume();
   console.log("resumed in:", `${Date.now() - started}ms`);
   console.log("file survived:", (await sandbox.readFile("/work/hello.sh", "utf8")).trim());
 
   // Auto-resume: a call on a suspended sandbox resumes it and retries once.
-  await sandbox.pause();
+  await sandbox.suspend();
   const revived = await sandbox.execFile("cat", ["/work/hello.sh"]);
   console.log("auto-resumed:", revived.stdout.trim());
 } finally {

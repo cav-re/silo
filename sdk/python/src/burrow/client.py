@@ -650,7 +650,7 @@ class Burrow:
         keep_pinned: bool = False,
     ) -> DrainResult:
         """Stops (or resumes) placing new sandboxes on a node; `suspend` also
-        pauses every sandbox it runs. Refused while sandboxes on it hold public
+        suspends every sandbox it runs. Refused while sandboxes on it hold public
         IPs, unless `keep_pinned` leaves them there."""
         res = self._transport.unary(
             "DrainNode",

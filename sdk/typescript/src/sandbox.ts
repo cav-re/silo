@@ -138,7 +138,7 @@ const STATES: readonly SandboxState[] = [
   "running",
   "suspended",
   "stopped",
-  "destroyed",
+  "deleted",
   "failed",
 ];
 const SESSION_STARTS: readonly SessionStart[] = ["boot", "restore", "resume"];
@@ -160,6 +160,18 @@ const RESOURCE_CHANGES: readonly ResourceChange[] = [
   "pending",
   "refused",
 ];
+
+/**
+ * The state to show a reader, as the CLI shows it: `lost` for a sandbox whose
+ * node has missed its heartbeats, `starting` for one running with a guest that
+ * has not answered yet, and its state otherwise.
+ */
+function displayStateOf(raw: any): string {
+  if (raw.isUnreachable) return "lost";
+  const state = Sandbox.stateOf(raw.state);
+  if (raw.isAgentUnconfirmed && state === "running") return "starting";
+  return state;
+}
 
 /** @internal One `Sandbox` record as the SDK reports it. */
 export function toSandboxInfo(raw: any): SandboxInfo {
@@ -200,6 +212,7 @@ export function toSandboxInfo(raw: any): SandboxInfo {
     checkpointKind: Number(raw.checkpointAtUnixMs ?? 0) > 0 ? checkpointKindOf(raw.checkpointKind) : null,
     memoryDiscarded: Boolean(raw.isMemoryDiscarded),
     memoryDiscardedReason: raw.memoryDiscardedReason ?? "",
+    displayState: displayStateOf(raw),
     remoteDesktop: raw.remoteDesktop
       ? {
           username: raw.remoteDesktop.username ?? "",
@@ -386,8 +399,8 @@ export class Sandbox {
   private defaultUser = "";
   /** Called after this handle resumes the sandbox, including auto-resume. */
   private readonly onResume?: (sandbox: Sandbox) => void | Promise<void>;
-  /** Set by {@link delete}: a destroyed sandbox has nothing left to call. */
-  private destroyed = false;
+  /** Set by {@link delete}: a deleted sandbox has nothing left to call. */
+  private deleted = false;
   /** What the file and command methods reach the sandbox through, read live. */
   private readonly guest: GuestLink;
 
@@ -530,7 +543,7 @@ export class Sandbox {
    *
    * ```ts
    * for await (const sandbox of Sandbox.list({ tag: "owner=ci" })) {
-   *   await sandbox.pause();
+   *   await sandbox.suspend();
    * }
    * ```
    */
@@ -559,7 +572,7 @@ export class Sandbox {
    * the alternative is an obscure transport failure some calls later.
    */
   private assertLive(): void {
-    if (this.destroyed) {
+    if (this.deleted) {
       throw new BurrowError(`sandbox ${this.id} was deleted`, "failed_precondition");
     }
   }
@@ -594,7 +607,7 @@ export class Sandbox {
    * Whether the node hosting this sandbox has missed its heartbeats. When
    * true, `state` is a stale reading and calls fail with `unavailable` until
    * it returns. `delete()` still works: the orchestrator drops the sandbox on
-   * its own word and destroys it if the node comes back.
+   * its own word and deletes it if the node comes back.
    */
   get unreachable(): boolean {
     return this.info.unreachable;
@@ -660,7 +673,7 @@ export class Sandbox {
   /**
    * What the sandbox has consumed, as of the last call that returned its
    * record; {@link refresh} for a current reading. Accumulated across every VM
-   * it has run, so a pause and a resume do not reset it.
+   * it has run, so a suspend and a resume do not reset it.
    */
   get usage(): Usage {
     return this.info.usage;
@@ -1861,10 +1874,10 @@ export class Sandbox {
    * Hypervisor on x86_64. Memory moves between what the sandbox booted with
    * and its `maxMemoryMib`; more is admitted against the node's memory like a
    * create. A guest unplugs only memory it can empty, so a shrink can come
-   * back `partial`, its `value` being where it stopped. A shut-down one
-   * ({@link stop}) takes everything: vCPUs and memory on its next boot, and
+   * back `partial`, its `value` being where it stopped. A stopped one
+   * ({@link stop}) takes everything: vCPUs and memory on its next start, and
    * its disk at once, shrunk by a helper VM that checks the filesystem first.
-   * A suspended sandbox takes none of it unless `boot` is set. A sandbox
+   * A suspended sandbox takes none of it unless `start` is set. A sandbox
    * that is not running is resized only if the new shape fits its node, and
    * otherwise throws `resource_exhausted` with nothing changed. The host
    * limits (`cpus`, `reservedCpus`, `cpuShares`, `cpusetCpus`, `blkioWeight`)
@@ -1901,7 +1914,7 @@ export class Sandbox {
         cpuShares: options.cpuShares,
         cpusetCpus: options.cpusetCpus,
         blkioWeight: options.blkioWeight,
-        boot: options.boot,
+        boot: options.start,
       },
       // A shrink boots a helper VM that checks the filesystem first.
       { ...options, timeoutMs: options.timeoutMs ?? 600_000 },
@@ -2057,18 +2070,21 @@ export class Sandbox {
   }
 
   /**
-   * Snapshots the sandbox to disk and stops its VM. It keeps its filesystem,
-   * its address and its memory, and rejects commands until it is resumed;
-   * {@link delete} destroys one instead.
+   * Saves the sandbox's memory and disks and ends its VM, leaving it
+   * `suspended`. It keeps its filesystem, its address and its memory, and
+   * rejects commands until it is resumed. Every guest OS and hypervisor
+   * suspends; a macOS sandbox's saved memory restores only on the Mac that
+   * wrote it.
    */
-  pause(options: CallOptions = {}): Promise<SandboxInfo> {
-    return this.mutate("PauseSandbox", { sandboxId: this.id }, options);
+  suspend(options: CallOptions = {}): Promise<SandboxInfo> {
+    return this.mutate("SuspendSandbox", { sandboxId: this.id }, options);
   }
 
   /**
-   * Restores a suspended sandbox, typically in a few hundred milliseconds.
-   * One that was stopped has no memory to restore and is refused with
-   * `failed_precondition`; {@link start} it instead.
+   * Restores a suspended sandbox's memory, typically in a few hundred
+   * milliseconds, so its processes carry on. One that was stopped has no
+   * memory to restore and is refused with `failed_precondition`;
+   * {@link start} it instead.
    *
    * Every resume this handle performs goes through here, auto-resume included,
    * so this is the one place `onResume` has to fire.
@@ -2080,8 +2096,9 @@ export class Sandbox {
   }
 
   /**
-   * Shuts the VM down, keeping the writable disk and volumes. Unlike
-   * {@link pause}, nothing in memory survives: processes end, and {@link start}
+   * Shuts the VM down, keeping the writable disk and volumes, leaving it
+   * `stopped`. Unlike {@link suspend}, nothing in memory survives: processes
+   * end, and {@link start}
    * runs the image's init again on the same disk. For a Sandbox Kit template
    * that is the stop and start its spec describes, and the Kit's startup hooks
    * run again on the way up.
@@ -2138,7 +2155,7 @@ export class Sandbox {
   /**
    * Every VM this sandbox has run, newest first.
    *
-   * A sandbox outlives its VMs: {@link pause} ends one and {@link resume}
+   * A sandbox outlives its VMs: {@link suspend} ends one and {@link resume}
    * starts the next. The node keeps only the most recent sessions of each
    * sandbox, and drops them all when the sandbox is deleted.
    *
@@ -2345,7 +2362,7 @@ export class Sandbox {
   }
 
   /**
-   * Destroys the sandbox and everything in it. The handle is inert
+   * Deletes the sandbox and everything in it. The handle is inert
    * afterwards: every later call throws rather than failing obscurely against
    * an id that is no longer anywhere.
    */
@@ -2353,18 +2370,18 @@ export class Sandbox {
     try {
       await this.call("DeleteSandbox", { sandboxId: this.id }, options);
     } finally {
-      this.destroyed = true;
+      this.deleted = true;
       if (this.owned) this.transport.close();
     }
   }
 
-  /** Releases the connection without destroying the sandbox. */
+  /** Releases the connection without deleting the sandbox. */
   close(): void {
     if (this.owned) this.transport.close();
   }
 
   /**
-   * Destroys the sandbox when it leaves scope.
+   * Deletes the sandbox when it leaves scope.
    *
    * ```ts
    * await using sandbox = await Sandbox.create({ template: "python" });

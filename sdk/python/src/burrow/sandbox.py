@@ -72,6 +72,17 @@ def _state_of(state: int) -> str:
     return label(common_pb2.SandboxState, state, "SANDBOX_STATE_") or "unknown"
 
 
+def _display_state_of(raw: common_pb2.Sandbox) -> str:
+    """The state to show a reader, as the CLI shows it: "lost" for a sandbox
+    whose node has missed its heartbeats, "starting" for one running with a
+    guest that has not answered yet, and its state otherwise."""
+    if raw.is_unreachable:
+        return "lost"
+    if raw.is_agent_unconfirmed and raw.state == common_pb2.SANDBOX_STATE_RUNNING:
+        return "starting"
+    return _state_of(raw.state)
+
+
 def _to_resource_outcome(raw: api_pb2.ResourceOutcome) -> ResourceOutcome:
     return ResourceOutcome(
         change=label(api_pb2.ResourceChange, raw.change, "RESOURCE_CHANGE_"),
@@ -162,6 +173,7 @@ def _to_sandbox_info(raw: common_pb2.Sandbox) -> SandboxInfo:
         display=(raw.display.width, raw.display.height) if raw.HasField("display") else None,
         memory_discarded=raw.is_memory_discarded,
         memory_discarded_reason=raw.memory_discarded_reason,
+        display_state=_display_state_of(raw),
     )
 
 
@@ -364,8 +376,8 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         self._default_user = ""
         # Called after this handle resumes the sandbox, including auto-resume.
         self._on_resume: Optional[Callable[["Sandbox"], Any]] = None
-        # Set by `delete`: a destroyed sandbox has nothing left to call.
-        self._destroyed = False
+        # Set by `delete`: a deleted sandbox has nothing left to call.
+        self._deleted = False
         self._closed = False
         # pathlib's and subprocess's classes, bound to this handle.
         self.Path = type("Path", (SandboxPath,), {"__slots__": (), "_sandbox": self})
@@ -375,7 +387,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         """Refuses a call on a deleted sandbox. `delete` released the
         connection, so the alternative is an obscure transport failure some
         calls later."""
-        if self._destroyed:
+        if self._deleted:
             raise BurrowError(f"sandbox {self.id} was deleted", "failed_precondition")
 
     @staticmethod
@@ -460,7 +472,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
 
         ```python
         for sandbox in Sandbox.list(tag="owner=ci"):
-            sandbox.pause()
+            sandbox.suspend()
         ```
 
         The handles share one connection, released once the last of them is
@@ -511,7 +523,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
 
         When true, `state` is a stale reading and calls fail with
         `unavailable` until it returns. `delete()` still works: the
-        orchestrator drops the sandbox on its own word and destroys it if the
+        orchestrator drops the sandbox on its own word and deletes it if the
         node comes back.
         """
         return self._info.unreachable
@@ -580,7 +592,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
     def usage(self) -> Usage:
         """What the sandbox has consumed, as of the last call that returned its
         record; `refresh` for a current reading. Accumulated across every VM it
-        has run, so a pause and a resume do not reset it."""
+        has run, so a suspend and a resume do not reset it."""
         return self._info.usage
 
     @property
@@ -1405,7 +1417,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         cpu_shares: Optional[int] = None,
         cpuset_cpus: Optional[str] = None,
         blkio_weight: Optional[int] = None,
-        boot: bool = False,
+        start: bool = False,
     ) -> ResourcesUpdate:
         """Changes the sandbox's vCPUs, memory, root disk and host limits. An
         omitted field is left as it is.
@@ -1418,10 +1430,10 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         shrink can come back "partial", its `value` being where it stopped. A
         stopped one (`stop`) takes everything: vCPUs and memory on its next
         start, and its disk at once, shrunk by a helper VM that checks the
-        filesystem first. A suspended sandbox takes none of it unless `boot`
+        filesystem first. A suspended sandbox takes none of it unless `start`
         is set. A sandbox that is not running is resized only if the new
         shape fits its node, and otherwise raises `resource_exhausted` with
-        nothing changed. `boot=True` resizes one that is not running and
+        nothing changed. `start=True` resizes one that is not running and
         starts it in the same call, a suspended one being resumed and stopped
         cleanly first, once the shape is known to fit. The host limits
         (`cpus`, `reserved_cpus`, `cpu_shares`, `cpuset_cpus`,
@@ -1460,7 +1472,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
                 cpu_shares=cpu_shares,
                 cpuset_cpus=cpuset_cpus,
                 blkio_weight=blkio_weight,
-                boot=boot,
+                boot=start,
             ),
             # A shrink boots a helper VM that checks the filesystem first.
             600.0,
@@ -1568,16 +1580,19 @@ class Sandbox(ShutilMixin, SubprocessMixin):
             request.fs.CopyFrom(fs_wire)
         return self._apply("UpdateAccessPolicy", request)
 
-    def pause(self) -> SandboxInfo:
-        """Snapshots the sandbox to disk and stops its VM. It keeps its
-        filesystem, its address and its memory, and rejects commands until it
-        is resumed; `delete` destroys one instead."""
-        return self._apply("PauseSandbox", api_pb2.SandboxRef(sandbox_id=self.id))
+    def suspend(self) -> SandboxInfo:
+        """Saves the sandbox's memory and disks and ends its VM, leaving it
+        "suspended". It keeps its filesystem, its address and its memory, and
+        rejects commands until it is resumed. Every guest OS and hypervisor
+        suspends; a macOS sandbox's saved memory restores only on the Mac that
+        wrote it."""
+        return self._apply("SuspendSandbox", api_pb2.SandboxRef(sandbox_id=self.id))
 
     def resume(self) -> SandboxInfo:
-        """Restores a paused sandbox, typically in a few hundred milliseconds.
-        One that was stopped has no memory to restore and is refused with
-        FAILED_PRECONDITION; `start` it instead.
+        """Restores a suspended sandbox's memory, typically in a few hundred
+        milliseconds, so its processes carry on. One that was stopped has no
+        memory to restore and is refused with FAILED_PRECONDITION; `start` it
+        instead.
 
         Every resume this handle performs goes through here, auto-resume
         included, so this is the one place `on_resume` has to fire.
@@ -1588,8 +1603,9 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         return info
 
     def stop(self) -> SandboxInfo:
-        """Shuts the VM down, keeping the writable disk and volumes. Unlike
-        `pause`, nothing in memory survives: processes end, and `start` runs
+        """Shuts the VM down, keeping the writable disk and volumes, leaving it
+        "stopped". Unlike `suspend`, nothing in memory survives: processes
+        end, and `start` runs
         the image's init again on the same disk. For a Sandbox Kit template
         that is the stop and start its spec describes, and the Kit's startup
         hooks run again on the way up."""
@@ -1658,7 +1674,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
     def list_sessions(self) -> List[Session]:
         """Every VM this sandbox has run, newest first.
 
-        A sandbox outlives its VMs: `pause` ends one and `resume` starts the
+        A sandbox outlives its VMs: `suspend` ends one and `resume` starts the
         next. The node keeps only the most recent sessions of each sandbox, and
         drops them all when the sandbox is deleted.
         """
@@ -1826,7 +1842,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
     ) -> SandboxInfo:
         """Moves the sandbox to another node through the object store.
 
-        A running sandbox is paused, carried over and resumed. It keeps its
+        A running sandbox is suspended, carried over and resumed. It keeps its
         id, name and policy and gets an address on the new node. `node_id`
         names the destination; otherwise it is placed like a create, on a node
         carrying `node_labels`. Durable volumes it mounts move with it; one
@@ -1850,7 +1866,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         """Saves the sandbox's state as a snapshot object and keeps running.
 
         The guest is paused only long enough to write its state. Unlike the
-        sandbox's own pause state, which dies with it, a snapshot outlives its
+        sandbox's own suspend state, which dies with it, a snapshot outlives its
         source and can start any number of new sandboxes:
 
         ```python
@@ -1871,18 +1887,18 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         return Snapshot(self._transport.retain(), raw)
 
     def delete(self) -> None:
-        """Destroys the sandbox and everything in it. The handle is inert
+        """Deletes the sandbox and everything in it. The handle is inert
         afterwards: every later call raises rather than failing obscurely
         against an id that is no longer anywhere."""
         self._assert_live()
         try:
             self._transport.unary("DeleteSandbox", api_pb2.SandboxRef(sandbox_id=self.id))
         finally:
-            self._destroyed = True
+            self._deleted = True
             self.close()
 
     def close(self) -> None:
-        """Releases this handle's share of the connection without destroying
+        """Releases this handle's share of the connection without deleting
         the sandbox. Closing twice does nothing more."""
         if self._owned and not self._closed:
             self._closed = True
@@ -1890,7 +1906,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
 
     @contextlib.contextmanager
     def deleting(self) -> Iterator["Sandbox"]:
-        """Destroys the sandbox when the block ends.
+        """Deletes the sandbox when the block ends.
 
         ```python
         with Sandbox.create(template="python").deleting() as sandbox:
@@ -1907,7 +1923,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
 
     def __exit__(self, *exc: Any) -> None:
         """Releases the connection when the `with` block ends; the sandbox
-        goes on. `deleting()` is the block that destroys it."""
+        goes on. `deleting()` is the block that deletes it."""
         self.close()
 
 

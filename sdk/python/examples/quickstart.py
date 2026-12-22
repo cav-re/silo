@@ -104,15 +104,15 @@ try:
     finally:
         child.delete()
 
-    # pause suspends; resume brings it back.
-    sandbox.pause()
+    # suspend saves the memory; resume brings it back.
+    sandbox.suspend()
     started = time.monotonic()
     sandbox.resume()
     print("resumed in:", f"{(time.monotonic() - started) * 1000:.0f}ms")
     print("file survived:", sandbox.Path("/work/hello.sh").read_text().strip())
 
-    # Auto-resume: a call on a paused sandbox resumes it and retries once.
-    sandbox.pause()
+    # Auto-resume: a call on a suspended sandbox resumes it and retries once.
+    sandbox.suspend()
     revived = sandbox.check_output(["cat", "/work/hello.sh"], text=True)
     print("auto-resumed:", revived.strip())
 finally:

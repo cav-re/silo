@@ -376,7 +376,7 @@ class SandboxInfo:
     # placed only on nodes leased to this lessee.
     lessee: str = ""
     # A start or move of it waits for a slot under its lessee; `state_reason`
-    # says which and why. A remove or a stop cancels it.
+    # says which and why. A delete or a stop cancels it.
     placement_pending: bool = False
     # Why it is in its state, when the node or orchestrator says.
     state_reason: str = ""
@@ -407,6 +407,10 @@ class SandboxInfo:
     # `memory_discarded_reason` says why.
     memory_discarded: bool = False
     memory_discarded_reason: str = ""
+    # The state to show a reader: "lost" for a sandbox whose node has missed
+    # its heartbeats, "starting" for one running with a guest that has not
+    # answered yet, and `state` otherwise. The CLI shows the same.
+    display_state: str = ""
 
 
 @dataclass
@@ -470,8 +474,8 @@ class ResourceOutcome:
 
     # "live": applied to the running guest. "partial": applied to the running
     # guest in part, `value` being as far as it got and `reason` saying why it
-    # stopped. "next_boot": recorded on a shut-down sandbox for its next boot.
-    # "offline": a shut-down sandbox's disk resized now. "pending": a running
+    # stopped. "next_boot": recorded on a stopped sandbox for its next boot.
+    # "offline": a stopped sandbox's disk resized now. "pending": a running
     # guest takes it only at its next boot, and keeps `value` until then.
     # "refused": not applied, and `reason` says why. "unchanged": it already
     # had that value.
@@ -503,7 +507,7 @@ class ResourcesUpdate:
     # Present when any host limit was asked for.
     limits: Optional[LimitsOutcome] = None
     # The root filesystem's size after a disk change, in bytes. 0 when no
-    # guest has seen the disk yet: a shut-down sandbox grown, whose guest fills
+    # guest has seen the disk yet: a stopped sandbox grown, whose guest fills
     # it on its next boot.
     filesystem_bytes: int = 0
 
@@ -520,7 +524,7 @@ class Session:
     # "boot", "restore" or "resume".
     started_by: str
     # "suspended", "deleted", "stopped", "guest_exited", "crashed", "failed",
-    # "unknown", or "" while open. "stopped" is a shutdown through the API,
+    # "unknown", or "" while open. "stopped" is a stop through the API,
     # "guest_exited" a guest that powered off, halted, rebooted without
     # systemd or panicked, "crashed" a VMM that was killed or failed.
     ended_by: str
@@ -860,7 +864,8 @@ class LifecycleEvent:
     node_seq: int
     at: datetime
     sandbox_id: str
-    # "created", "started", "agent_ready", "stopped", "destroyed",
+    # "created", "suspended", "resumed", "stopped", "started" (a cold boot
+    # or a restore from a fork or a snapshot), "agent_ready", "deleted",
     # "snapshot_created", "recovered" for each sandbox a node found on
     # restart, "ip_attached" and "ip_detached" with the address as detail,
     # "memory_discarded" with why saved memory could not be restored, or

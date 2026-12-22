@@ -9,7 +9,7 @@ export type SandboxState =
   | "running"
   | "suspended"
   | "stopped"
-  | "destroyed"
+  | "deleted"
   | "failed"
   | "unknown";
 
@@ -513,7 +513,7 @@ export interface BandwidthUpdate {
 /**
  * What a sandbox has actually consumed.
  *
- * Accumulated across every VM it has run, so a pause and a resume do not
+ * Accumulated across every VM it has run, so a suspend and a resume do not
  * reset it. A sandbox that has not run anything reports zeroes.
  */
 export interface Usage {
@@ -558,14 +558,14 @@ export interface ResourceUpdateOptions extends CallOptions {
    * suspended one is resumed and stopped cleanly first, once the new shape
    * is known to fit its node.
    */
-  boot?: boolean;
+  start?: boolean;
 }
 
 /**
  * What became of one field. `live`: applied to the running guest. `partial`:
  * applied to the running guest in part, `value` being as far as it got and
- * `reason` saying why it stopped. `next_boot`: recorded on a shut-down sandbox
- * for its next boot. `offline`: a shut-down sandbox's disk resized now.
+ * `reason` saying why it stopped. `next_boot`: recorded on a stopped sandbox
+ * for its next boot. `offline`: a stopped sandbox's disk resized now.
  * `pending`: a running guest takes it only at its next boot, and keeps
  * `value` until then. `refused`: not applied, and `reason` says why. `unchanged`: it already had
  * that value.
@@ -611,7 +611,7 @@ export interface ResourcesUpdate {
   limits?: LimitsOutcome;
   /**
    * The root filesystem's size after a disk change, in bytes. 0 when no guest
-   * has seen the disk yet: a shut-down sandbox grown, whose guest fills it on
+   * has seen the disk yet: a stopped sandbox grown, whose guest fills it on
    * its next boot.
    */
   filesystemBytes: number;
@@ -620,7 +620,7 @@ export interface ResourcesUpdate {
 /**
  * One VM boot inside a sandbox's life.
  *
- * A sandbox outlives its VMs: a pause ends one and a resume starts the next,
+ * A sandbox outlives its VMs: a suspend ends one and a resume starts the next,
  * and a fork or a create from a snapshot starts one from state written
  * elsewhere.
  */
@@ -645,7 +645,7 @@ export interface Session {
 export type SessionStart = "boot" | "restore" | "resume" | "unknown";
 
 /**
- * How a VM stopped. `stopped` is a shutdown through the API; `guest_exited` a
+ * How a VM stopped. `stopped` is a stop through the API; `guest_exited` a
  * guest that powered off, halted, rebooted without systemd or panicked;
  * `crashed` a VMM that was killed or failed. `unknown` is a session that was
  * open when the node died.
@@ -752,6 +752,12 @@ export interface SandboxInfo {
    */
   memoryDiscarded: boolean;
   memoryDiscardedReason: string;
+  /**
+   * The state to show a reader: `lost` for a sandbox whose node has missed
+   * its heartbeats, `starting` for one running with a guest that has not
+   * answered yet, and `state` otherwise. The CLI shows the same.
+   */
+  displayState: string;
 }
 
 /** A dedicated public address, as the orchestrator records it. */
@@ -1671,7 +1677,11 @@ export interface AuditQuery extends CallOptions {
 }
 
 /**
- * What happened to a sandbox. `recovered` is one a node found on restart;
+ * What happened to a sandbox. Lifecycle events are named after the
+ * transition: `suspended` and `resumed` for a suspend and a resume, `stopped`
+ * and `started` for a stop and a cold start (`started` also for a VM restored
+ * from a fork or a snapshot, and `stopped` for a guest that shut itself down
+ * or crashed). `recovered` is one a node found on restart;
  * `ip_attached` and `ip_detached` carry the address as their detail, and
  * `memory_discarded` why saved memory could not be restored. `resized` is a
  * running sandbox's vCPUs or memory changing, with the new shape.
@@ -1680,10 +1690,12 @@ export interface AuditQuery extends CallOptions {
  */
 export type EventKind =
   | "created"
+  | "suspended"
+  | "resumed"
+  | "stopped"
   | "started"
   | "agent_ready"
-  | "stopped"
-  | "destroyed"
+  | "deleted"
   | "snapshot_created"
   | "recovered"
   | "ip_attached"
@@ -1738,8 +1750,8 @@ export interface EventsOptions extends CallOptions {
 }
 
 /**
- * What a sandbox was doing over an interval. Coarser than its state: paused
- * and suspended both hold memory and no cpu, failed and stopped both hold a
+ * What a sandbox was doing over an interval. Coarser than its state: a
+ * suspended sandbox holds memory and no cpu, failed and stopped both hold a
  * disk and nothing else.
  */
 export type UsageState = "running" | "suspended" | "stopped" | "unknown";

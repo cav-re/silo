@@ -117,8 +117,8 @@ class BurrowStub:
                 request_serializer=api__pb2.SandboxRef.SerializeToString,
                 response_deserializer=api__pb2.DeleteSandboxResponse.FromString,
                 _registered_method=True)
-        self.PauseSandbox = channel.unary_unary(
-                '/burrow.api.v1.Burrow/PauseSandbox',
+        self.SuspendSandbox = channel.unary_unary(
+                '/burrow.api.v1.Burrow/SuspendSandbox',
                 request_serializer=api__pb2.SandboxRef.SerializeToString,
                 response_deserializer=common__pb2.Sandbox.FromString,
                 _registered_method=True)
@@ -585,36 +585,45 @@ class BurrowServicer:
         raise NotImplementedError('Method not implemented!')
 
     def DeleteSandbox(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Delete a sandbox in any state, with its disks, saved memory and stored
+        state. It ends in DELETED.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def PauseSandbox(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+    def SuspendSandbox(self, request, context):
+        """Save a running sandbox's memory and disks and end its VM. It ends in
+        SUSPENDED, and ResumeSandbox carries on from the saved instant. Every
+        guest OS and hypervisor. macOS: the saved memory restores only on the
+        Mac that wrote it.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def ResumeSandbox(self, request, context):
-        """FAILED_PRECONDITION for a sandbox that was shut down, which has no memory
-        to resume: StartSandbox boots it.
+        """Restore a suspended sandbox's memory, so its processes carry on. It ends
+        in RUNNING. FAILED_PRECONDITION for a stopped sandbox, which has no
+        memory to resume: StartSandbox boots it.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def StopSandbox(self, request, context):
-        """Shut the VM down, keeping the writable disk and volumes, and boot it
-        again. Unlike pause and resume, the guest's processes do not survive and
-        a Kit's startup hooks run again on the way up.
+        """Shut the VM down, keeping the writable disk and volumes. It ends in
+        STOPPED. Unlike a suspend, the guest's processes do not survive. A
+        suspended sandbox is resumed first and shut down from there.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def StartSandbox(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Cold-boot a stopped sandbox on its kept disk and volumes. It ends in
+        RUNNING, and a Kit's startup hooks run again on the way up.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -1177,8 +1186,8 @@ def add_BurrowServicer_to_server(servicer, server):
                     request_deserializer=api__pb2.SandboxRef.FromString,
                     response_serializer=api__pb2.DeleteSandboxResponse.SerializeToString,
             ),
-            'PauseSandbox': grpc.unary_unary_rpc_method_handler(
-                    servicer.PauseSandbox,
+            'SuspendSandbox': grpc.unary_unary_rpc_method_handler(
+                    servicer.SuspendSandbox,
                     request_deserializer=api__pb2.SandboxRef.FromString,
                     response_serializer=common__pb2.Sandbox.SerializeToString,
             ),
@@ -1973,7 +1982,7 @@ class Burrow:
             _registered_method=True)
 
     @staticmethod
-    def PauseSandbox(request,
+    def SuspendSandbox(request,
             target,
             options=(),
             channel_credentials=None,
@@ -1986,7 +1995,7 @@ class Burrow:
         return grpc.experimental.unary_unary(
             request,
             target,
-            '/burrow.api.v1.Burrow/PauseSandbox',
+            '/burrow.api.v1.Burrow/SuspendSandbox',
             api__pb2.SandboxRef.SerializeToString,
             common__pb2.Sandbox.FromString,
             options,
