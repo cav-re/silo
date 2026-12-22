@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::{BearerAuth, Client, Renewal, now_ms};
+use crate::client::{BearerAuth, Client, Renewal, now_ms};
 
 /// How long a fresh connection may stay silent and still be taken for RFB.
 const SNIFF: Duration = Duration::from_millis(300);
