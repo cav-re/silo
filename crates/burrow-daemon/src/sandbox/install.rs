@@ -17,6 +17,8 @@ use super::SandboxManager;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// How often progress is reported while Windows installs.
 const PROGRESS_EVERY: Duration = Duration::from_secs(60);
+/// How long the online scan of the installed volume may take.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long the guest gets to power off once asked.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 /// The install disk, beside the disk Windows is installed on.
@@ -213,22 +215,19 @@ async fn drive(
         .health(burrow_proto::guest::v1::GuestHealthRequest {})
         .await
         .map_err(|err| Status::unavailable(format!("the agent's health: {}", err.message())))?;
-    let start = burrow_proto::guest::v1::ExecInput {
-        input: Some(burrow_proto::guest::v1::exec_input::Input::Start(
-            burrow_proto::guest::v1::ExecStart {
-                cmd: ["shutdown.exe", "/s", "/t", "0"].map(String::from).to_vec(),
-                ..Default::default()
-            },
-        )),
-    };
+    // Windows can leave its volume marked for an online scan, which keeps
+    // it dirty at every shutdown until one runs; the node then could not
+    // write a sandbox's name into the disk before its first boot. The scan
+    // runs now, while the guest is up, and its outcome is Windows' own.
+    say("scanning the Windows volume".into());
+    run(&mut agent, &["chkdsk.exe", "C:", "/scan"], SCAN_TIMEOUT).await;
     // The agent goes down with the guest, so the command may never report
     // back.
-    let _ = tokio::time::timeout(Duration::from_secs(30), async {
-        use tokio_stream::StreamExt as _;
-        let mut output = agent.exec(tokio_stream::iter([start])).await?.into_inner();
-        while output.next().await.is_some() {}
-        Ok::<_, Status>(())
-    })
+    run(
+        &mut agent,
+        &["shutdown.exe", "/s", "/t", "0"],
+        Duration::from_secs(30),
+    )
     .await;
     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
     while !vm.has_exited() {
@@ -241,4 +240,28 @@ async fn drive(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     Ok(())
+}
+
+/// Runs `cmd` in the guest and waits up to `timeout` for it to finish,
+/// whatever it answers.
+async fn run(
+    agent: &mut burrow_proto::guest::v1::guest_client::GuestClient<tonic::transport::Channel>,
+    cmd: &[&str],
+    timeout: Duration,
+) {
+    let start = burrow_proto::guest::v1::ExecInput {
+        input: Some(burrow_proto::guest::v1::exec_input::Input::Start(
+            burrow_proto::guest::v1::ExecStart {
+                cmd: cmd.iter().map(|arg| arg.to_string()).collect(),
+                ..Default::default()
+            },
+        )),
+    };
+    let _ = tokio::time::timeout(timeout, async {
+        use tokio_stream::StreamExt as _;
+        let mut output = agent.exec(tokio_stream::iter([start])).await?.into_inner();
+        while output.next().await.is_some() {}
+        Ok::<_, Status>(())
+    })
+    .await;
 }
