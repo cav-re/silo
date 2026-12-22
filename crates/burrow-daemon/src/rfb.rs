@@ -28,8 +28,8 @@ use burrow_display::Rect;
 use burrow_display::client::Frame;
 use burrow_display::gpu::{CursorImage, Format};
 use burrow_display::input::{
-    ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, EV_REL, InputEvent, REL_HWHEEL,
-    REL_WHEEL, tablet_axis,
+    ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, InputEvent, REL_HWHEEL,
+    REL_WHEEL, notches, tablet_axis,
 };
 use flate2::{Compress, Compression, FlushCompress};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -765,7 +765,7 @@ impl Session {
             (6, REL_HWHEEL, 1),
         ] {
             if pressed & (1 << bit) != 0 {
-                events.push(InputEvent::new(EV_REL, code, value));
+                events.extend(notches(code, value));
             }
         }
         self.buttons = buttons;

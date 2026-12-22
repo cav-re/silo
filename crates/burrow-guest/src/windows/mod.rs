@@ -43,7 +43,7 @@ mod win;
 
 #[cfg(windows)]
 pub use handshake::{
-    clear_network, handshake, is_clock_disciplined, restore_network, root_disk, set_clock,
+    clear_network, handshake, is_clock_disciplined, restore_network, root_disk, scroll, set_clock,
     set_cpus, set_public_addresses,
 };
 #[cfg(windows)]

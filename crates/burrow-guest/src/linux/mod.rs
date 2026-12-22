@@ -106,6 +106,12 @@ pub async fn set_cpus(online: u32) -> Result<u32, Status> {
     cpus::set(online).await
 }
 
+pub async fn scroll(_events: tonic::Streaming<guestpb::ScrollEvent>) -> Result<(), Status> {
+    Err(Status::unimplemented(
+        "a Linux guest is scrolled through its display's wheel",
+    ))
+}
+
 pub async fn root_disk(req: guestpb::RootDiskRequest) -> Result<guestpb::RootDiskResponse, Status> {
     use guestpb::root_disk_request::Op;
     let op = Op::try_from(req.op).unwrap_or(Op::Unspecified);

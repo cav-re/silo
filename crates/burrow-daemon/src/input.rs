@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use api::input_request::Action;
 use burrow_display::input::{
-    ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, EV_REL, InputEvent, REL_HWHEEL,
-    REL_WHEEL, tablet_axis,
+    ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, InputEvent, REL_HWHEEL,
+    REL_WHEEL, notches, tablet_axis,
 };
 use burrow_proto::api::v1 as api;
 use tokio_util::sync::CancellationToken;
@@ -114,15 +114,15 @@ pub fn plan(action: &Action, size: (u32, u32)) -> Result<Vec<Step>, String> {
             }
             move_first(&mut steps, scroll.at.as_ref(), size)?;
             // The wheel turns up for a positive value, which scrolls up.
-            let wheel = (0..scroll.dy.unsigned_abs())
-                .map(|_| InputEvent::new(EV_REL, REL_WHEEL, -scroll.dy.signum()));
-            let hwheel = (0..scroll.dx.unsigned_abs())
-                .map(|_| InputEvent::new(EV_REL, REL_HWHEEL, scroll.dx.signum()));
-            for (i, event) in wheel.chain(hwheel).enumerate() {
+            let wheel =
+                (0..scroll.dy.unsigned_abs()).map(|_| notches(REL_WHEEL, -scroll.dy.signum()));
+            let hwheel =
+                (0..scroll.dx.unsigned_abs()).map(|_| notches(REL_HWHEEL, scroll.dx.signum()));
+            for (i, events) in wheel.chain(hwheel).enumerate() {
                 if i > 0 {
                     steps.push(Step::Pause(SCROLL_GAP));
                 }
-                steps.push(Step::Events(vec![event]));
+                steps.push(Step::Events(events.to_vec()));
             }
         }
         Action::Text(text) => {

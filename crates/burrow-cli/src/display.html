@@ -456,7 +456,26 @@ function onPointer(event) {
   const [x, y] = framePoint(event);
   send(0x82, [2, x], [2, y], [1, buttons]);
 }
-let wheelX = 0, wheelY = 0;
+// A scroll gesture: the frame pixels built up since the last message, at
+// most one message a display frame, ended a short while after the last
+// wheel event.
+let scrollX = 0, scrollY = 0, isScrolling = false, isScrollQueued = false, scrollEnd = 0;
+function flushScroll() {
+  isScrollQueued = false;
+  const clamp = (v) => Math.max(-32767, Math.min(32767, Math.trunc(v)));
+  const dx = clamp(scrollX), dy = clamp(scrollY);
+  if (isScrolling && !dx && !dy) return;
+  scrollX -= dx;
+  scrollY -= dy;
+  send(0x89, [2, dx], [2, dy], [1, isScrolling ? 2 : 1]);
+  isScrolling = true;
+}
+function endScroll() {
+  if (isScrollQueued) flushScroll();
+  if (isScrolling) send(0x89, [2, 0], [2, 0], [1, 3]);
+  isScrolling = false;
+  scrollX = scrollY = 0;
+}
 for (const element of [canvas, video]) {
 element.addEventListener("pointermove", onPointer);
 element.addEventListener("pointerdown", (event) => {
@@ -467,17 +486,18 @@ element.addEventListener("pointerdown", (event) => {
 element.addEventListener("pointerup", onPointer);
 element.addEventListener("contextmenu", (event) => event.preventDefault());
 element.addEventListener("wheel", (event) => {
-  if (!control) return;
+  if (!control || !width) return;
   event.preventDefault();
   const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 400 : 1;
-  wheelX += event.deltaX * unit;
-  wheelY += event.deltaY * unit;
-  const dx = Math.trunc(wheelX / 50), dy = Math.trunc(wheelY / 50);
-  if (dx || dy) {
-    wheelX -= dx * 50;
-    wheelY -= dy * 50;
-    send(0x83, [2, dx], [2, -dy]);
+  const rect = surface.getBoundingClientRect();
+  scrollX += (event.deltaX * unit * width) / rect.width;
+  scrollY += (event.deltaY * unit * height) / rect.height;
+  if (!isScrollQueued) {
+    isScrollQueued = true;
+    requestAnimationFrame(flushScroll);
   }
+  clearTimeout(scrollEnd);
+  scrollEnd = setTimeout(endScroll, 100);
 }, { passive: false });
 }
 

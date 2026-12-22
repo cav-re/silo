@@ -793,7 +793,7 @@ async fn derive(
 
 /// Writes onto a stopped macOS machine's Data volume what its guest cannot
 /// write for itself, before it boots cold: `pem`'s root as a trusted anchor,
-/// and Full Disk Access for the agent.
+/// and Full Disk Access and leave to post input events for the agent.
 ///
 /// A running guest keeps both from root. trustd authorizes each change to the
 /// admin trust settings again in its own process and wants an administrator
@@ -801,7 +801,8 @@ async fn derive(
 /// under SIP. On a disk nothing runs from they are plain files. The root
 /// replaces whichever one an earlier boot wrote, so a guest trusts only the
 /// root it boots with, and none when `pem` is empty. Full Disk Access is what
-/// opendirectoryd asks of a caller deleting a user.
+/// opendirectoryd asks of a caller deleting a user; posting events is how
+/// the agent scrolls the desktop smoothly.
 ///
 /// Never before a restore: the saved kernel would not know its disk changed.
 /// A failure is logged and the boot goes on without it.
@@ -810,7 +811,7 @@ pub async fn seed(workdir: &Path, pem: &str) {
     if let Err(err) = seed_disk(&workdir.join(burrow_vmm::VZ_DISK_FILE), pem).await {
         tracing::warn!(
             workdir = %workdir.display(),
-            "could not write the inspection root and the agent's Full Disk Access onto the \
+            "could not write the inspection root and the agent's privacy grants onto the \
              guest's disk: {err:#}"
         );
     }
@@ -1004,7 +1005,7 @@ async fn seed_attached(disk: &Path, whole: &str, pem: &str) -> anyhow::Result<()
     .await?;
     let written = async {
         trust_root(&mount.join(ADMIN_TRUST), pem).await?;
-        grant_full_disk_access(&mount.join(TCC_DB)).await
+        grant_agent(&mount.join(TCC_DB)).await
     }
     .await;
     let unmounted = run("diskutil", &["unmount", &mount_arg]).await;
@@ -1067,17 +1068,21 @@ fn trust_entry(der: &[u8]) -> anyhow::Result<(String, String)> {
     Ok((hex::encode_upper(sha1::Sha1::digest(der)), entry))
 }
 
-/// Gives the agent Full Disk Access by its path, which only root can write,
-/// so it survives the agent being upgraded.
+/// Gives the agent Full Disk Access and leave to post input events by its
+/// path, which only root can write, so both survive the agent being
+/// upgraded.
 #[cfg(target_os = "macos")]
-async fn grant_full_disk_access(db: &Path) -> anyhow::Result<()> {
+async fn grant_agent(db: &Path) -> anyhow::Result<()> {
     let db = db.to_string_lossy();
-    let grant = format!(
-        "insert or replace into access (service, client, client_type, auth_value, \
-         auth_reason, auth_version, csreq, flags) values \
-         ('kTCCServiceSystemPolicyAllFiles', '{AGENT_PATH}', 1, 2, 4, 1, NULL, 0)"
-    );
-    run("/usr/bin/sqlite3", &[&db, &grant]).await
+    let grant = |service: &str| {
+        format!(
+            "insert or replace into access (service, client, client_type, auth_value, \
+             auth_reason, auth_version, csreq, flags) values \
+             ('{service}', '{AGENT_PATH}', 1, 2, 4, 1, NULL, 0);"
+        )
+    };
+    let grants = grant("kTCCServiceSystemPolicyAllFiles") + &grant("kTCCServicePostEvent");
+    run("/usr/bin/sqlite3", &[&db, &grants]).await
 }
 
 #[cfg(target_os = "macos")]

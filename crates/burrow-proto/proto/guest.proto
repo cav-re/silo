@@ -33,6 +33,10 @@ service Guest {
   // sandbox can grow to and `maxcpus=` keeping those above its count
   // offline, where they stay parked in the hypervisor. Linux guests only.
   rpc SetCpus(SetCpusRequest) returns (SetCpusResponse);
+  // Scrolls the console user's desktop as a trackpad does, one event per
+  // message, until the stream ends. macOS guests whose agent may post events
+  // only; such an agent lists "scroll" in its health response.
+  rpc Scroll(stream ScrollEvent) returns (ScrollResponse);
   // Mirrors the public Exec RPC. Deliberately a separate message set from
   // burrow.api.v1 so the guest protocol can version independently of the
   // public API (guests outlive deploys: a paused sandbox resumes with the
@@ -701,6 +705,23 @@ message SyncClockResponse {
 message SetCpusRequest {
   uint32 online = 1;
 }
+
+// A step of a scroll gesture, in points: a positive `dx` scrolls right and
+// a positive `dy` down, whatever way the guest's user turns their wheel.
+message ScrollEvent {
+  double dx = 1;
+  double dy = 2;
+  ScrollPhase phase = 3;
+}
+
+enum ScrollPhase {
+  SCROLL_PHASE_UNSPECIFIED = 0;
+  SCROLL_PHASE_BEGAN = 1;
+  SCROLL_PHASE_CHANGED = 2;
+  SCROLL_PHASE_ENDED = 3;
+}
+
+message ScrollResponse {}
 
 message SetCpusResponse {
   // The vCPUs online afterwards.

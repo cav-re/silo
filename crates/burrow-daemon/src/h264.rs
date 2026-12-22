@@ -26,14 +26,18 @@
 //! - `0x81` key: Linux input code u16, down u8.
 //! - `0x82` pointer: x u16, y u16 in frame pixels, buttons u8 (bit 0 left,
 //!   bit 1 middle, bit 2 right).
-//! - `0x83` wheel: horizontal i16, vertical i16, in detents, positive right
-//!   and up.
 //! - `0x84` resize: width u16, height u16.
 //! - `0x85` keyframe request.
 //! - `0x86` ack: the last frame u32 shown.
 //! - `0x87` bitrate: kilobits per second u32, 0 to adapt.
 //! - `0x88` WebRTC offer: SDP, UTF-8, for a peer that receives one video
 //!   track. A later offer replaces the peer.
+//! - `0x89` scroll: horizontal i16, vertical i16 in frame pixels, positive
+//!   right and down, then a phase u8: 1 when a gesture begins, 2 as it goes
+//!   on and 3 when it ends. A browser sends one a display frame at most,
+//!   and ends the gesture a short while after its last scroll. A macOS
+//!   guest scrolls by exactly that distance, as with a trackpad; other
+//!   guests turn a hi-res wheel a notch per 50 pixels.
 //!
 //! Frames are encoded only when part of the display changed, at most 60 a
 //! second, and only while few enough are unacknowledged, so a slow link or a
@@ -66,10 +70,11 @@ use burrow_display::Rect;
 use burrow_display::client::Frame;
 use burrow_display::gpu::{CursorImage, CursorPosition, Format};
 use burrow_display::input::{
-    ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, EV_REL, InputEvent, REL_HWHEEL,
-    REL_WHEEL, tablet_axis,
+    ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, InputEvent, PIXELS_PER_NOTCH,
+    Wheel, tablet_axis,
 };
 use burrow_h264::{Channel, Layout, Reply, Request};
+use burrow_proto::guest::v1::{ScrollEvent, ScrollPhase};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::time::Instant;
 use tonic::Status;
@@ -86,12 +91,14 @@ const ANSWER: u8 = 0x05;
 const TRANSPORT: u8 = 0x06;
 const KEY: u8 = 0x81;
 const POINTER: u8 = 0x82;
-const WHEEL: u8 = 0x83;
 const RESIZE: u8 = 0x84;
 const KEYFRAME: u8 = 0x85;
 const ACK: u8 = 0x86;
 const BITRATE: u8 = 0x87;
 const OFFER: u8 = 0x88;
+const SCROLL: u8 = 0x89;
+/// The most a scroll message moves, in frame pixels either way.
+const MAX_SCROLL: i16 = 10 * PIXELS_PER_NOTCH as i16;
 
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// Frames sent and not yet shown before encoding waits, until a round trip
@@ -367,6 +374,7 @@ struct Session {
     buttons: u8,
     pressed: HashSet<u16>,
     is_input_dropped: bool,
+    wheel: Wheel,
     hub: Option<Arc<Hub>>,
     peer: Option<Link>,
     last_offer: Option<Instant>,
@@ -395,6 +403,7 @@ impl Session {
             buttons: 0,
             pressed: HashSet::new(),
             is_input_dropped: false,
+            wheel: Wheel::default(),
             hub: None,
             peer: None,
             last_offer: None,
@@ -670,9 +679,9 @@ impl Session {
                     self.pointer(x, y, buttons).await;
                 }
             }
-            WHEEL => {
-                if let (Some(dx), Some(dy)) = (u16_at(0), u16_at(2)) {
-                    self.wheel(dx as i16, dy as i16).await;
+            SCROLL => {
+                if let (Some(dx), Some(dy), Some(&phase)) = (u16_at(0), u16_at(2), body.get(4)) {
+                    self.scroll(dx as i16, dy as i16, phase).await;
                 }
             }
             RESIZE => {
@@ -758,24 +767,37 @@ impl Session {
         self.viewer.input(events).await;
     }
 
-    async fn wheel(&mut self, dx: i16, dy: i16) {
+    /// Scrolls through the guest's agent when it takes scrolls, and turns
+    /// the display's wheel otherwise, or once the agent stops taking them.
+    async fn scroll(&mut self, dx: i16, dy: i16, phase: u8) {
         if !self.may_input() {
             return;
         }
-        let mut events = Vec::new();
-        if dy != 0 {
-            events.push(InputEvent::new(
-                EV_REL,
-                REL_WHEEL,
-                i32::from(dy.clamp(-10, 10)),
-            ));
+        let (dx, dy) = (
+            dx.clamp(-MAX_SCROLL, MAX_SCROLL),
+            dy.clamp(-MAX_SCROLL, MAX_SCROLL),
+        );
+        let phase = match phase {
+            1 => ScrollPhase::Began,
+            3 => ScrollPhase::Ended,
+            _ => ScrollPhase::Changed,
+        };
+        if let Some(scroller) = &self.viewer.scroller {
+            let per_point = if self.viewer.is_hidpi { 2.0 } else { 1.0 };
+            let event = ScrollEvent {
+                dx: f64::from(dx) / per_point,
+                dy: f64::from(dy) / per_point,
+                phase: phase.into(),
+            };
+            if scroller.send(event).await.is_ok() {
+                return;
+            }
+            tracing::info!("scrolling through the display's wheel from here on");
+            self.viewer.scroller = None;
         }
-        if dx != 0 {
-            events.push(InputEvent::new(
-                EV_REL,
-                REL_HWHEEL,
-                i32::from(dx.clamp(-10, 10)),
-            ));
+        let events = self.wheel.scroll(dx.into(), dy.into());
+        if phase == ScrollPhase::Ended {
+            self.wheel.stop();
         }
         if !events.is_empty() {
             self.viewer.input(events).await;

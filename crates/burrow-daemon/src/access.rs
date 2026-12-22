@@ -784,7 +784,10 @@ impl Access for AccessApi {
             api::DisplayProtocol::H264 => Some(self.encoders.start().await?),
             api::DisplayProtocol::Unspecified | api::DisplayProtocol::Rfb => None,
         };
-        let viewer = self.viewer(&start.sandbox_id).await?;
+        let mut viewer = self.viewer(&start.sandbox_id).await?;
+        if helper.is_some() && access == crate::rfb::Access::Control {
+            viewer.scroller = self.api.sandboxes.scroller(&start.sandbox_id).await;
+        }
         let (sandboxes, id) = (self.api.sandboxes.clone(), start.sandbox_id.clone());
         let viewer = viewer.on_resize(Box::new(move |width, height| {
             let (sandboxes, id) = (sandboxes.clone(), id.clone());

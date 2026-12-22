@@ -21,7 +21,7 @@ mod vsock;
 
 pub use crate::unix::{exec, files, fs};
 pub use handshake::{handshake, is_clock_disciplined, set_clock};
-pub use scroll::is_inverted as is_scroll_inverted;
+pub use scroll::{is_inverted as is_scroll_inverted, scroll};
 
 /// The desktop a host waits for is a Windows guest's.
 pub fn is_desktop_ready() -> bool {
@@ -54,6 +54,9 @@ pub fn features() -> Vec<String> {
     ];
     if handshake::is_root_trusted() {
         features.push(handshake::FEATURE_ROOT_TRUSTED.to_string());
+    }
+    if scroll::may_post() {
+        features.push(scroll::FEATURE_SCROLL.to_string());
     }
     features
 }

@@ -571,6 +571,12 @@ pub async fn set_cpus(_online: u32) -> Result<u32, Status> {
     ))
 }
 
+pub async fn scroll(_events: tonic::Streaming<guestpb::ScrollEvent>) -> Result<(), Status> {
+    Err(Status::unimplemented(
+        "a Windows guest is scrolled through its display's wheel",
+    ))
+}
+
 pub async fn clear_network() -> Result<(), Status> {
     Err(Status::unimplemented(
         "a Windows guest is not stripped for a warm snapshot",

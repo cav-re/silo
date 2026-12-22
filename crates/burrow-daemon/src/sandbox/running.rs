@@ -26,6 +26,8 @@ use super::{
 const VMM_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const SCROLL_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// Listed by a guest agent that scrolls its desktop as a trackpad does.
+const SCROLL: &str = "scroll";
 
 impl RunningSandbox {
     pub fn record(&self) -> common::Sandbox {
@@ -604,6 +606,36 @@ impl RunningSandbox {
         {
             vm.set_scroll_inverted(health.into_inner().is_scroll_inverted);
         }
+    }
+
+    /// A stream of scroll events to a macOS guest whose agent may post
+    /// them, as a trackpad's. The sender closes when the stream fails.
+    pub(super) async fn scroller(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Sender<burrow_proto::guest::v1::ScrollEvent>> {
+        if self.guest_os().os() != burrow_vmm::GuestOs::MacOs
+            || *self.handshake.borrow() != Handshake::Done
+        {
+            return None;
+        }
+        let has = tokio::time::timeout(SCROLL_ASK_TIMEOUT, self.agent_has(SCROLL)).await;
+        if !matches!(has, Ok(Ok(true))) {
+            return None;
+        }
+        let mut agent = self.reach_agent().await.ok()?;
+        let (sender, events) = tokio::sync::mpsc::channel(64);
+        let id = self.id.clone();
+        tokio::spawn(async move {
+            let events = tokio_stream::wrappers::ReceiverStream::new(events);
+            if let Err(status) = agent.scroll(events).await {
+                tracing::info!(
+                    sandbox = id,
+                    err = status.message(),
+                    "the guest agent stopped taking scroll events"
+                );
+            }
+        });
+        Some(sender)
     }
 
     /// Steps the guest's clock to the node's if the two have drifted apart,

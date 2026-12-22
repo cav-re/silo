@@ -96,6 +96,14 @@ impl Guest for AgentService {
         }))
     }
 
+    async fn scroll(
+        &self,
+        req: Request<tonic::Streaming<guestpb::ScrollEvent>>,
+    ) -> Result<Response<guestpb::ScrollResponse>, Status> {
+        os::scroll(req.into_inner()).await?;
+        Ok(Response::new(guestpb::ScrollResponse {}))
+    }
+
     async fn sync_clock(
         &self,
         req: Request<guestpb::SyncClockRequest>,

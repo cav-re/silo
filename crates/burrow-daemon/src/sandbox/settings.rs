@@ -416,6 +416,15 @@ impl SandboxManager {
         }
     }
 
+    /// Where a sandbox's scrolls go when its guest's agent scrolls the
+    /// desktop itself.
+    pub async fn scroller(
+        &self,
+        id: &str,
+    ) -> Option<tokio::sync::mpsc::Sender<burrow_proto::guest::v1::ScrollEvent>> {
+        self.get(id).await.ok()?.scroller().await
+    }
+
     /// Whether a sandbox's guest draws two pixels per point, as macOS does on
     /// the Retina display a Mac node gives it.
     pub async fn is_hidpi(&self, id: &str) -> bool {

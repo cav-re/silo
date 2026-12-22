@@ -33,6 +33,12 @@ pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
 pub const REL_HWHEEL: u16 = 0x06;
 pub const REL_WHEEL: u16 = 0x08;
+pub const REL_WHEEL_HI_RES: u16 = 0x0b;
+pub const REL_HWHEEL_HI_RES: u16 = 0x0c;
+/// Hi-res wheel units in a notch, as Linux counts them.
+pub const HI_RES_PER_NOTCH: i32 = 120;
+/// Frame pixels a scroll moves the wheel a notch by.
+pub const PIXELS_PER_NOTCH: i32 = 50;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
 /// The last key the keyboard reports, `KEY_MICMUTE`.
@@ -44,6 +50,65 @@ const CFG_EV_BITS: u8 = 0x11;
 const CFG_ABS_INFO: u8 = 0x12;
 const BUS_VIRTUAL: u16 = 0x06;
 const STATE_VERSION: u32 = 1;
+
+/// Turns the wheel `notches` on `code`, [`REL_WHEEL`] or [`REL_HWHEEL`], as a
+/// hi-res wheel reports it: a guest that reads the fine units ignores the
+/// notches, and one that does not reads the notches alone.
+pub fn notches(code: u16, notches: i32) -> [InputEvent; 2] {
+    let fine = match code {
+        REL_HWHEEL => REL_HWHEEL_HI_RES,
+        _ => REL_WHEEL_HI_RES,
+    };
+    [
+        InputEvent::new(EV_REL, code, notches),
+        InputEvent::new(EV_REL, fine, notches * HI_RES_PER_NOTCH),
+    ]
+}
+
+/// A wheel turned by distances in frame pixels: fine units as it goes, and a
+/// notch each time those add up to one.
+#[derive(Debug, Default)]
+pub struct Wheel {
+    pixels: [i64; 2],
+    units: [i64; 2],
+}
+
+impl Wheel {
+    /// The events for scrolling `dx` and `dy` frame pixels, positive right
+    /// and down.
+    pub fn scroll(&mut self, dx: i32, dy: i32) -> Vec<InputEvent> {
+        let mut events = Vec::new();
+        let axes = [
+            (dx, REL_HWHEEL, REL_HWHEEL_HI_RES, 1),
+            (dy, REL_WHEEL, REL_WHEEL_HI_RES, -1),
+        ];
+        for (axis, (pixels, code, fine, sign)) in axes.into_iter().enumerate() {
+            let before = self.units[axis];
+            self.pixels[axis] += i64::from(pixels);
+            let after =
+                self.pixels[axis] * i64::from(HI_RES_PER_NOTCH) / i64::from(PIXELS_PER_NOTCH);
+            self.units[axis] = after;
+            let per_notch = i64::from(HI_RES_PER_NOTCH);
+            let notches = after / per_notch - before / per_notch;
+            if after != before {
+                events.push(InputEvent::new(
+                    EV_REL,
+                    fine,
+                    sign * (after - before) as i32,
+                ));
+            }
+            if notches != 0 {
+                events.push(InputEvent::new(EV_REL, code, sign * notches as i32));
+            }
+        }
+        events
+    }
+
+    /// Drops what has not added up to a unit, as a gesture ends.
+    pub fn stop(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// The tablet position of pixel `at` along an axis `size` pixels long: the
 /// first pixel is 0 and the last [`TABLET_MAX`].
@@ -67,7 +132,12 @@ impl Kind {
         match event.kind {
             EV_KEY if event.code > 0 && event.code <= KEY_LAST => Some(Kind::Keyboard),
             EV_KEY if [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE].contains(&event.code) => Some(Kind::Tablet),
-            EV_REL if [REL_WHEEL, REL_HWHEEL].contains(&event.code) => Some(Kind::Tablet),
+            EV_REL
+                if [REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES]
+                    .contains(&event.code) =>
+            {
+                Some(Kind::Tablet)
+            }
             EV_ABS if [ABS_X, ABS_Y].contains(&event.code) => Some(Kind::Tablet),
             _ => None,
         }
@@ -90,7 +160,9 @@ impl Kind {
             (Kind::Keyboard, EV_KEY) => (1..=KEY_LAST).collect(),
             (Kind::Keyboard, EV_LED) => vec![0, 1, 2],
             (Kind::Tablet, EV_KEY) => vec![BTN_LEFT, BTN_RIGHT, BTN_MIDDLE],
-            (Kind::Tablet, EV_REL) => vec![REL_HWHEEL, REL_WHEEL],
+            (Kind::Tablet, EV_REL) => {
+                vec![REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES]
+            }
             (Kind::Tablet, EV_ABS) => vec![ABS_X, ABS_Y],
             _ => vec![],
         };
@@ -309,6 +381,7 @@ mod tests {
         assert!(has(&buttons, BTN_LEFT) && has(&buttons, BTN_MIDDLE) && !has(&buttons, 30));
         let rel = select(&mut tablet, CFG_EV_BITS, EV_REL as u8);
         assert!(has(&rel, REL_WHEEL) && has(&rel, REL_HWHEEL));
+        assert!(has(&rel, REL_WHEEL_HI_RES) && has(&rel, REL_HWHEEL_HI_RES));
         let info = select(&mut tablet, CFG_ABS_INFO, ABS_Y as u8);
         assert_eq!(info.len(), 20);
         assert_eq!(
@@ -329,6 +402,41 @@ mod tests {
     }
 
     #[test]
+    fn a_wheel_turns_finely_and_notches_each_notch_of_pixels() {
+        let mut wheel = Wheel::default();
+        let codes = |events: Vec<InputEvent>| {
+            events
+                .into_iter()
+                .map(|event| (event.code, event.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes(wheel.scroll(0, 25)), [(REL_WHEEL_HI_RES, -60)]);
+        assert_eq!(
+            codes(wheel.scroll(0, 30)),
+            [(REL_WHEEL_HI_RES, -72), (REL_WHEEL, -1)]
+        );
+        assert_eq!(codes(wheel.scroll(0, 0)), []);
+        assert_eq!(codes(wheel.scroll(-1, 0)), [(REL_HWHEEL_HI_RES, -2)]);
+        wheel.stop();
+        assert_eq!(
+            codes(wheel.scroll(100, -50)),
+            [
+                (REL_HWHEEL_HI_RES, 240),
+                (REL_HWHEEL, 2),
+                (REL_WHEEL_HI_RES, 120),
+                (REL_WHEEL, 1)
+            ]
+        );
+        assert_eq!(
+            notches(REL_HWHEEL, -1),
+            [
+                InputEvent::new(EV_REL, REL_HWHEEL, -1),
+                InputEvent::new(EV_REL, REL_HWHEEL_HI_RES, -120)
+            ]
+        );
+    }
+
+    #[test]
     fn events_route_to_their_device() {
         assert_eq!(
             Kind::of(&InputEvent::new(EV_KEY, 30, 1)),
@@ -344,6 +452,10 @@ mod tests {
         );
         assert_eq!(
             Kind::of(&InputEvent::new(EV_REL, REL_WHEEL, -1)),
+            Some(Kind::Tablet)
+        );
+        assert_eq!(
+            Kind::of(&InputEvent::new(EV_REL, REL_HWHEEL_HI_RES, 60)),
             Some(Kind::Tablet)
         );
         assert_eq!(Kind::of(&InputEvent::new(EV_SYN, 0, 0)), None);

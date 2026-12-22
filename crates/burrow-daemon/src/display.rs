@@ -207,6 +207,9 @@ pub struct Viewer {
     /// The guest draws two pixels per point, as macOS does on the Retina
     /// display a Mac node gives it.
     pub is_hidpi: bool,
+    /// Where scrolls go when the guest's agent scrolls its desktop itself;
+    /// without it they turn the display's wheel.
+    pub scroller: Option<mpsc::Sender<burrow_proto::guest::v1::ScrollEvent>>,
     commands: mpsc::Sender<Command>,
     resized: Option<Resized>,
 }
@@ -336,6 +339,7 @@ fn viewer_of(shared: &Shared, commands: mpsc::Sender<Command>) -> Viewer {
         preferred: shared.preferred,
         is_hidpi: false,
         commands,
+        scroller: None,
         resized: None,
     }
 }
