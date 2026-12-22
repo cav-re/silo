@@ -11,9 +11,21 @@ use crate::client::{
     BearerAuth, Client, Direct, INSECURE, Passage, RELAYED, connect, direct, issuing_access,
     load_api_key, route, route_granted,
 };
+use crate::exit::exit_status;
+use crate::format::{
+    age, bytes, cpus_text, duration_ms, format_tags, or_dash, pairs_json, rate,
+    rfc3339_from_unix_ms, sanitize, short_digest, truncate, unix_ms_now,
+};
+use crate::parse::{
+    parse_bytes, parse_duration_secs, parse_lease_duration, parse_mib, parse_pairs,
+    parse_resolution, parse_size, parse_size_mib, parse_wait, unix_ms_from_utc,
+};
 
 mod client;
 mod display;
+mod exit;
+mod format;
+mod parse;
 mod term;
 mod timing;
 
@@ -869,35 +881,6 @@ impl BandwidthFlags {
     }
 }
 
-/// A rate or burst: bytes, or a number with k, m or g for thousands, millions
-/// or billions of bytes, or with kbit, mbit or gbit for bits.
-fn parse_bytes(text: &str) -> Result<u64, String> {
-    let lower = text.trim().to_ascii_lowercase();
-    let (digits, scale, divisor) = [
-        ("kbit", 1_000, 8),
-        ("mbit", 1_000_000, 8),
-        ("gbit", 1_000_000_000, 8),
-        ("k", 1_000, 1),
-        ("m", 1_000_000, 1),
-        ("g", 1_000_000_000, 1),
-    ]
-    .into_iter()
-    .find_map(|(suffix, scale, divisor)| {
-        lower
-            .strip_suffix(suffix)
-            .map(|digits| (digits, scale, divisor))
-    })
-    .unwrap_or((lower.as_str(), 1u64, 1u64));
-    let value: u64 = digits
-        .trim()
-        .parse()
-        .map_err(|_| format!("{text:?} is not a number of bytes like 12500000, 50m or 100mbit"))?;
-    value
-        .checked_mul(scale)
-        .map(|bytes| bytes / divisor)
-        .ok_or_else(|| format!("{text:?} is too large"))
-}
-
 /// One direction's limit as `inspect` and `config bandwidth` print it.
 fn bandwidth_text(limit: Option<&common::BandwidthLimit>) -> String {
     match limit.and_then(|limit| limit.bytes_per_sec) {
@@ -1350,29 +1333,6 @@ struct ExecFlags {
     log_max_files: u32,
 }
 
-/// A size as Docker writes one: bytes, or a number with k, m or g.
-fn parse_size(text: &str) -> Result<u64, String> {
-    let text = text.trim().to_ascii_lowercase();
-    let (digits, scale) = match text.strip_suffix(['k', 'm', 'g']) {
-        Some(digits) => (
-            digits,
-            match text.chars().last() {
-                Some('k') => 1u64 << 10,
-                Some('m') => 1 << 20,
-                _ => 1 << 30,
-            },
-        ),
-        None => (text.as_str(), 1),
-    };
-    let value: u64 = digits
-        .parse()
-        .map_err(|_| format!("{text:?} is not a size like 20m"))?;
-    match value.checked_mul(scale) {
-        Some(0) | None => Err(format!("{text:?} is not a size above zero")),
-        Some(bytes) => Ok(bytes),
-    }
-}
-
 /// Egress policy, shared by `create`, `run` and `config network-policy` so they
 /// cannot drift apart on what a flag means.
 #[derive(ClapArgs)]
@@ -1692,21 +1652,6 @@ fn parse_tmpfs_mount(raw: &str, mut rest: &str) -> anyhow::Result<common::Volume
     })
 }
 
-/// A display resolution, `1920x1080`.
-fn parse_resolution(text: &str) -> Result<common::Display, String> {
-    text.split_once(['x', 'X'])
-        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-        .map(|(width, height)| common::Display { width, height })
-        .ok_or_else(|| format!("{text:?} is not a resolution like 1920x1080"))
-}
-
-/// A size in MiB for `config resources`, as [`parse_mib`] reads one.
-fn parse_size_mib(size: &str) -> Result<u32, String> {
-    parse_mib(size)
-        .and_then(|mib| u32::try_from(mib).ok())
-        .ok_or_else(|| format!("{size:?} is not a size like 20g, 512m or 4096"))
-}
-
 /// Sends a resources update and prints what became of each field, failing
 /// when any was refused.
 async fn update_resources(
@@ -1804,12 +1749,6 @@ fn describe_update(updated: &api::UpdateResourcesResponse) -> Vec<String> {
         .collect()
 }
 
-/// Thousandths of a CPU as CPUs: 2000 is "2", 500 is "0.5".
-fn cpus_text(millis: u64) -> String {
-    let text = format!("{:.3}", millis as f64 / 1000.0);
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
 /// A sandbox's host limits as `docker run` flags would state them.
 fn host_limits_text(resources: &common::ResourcePolicy) -> String {
     let mut parts = Vec::new();
@@ -1834,39 +1773,6 @@ fn host_limits_text(resources: &common::ResourcePolicy) -> String {
         parts.push("nested-virt".to_string());
     }
     parts.join(", ")
-}
-
-/// `512m`, `2g` or a bare number of MiB.
-fn parse_mib(size: &str) -> Option<u64> {
-    let (digits, scale) = match size.as_bytes().last()? {
-        b'm' | b'M' => (&size[..size.len() - 1], 1),
-        b'g' | b'G' => (&size[..size.len() - 1], 1024),
-        _ => (size, 1),
-    };
-    let n: u64 = digits.parse().ok().filter(|n| *n > 0)?;
-    n.checked_mul(scale)
-}
-
-/// Parses repeated `key=value` flags.
-///
-/// Split on the first `=`, so a value may contain more. A flag with no `=`, or
-/// an empty key, is refused rather than guessed at: a mistyped tag is a sandbox
-/// the caller will not find again.
-fn parse_pairs(
-    flag: &str,
-    specs: &[String],
-) -> anyhow::Result<std::collections::HashMap<String, String>> {
-    let mut pairs = std::collections::HashMap::new();
-    for spec in specs {
-        let (key, value) = spec
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("{flag} {spec:?} is not key=value"))?;
-        if key.is_empty() {
-            anyhow::bail!("{flag} {spec:?} needs a key before the '='");
-        }
-        pairs.insert(key.to_string(), value.to_string());
-    }
-    Ok(pairs)
 }
 
 /// `--network` values: NAME[:OPTION,...] with alias=, port=, ingress= and
@@ -5302,16 +5208,6 @@ fn parse_rule(spec: &str) -> anyhow::Result<common::RequestRule> {
     })
 }
 
-fn parse_lease_duration(text: &str) -> Result<u64, String> {
-    parse_duration_secs(text).ok_or_else(|| format!("{text:?} is not a duration like 24h or 7d"))
-}
-
-fn parse_wait(text: &str) -> Result<u32, String> {
-    parse_duration_secs(text)
-        .and_then(|secs| u32::try_from(secs).ok())
-        .ok_or_else(|| format!("{text:?} is not a duration like 90s or 15m"))
-}
-
 async fn leases(client: &mut Client, command: LeasesCommand) -> anyhow::Result<()> {
     match command {
         LeasesCommand::Grant {
@@ -5458,29 +5354,6 @@ async fn leases(client: &mut Client, command: LeasesCommand) -> anyhow::Result<(
         }
     }
     Ok(())
-}
-
-/// Seconds in `120`, `90s`, `15m`, `1h` or `2d`.
-fn parse_duration_secs(text: &str) -> Option<u64> {
-    let (number, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
-        Some(at) => text.split_at(at),
-        None => (text, "s"),
-    };
-    let scale = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        _ => return None,
-    };
-    number.parse::<u64>().ok()?.checked_mul(scale)
-}
-
-fn unix_ms_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn parse_match(value: &serde_json::Value) -> anyhow::Result<common::RequestMatch> {
@@ -6476,11 +6349,6 @@ fn block_rates(stats: &api::SandboxStats) -> (f64, f64) {
         })
 }
 
-/// A rate in bytes a second, at a readable scale.
-fn rate(per_sec: f64) -> String {
-    format!("{}/s", bytes(per_sec.max(0.0).round() as u64))
-}
-
 /// `inspect`'s usage line.
 fn usage_line(stats: &api::SandboxStats) -> String {
     let mut cpu = format!("cpu {:.1}% of {} vCPUs", stats.cpu_percent, stats.vcpus);
@@ -6671,18 +6539,6 @@ fn warm_state_name(state: common::WarmState) -> &'static str {
         common::WarmState::Warming => "warming",
         common::WarmState::Failed => "failed",
         common::WarmState::Unspecified => "-",
-    }
-}
-
-fn or_dash(value: &str) -> &str {
-    if value.is_empty() { "-" } else { value }
-}
-
-/// `sha256:` and the first 12 hex digits of a build digest.
-fn short_digest(digest: &str) -> String {
-    match digest.strip_prefix("sha256:") {
-        Some(hex) if hex.len() > 12 => format!("sha256:{}", &hex[..12]),
-        _ => digest.to_string(),
     }
 }
 
@@ -7364,33 +7220,6 @@ async fn set_ports(client: &mut Client, id: &str, ports: &[u32]) -> anyhow::Resu
     Ok(())
 }
 
-/// Tags as `k=v,k=v`, ordered so two listings of the same sandbox agree.
-fn format_tags(tags: &std::collections::HashMap<String, String>) -> String {
-    let mut pairs: Vec<_> = tags.iter().collect();
-    pairs.sort();
-    pairs
-        .iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// A byte count at a scale someone can read at a glance.
-fn bytes(count: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-    let mut value = count as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{count} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 /// A machine-shape figure, naming the node's default where 0 stands for it.
 ///
 /// The policy stores 0 for "whatever the node gives out", which is the right
@@ -7401,50 +7230,6 @@ fn shape_value(value: u64, default: u64) -> String {
         0 => format!("{default} (default)"),
         set => set.to_string(),
     }
-}
-
-/// Keeps table columns aligned when a value is longer than its column.
-///
-/// Counted in `char`s, not bytes: the names, paths and commands shown here are
-/// written by tenants and by whoever is inside the sandbox, and a byte slice
-/// that lands inside a multi-byte character panics. Still not display width, a
-/// CJK character counts as one and takes two columns, but a column that is a
-/// little wide beats a CLI that aborts on a filename.
-fn truncate(value: &str, width: usize) -> String {
-    if value.chars().count() <= width {
-        return value.to_string();
-    }
-    let mut out: String = value.chars().take(width.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-/// Makes a guest-controlled string safe to print to a terminal.
-///
-/// Command lines, file names, audit hosts and deny reasons are all chosen by
-/// whoever is inside the sandbox. Printed raw, an escape sequence in one of
-/// them repaints the screen, hides the lines around it, or on terminals that
-/// answer a status query gets the terminal to type text back on this process's
-/// stdin. Only the human-readable path needs it; `serde_json` escapes control
-/// characters on the `--json` path already.
-///
-/// Tab survives because it is what a column of output is made of. Every other
-/// control character becomes `?`; ordinary non-ASCII text is left alone.
-fn sanitize(value: &str) -> String {
-    value
-        .chars()
-        // `char::is_control` is exactly C0, DEL and C1.
-        .map(|c| if c == '\t' || !c.is_control() { c } else { '?' })
-        .collect()
-}
-
-/// Maps an exit status the guest reported onto one this process can exit with.
-///
-/// `exit(2)` keeps only the low 8 bits, so a command reporting 256 would leave
-/// this process exiting 0 and a script would read a failure as a success.
-/// Anything nonzero therefore lands in 1..=255, and only a real 0 stays 0.
-fn exit_status(code: i32) -> i32 {
-    if code == 0 { 0 } else { code.clamp(1, 255) }
 }
 
 /// The state to show a reader, which is not always the state on record.
@@ -7511,18 +7296,6 @@ fn display_checkpoint(sandbox: &common::Sandbox) -> Option<String> {
             false => when,
         }
     })
-}
-
-/// How long ago a Unix-milliseconds instant was, coarsely: `40s`, `12m`,
-/// `3h`, `2d`.
-fn age(unix_ms: i64) -> String {
-    let secs = (unix_ms_now() as i64 - unix_ms).max(0) / 1000;
-    match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m", secs / 60),
-        3600..86_400 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86_400),
-    }
 }
 
 /// Where a volume is, in the terms `ps -a` uses: `+store` once it is in the
@@ -8057,16 +7830,6 @@ async fn pull(
     Ok(())
 }
 
-/// `k=v` strings, ordered so two renderings of the same map agree.
-fn pairs_json(pairs: &std::collections::HashMap<String, String>) -> serde_json::Value {
-    let mut pairs: Vec<_> = pairs.iter().collect();
-    pairs.sort();
-    pairs
-        .into_iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect()
-}
-
 /// `nodes ls --json`: the table's facts in full, each kernel with whether it
 /// has KVM built in.
 fn nodes_json(nodes: &[api::Node]) -> String {
@@ -8380,70 +8143,8 @@ fn cpu_secs(usec: u64) -> String {
     format!("{:.1}s", usec as f64 / 1e6)
 }
 
-fn duration_ms(ms: u64) -> String {
-    let secs = ms / 1000;
-    match secs {
-        0..60 => format!("{:.1}s", ms as f64 / 1000.0),
-        60..3600 => format!("{}m {}s", secs / 60, secs % 60),
-        _ => format!("{}h {}m", secs / 3600, (secs % 3600) / 60),
-    }
-}
-
-/// `2026-10-01` or `2026-10-01T12:00:00Z` as unix milliseconds.
-fn unix_ms_from_utc(text: &str) -> Option<i64> {
-    let (date, time) = match text.split_once('T') {
-        Some((date, time)) => (date, Some(time.strip_suffix('Z')?)),
-        None => (text, None),
-    };
-    let mut date = date.split('-').map(|part| part.parse::<i64>().ok());
-    let (y, m, d) = (date.next()??, date.next()??, date.next()??);
-    if date.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let (h, min, s) = match time {
-        None => (0, 0, 0),
-        Some(time) => {
-            let mut time = time.split(':').map(|part| part.parse::<i64>().ok());
-            let parts = (time.next()??, time.next()??, time.next()??);
-            if time.next().is_some() || parts.0 > 23 || parts.1 > 59 || parts.2 > 60 {
-                return None;
-            }
-            parts
-        }
-    };
-    // Days from the civil date, the inverse of `rfc3339_from_unix_ms`.
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(((days * 86_400) + h * 3600 + min * 60 + s) * 1000)
-}
-
-/// Unix milliseconds as RFC 3339 to the second, without pulling in a date
-/// crate for one column.
 fn usage_state(state: i32) -> &'static str {
     api::UsageState::try_from(state).unwrap_or_default().label()
-}
-
-fn rfc3339_from_unix_ms(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 #[cfg(test)]
@@ -8577,16 +8278,6 @@ mod tests {
             is_healthy: true,
             is_ready: true,
             last_heartbeat_at_unix_ms: 0,
-        }
-    }
-
-    #[test]
-    fn a_resolution_is_width_by_height() {
-        let display = super::parse_resolution("1920x1080").unwrap();
-        assert_eq!((display.width, display.height), (1920, 1080));
-        assert_eq!(super::parse_resolution("1280X800").unwrap().height, 800);
-        for bad in ["1920", "x1080", "1920x", "wide x tall", "-1x5"] {
-            assert!(super::parse_resolution(bad).is_err(), "{bad}");
         }
     }
 
@@ -8863,60 +8554,6 @@ mod tests {
         assert!(json[1]["gc_error"].is_null());
     }
 
-    #[test]
-    fn usage_bounds_parse_as_utc() {
-        assert_eq!(super::unix_ms_from_utc("1970-01-01"), Some(0));
-        assert_eq!(
-            super::unix_ms_from_utc("2026-10-01"),
-            Some(1_790_812_800_000)
-        );
-        let at = super::unix_ms_from_utc("2026-10-27T03:35:27Z").unwrap();
-        assert_eq!(super::rfc3339_from_unix_ms(at), "2026-10-27T03:35:27Z");
-        assert_eq!(super::unix_ms_from_utc("2026-13-01"), None);
-        assert_eq!(super::unix_ms_from_utc("2026-10-01T12:00:00"), None);
-        assert_eq!(super::unix_ms_from_utc("yesterday"), None);
-    }
-
-    /// The names, paths and command lines shown here are written by tenants
-    /// and by whoever is inside the sandbox; a byte slice through a multi-byte
-    /// character aborts the whole command over a filename.
-    #[test]
-    fn truncation_counts_characters_not_bytes() {
-        let truncate = super::truncate;
-        assert_eq!(truncate("short", 10), "short");
-        assert_eq!(truncate("exactly-10", 10), "exactly-10");
-        assert_eq!(truncate("abcdefghijk", 10), "abcdefghi…");
-        assert_eq!(truncate("ααααααααααα", 10), "ααααααααα…");
-        assert_eq!(truncate("日本語のファイル名です", 5), "日本語の…");
-    }
-
-    /// A guest that writes an escape sequence into a filename or a deny reason
-    /// must not get to drive the operator's terminal with it.
-    #[test]
-    fn control_characters_are_stripped_from_guest_strings() {
-        let sanitize = super::sanitize;
-        // A cursor-up plus erase-line would overwrite the line above it.
-        assert_eq!(sanitize("safe\u{1b}[1A\u{1b}[2Kfake"), "safe?[1A?[2Kfake");
-        assert_eq!(sanitize("del\u{7f}"), "del?");
-        // C1 in its 8-bit form, which some terminals still honour.
-        assert_eq!(sanitize("csi\u{9b}31m"), "csi?31m");
-        // Tab is what a column of output is made of, and ordinary text is
-        // left alone.
-        assert_eq!(sanitize("a\tb"), "a\tb");
-        assert_eq!(sanitize("naïve 日本語 ✓"), "naïve 日本語 ✓");
-    }
-
-    /// `exit(2)` keeps only the low 8 bits, so an unclamped 256 exits 0 and a
-    /// script reads a failed command as a successful one.
-    #[test]
-    fn a_nonzero_status_never_clamps_to_success() {
-        let status = super::exit_status;
-        assert_eq!(status(0), 0);
-        assert_eq!(status(137), 137);
-        assert_eq!(status(256), 255);
-        assert_eq!(status(-1), 1);
-    }
-
     /// An image's tag is the template's tag, so `python:3.12-slim` and
     /// `python:3.13` are two tags of one template rather than the second
     /// moving the first.
@@ -9002,6 +8639,8 @@ mod tests {
     }
 
     use super::*;
+    use crate::format::unix_ms_now;
+    use crate::parse::parse_duration_secs;
 
     use clap::CommandFactory;
 
@@ -9829,27 +9468,6 @@ mod tests {
         ipv6.deny_cidrs.clear();
         ipv6.is_ipv6_denied = true;
         assert!(ipv6.is_stated());
-    }
-
-    #[test]
-    fn a_pair_splits_on_the_first_equals() {
-        let tags = parse_pairs("--tag", &["env=staging".into(), "note=a=b".into()]).unwrap();
-        assert_eq!(tags["env"], "staging");
-        assert_eq!(tags["note"], "a=b");
-        // Presence with no value is a real tag.
-        assert_eq!(parse_pairs("--tag", &["gpu=".into()]).unwrap()["gpu"], "");
-        assert!(parse_pairs("--tag", &[]).unwrap().is_empty());
-
-        for bad in ["env", "=staging", ""] {
-            assert!(parse_pairs("--env", &[bad.to_string()]).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn tags_are_rendered_in_a_stable_order() {
-        let tags = parse_pairs("--tag", &["z=1".into(), "a=2".into(), "m=3".into()]).unwrap();
-        assert_eq!(format_tags(&tags), "a=2,m=3,z=1");
-        assert_eq!(format_tags(&Default::default()), "");
     }
 
     #[test]
