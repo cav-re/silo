@@ -36,7 +36,7 @@ The platform-independent tests run on every host. On Linux and macOS, the file o
 
 ## Windows templates
 
-`burrow templates build --windows` installs Windows unattended on the node, with the virtio-win drivers and the agent installed as a service; [scripts/windows](../../scripts/windows/README.md) describes the install and the development scripts.
+`burrow templates build --windows` installs Windows unattended on the node, with the virtio-win drivers and the agent installed as a service.
 
 The service logs to `%ProgramData%\burrow\burrow-guest.log`. Set the machine environment variable `BURROW_SH` to a POSIX shell to run `sh -c` commands under it instead of `cmd.exe`.
 
