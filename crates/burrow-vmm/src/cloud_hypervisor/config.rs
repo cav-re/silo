@@ -37,7 +37,8 @@ const MIB: u64 = 1024 * 1024;
 ///
 /// A Linux guest's disk has a queue per vCPU, each served by a VMM thread
 /// of its own, so I/O from several vCPUs is not serialised on one. The
-/// disk's limiter is one group across its queues.
+/// disk's limiter is one group across its queues. Each queue polls for the
+/// guest's next request for [`crate::DISK_POLL_US`] after completing some.
 ///
 /// `sparse` offers `VIRTIO_BLK_F_DISCARD` where the image's filesystem can
 /// punch holes, and leaves the image unallocated where the guest has not
@@ -66,6 +67,7 @@ pub(crate) fn disk(
         "sparse": !drive.is_read_only,
         // What a Windows guest finds a volume's disk by.
         "serial": drive.id,
+        "poll_us": crate::DISK_POLL_US,
     });
     if is_linux {
         disk["num_queues"] = json!(vcpus);
@@ -599,6 +601,7 @@ mod tests {
         assert_eq!(hotplugged["serial"], "scratch");
         assert_eq!(hotplugged["direct"], true);
         assert_eq!(hotplugged["num_queues"], 2);
+        assert_eq!(hotplugged["poll_us"], crate::DISK_POLL_US);
         assert_eq!(hotplugged["sparse"], true);
         assert_eq!(hotplugged.as_object().unwrap().len(), 9);
         let read_only = disk(

@@ -74,8 +74,11 @@ pub fn transport_version(version: &str, is_pci_enabled: bool) -> String {
 /// 4 KiB aligned requests through an `O_DIRECT` handle on the image, so guest
 /// data stays out of the host page cache, takes requests of many segments in
 /// indirect descriptor tables, punches discarded ranges out of the image and
-/// gives each drive a queue per vCPU (`num_queues`). A
-/// snapshot restores with the engine it was taken with.
+/// gives each drive a queue per vCPU (`num_queues`). Under `Async` each queue
+/// of a drive present at boot or restore has a thread and a ring of its own,
+/// which polls for the guest's next request for [`crate::DISK_POLL_US`]
+/// after completing some; a drive attached later is served on the VMM
+/// thread. A snapshot restores with the engine it was taken with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub enum IoEngine {
     Sync,

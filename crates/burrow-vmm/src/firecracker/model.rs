@@ -63,6 +63,8 @@ pub struct Drive {
     /// A request queue per vCPU, each with an interrupt the guest routes to
     /// that vCPU, so a request completes on the vCPU that issued it.
     pub num_queues: u16,
+    /// [`crate::DISK_POLL_US`]; the `Async` engine polls, `Sync` ignores it.
+    pub poll_us: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limiter: Option<DriveRateLimiter>,
 }
@@ -86,6 +88,7 @@ impl Drive {
             cache_type: CacheType::Writeback,
             io_engine,
             num_queues: u16::try_from(vcpus.clamp(1, MAX_DRIVE_QUEUES.into())).unwrap(),
+            poll_us: crate::DISK_POLL_US,
             rate_limiter: (!disk_io.is_unlimited()).then(|| DriveRateLimiter::new(disk_io)),
         }
     }
@@ -406,6 +409,7 @@ mod tests {
             assert_eq!(body["cache_type"], "Writeback", "{}", spec.id);
             assert_eq!(body["io_engine"], "Sync", "{}", spec.id);
             assert_eq!(body["num_queues"], 2, "{}", spec.id);
+            assert_eq!(body["poll_us"], crate::DISK_POLL_US, "{}", spec.id);
             assert_eq!(body["drive_id"], spec.id.as_str());
             assert_eq!(body["path_on_host"], spec.path.as_str());
             assert_eq!(body["is_read_only"], spec.is_read_only);

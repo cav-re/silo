@@ -96,6 +96,14 @@ pub const ACPI_MEMORY_BLOCK_MIB: u32 = 128;
 /// Hypervisor's DIMM slots.
 pub const ACPI_MEMORY_SLOTS: usize = 8;
 
+/// How long, in microseconds, a disk queue's VMM thread keeps polling for
+/// the guest's next request after completing some, under both backends
+/// (their cav-re forks). A request the guest queues meanwhile costs it no
+/// VM exit and the thread no wakeup, which shortens each request at low
+/// queue depth. The thread polls only right after completions, so an idle
+/// disk costs nothing.
+pub(crate) const DISK_POLL_US: u32 = 25;
+
 /// Where a VM start spent its time, phase by phase, in the order they ran.
 #[derive(Debug, Clone, Default)]
 pub struct Phases {
