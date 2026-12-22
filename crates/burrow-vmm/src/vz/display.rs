@@ -369,6 +369,7 @@ impl Shared {
             reader.set_timeout(is_warming.then_some(WARM_UP_POLL));
             let mut damage = Vec::new();
             let mut is_new = false;
+            let mut is_requested = false;
             let read = reader.next(|piece| {
                 let mut state = self.state.lock().unwrap();
                 let state = &mut *state;
@@ -377,6 +378,11 @@ impl Shared {
                 };
                 if let Piece::Size(width, height) = piece {
                     capture.size = (width, height);
+                }
+                // The next update is asked for as this one arrives, so the
+                // server prepares it while this one is read and compared.
+                if capture.is_ready && !is_requested && matches!(piece, Piece::Pixels(..)) {
+                    is_requested = capture.writer.request(true, capture.size).is_ok();
                 }
                 let (width, height) = capture.size;
                 if state
@@ -431,7 +437,9 @@ impl Shared {
             if !is_update && !is_new {
                 continue;
             }
-            capture.writer.request(true, capture.size)?;
+            if !is_requested {
+                capture.writer.request(true, capture.size)?;
+            }
             let (Some(frame), Some(client)) = (
                 state.frame.as_ref(),
                 state.client.as_ref().filter(|client| client.is_subscribed),

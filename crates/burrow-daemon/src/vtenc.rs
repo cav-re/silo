@@ -29,9 +29,14 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
+    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+    kVTCompressionPropertyKey_MaximizePowerEfficiency,
+    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
     kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
     kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+    kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
 };
 
 use crate::h264::Encoded;
@@ -117,10 +122,18 @@ impl Session {
                 NSNumber::new_u32(height),
             ),
         ]);
-        let specification = dictionary(&[(
-            unsafe { kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder },
-            NSNumber::new_bool(true),
-        )]);
+        // Low-latency rate control has each frame out before the next comes
+        // in, and keyframes only when asked for.
+        let specification = dictionary(&[
+            (
+                unsafe { kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder },
+                NSNumber::new_bool(true),
+            ),
+            (
+                unsafe { kVTVideoEncoderSpecification_EnableLowLatencyRateControl },
+                NSNumber::new_bool(true),
+            ),
+        ]);
         let mut raw: *mut VTCompressionSession = std::ptr::null_mut();
         let status = unsafe {
             VTCompressionSession::create(
@@ -161,6 +174,36 @@ impl Session {
             &*(kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel as *const CFString).cast()
         };
         session.set(unsafe { kVTCompressionPropertyKey_ProfileLevel }, profile)?;
+        // A keyframe goes out when a viewer joins or asks for one, never
+        // on a schedule: each is many times a frame's size.
+        let never = NSNumber::new_i32(i32::MAX);
+        session.set(
+            unsafe { kVTCompressionPropertyKey_MaxKeyFrameInterval },
+            &never,
+        )?;
+        session.set(
+            unsafe { kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration },
+            &NSNumber::new_f64(0.0),
+        )?;
+        // Hints an encoder may not take.
+        for (key, value) in [
+            (
+                unsafe { kVTCompressionPropertyKey_ExpectedFrameRate },
+                NSNumber::new_u32(60),
+            ),
+            (
+                unsafe { kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality },
+                yes.clone(),
+            ),
+            (
+                unsafe { kVTCompressionPropertyKey_MaximizePowerEfficiency },
+                no.clone(),
+            ),
+        ] {
+            if let Err(err) = session.set(key, &value) {
+                tracing::debug!(%err, "the H.264 encoder took a hint as an error");
+            }
+        }
         Ok(session)
     }
 
