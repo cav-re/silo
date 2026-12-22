@@ -6,6 +6,7 @@
 //! takes its network from the handshake.
 
 mod cpus;
+mod diagnose;
 pub mod identity;
 mod init;
 mod netconf;
@@ -18,6 +19,7 @@ pub mod users;
 pub mod vsock;
 
 pub use crate::unix::{exec, files, fs, reaper};
+pub use diagnose::diagnose;
 pub use resume::{is_clock_disciplined, set_clock};
 pub use systemd::Namespaces;
 pub use vsock::Arrival;
@@ -26,7 +28,7 @@ use tonic::{Status, transport::Server};
 
 use burrow_proto::guest::v1 as guestpb;
 
-use crate::commands;
+use crate::{commands, progress};
 
 /// What this agent does beyond the original protocol, for the health response.
 pub fn features() -> Vec<String> {
@@ -192,13 +194,19 @@ pub async fn handshake(
 
     // Best-effort: a guest that cannot reseed is still usable, but it is
     // a real weakness after a restore, so it is logged loudly.
+    let mut step = progress::step("reseed");
     if let Err(err) = resume::reseed_rng(&req.entropy) {
         tracing::error!(%err, "failed to reseed rng");
+        step.fail(err);
     }
+    drop(step);
     let reseeded = started.elapsed();
+    let mut step = progress::step("clock");
     if let Err(err) = set_clock(req.host_time_unix_nanos) {
         tracing::error!(%err, "failed to set guest clock");
+        step.fail(err);
     }
+    drop(step);
     let clocked = started.elapsed();
 
     // Installed before anything in the sandbox can make a request, so the
@@ -208,16 +216,19 @@ pub async fn handshake(
     // to would fail every HTTPS request against a proxy it cannot verify,
     // and the host has to hear that rather than be told the handshake
     // worked.
+    let mut step = progress::step("trust");
     let trust =
         match resume::install_inspection_ca(&req.inspection_ca_pem, &req.extra_trust_bundles) {
             Ok(timing) => timing,
             Err(err) => {
                 tracing::error!(%err, "failed to install the inspection ca");
+                step.fail(&err);
                 return Err(Status::internal(format!(
                     "installing the inspection ca: {err}"
                 )));
             }
         };
+    drop(step);
     let trusted = started.elapsed();
 
     // Public addresses on every handshake, a cold boot's included: the kernel
@@ -234,46 +245,60 @@ pub async fn handshake(
     let is_private = |network: &guestpb::NetworkConfig| {
         !network.is_address_kept && (req.is_restored || std::process::id() != 1)
     };
-    if let Some(network) = &req.network
-        && let Err(err) = resume::apply_network(network, is_private(network)).await
-    {
-        tracing::error!(%err, "failed to apply the network");
-        return Err(Status::internal(format!("applying the network: {err}")));
+    if let Some(network) = &req.network {
+        let mut step = progress::step("network");
+        if let Err(err) = resume::apply_network(network, is_private(network)).await {
+            tracing::error!(%err, "failed to apply the network");
+            step.fail(&err);
+            return Err(Status::internal(format!("applying the network: {err}")));
+        }
     }
     if !req.hostname.is_empty() {
+        let mut step = progress::step("hostname");
         match set_hostname(&req.hostname) {
             Ok(()) => systemd::named(),
-            Err(err) => tracing::warn!(%err, "could not set the hostname"),
+            Err(err) => {
+                tracing::warn!(%err, "could not set the hostname");
+                step.fail(err);
+            }
         }
     }
     // A root disk the host grew while the guest was down is filled here,
     // online, on the boot that first sees it. Only a boot: a restored guest
     // keeps the disk size its memory holds, and one grown under it since is
     // grown by a call of its own.
-    if !req.is_restored
-        && let Err(err) = rootdisk::grow(0)
-    {
-        tracing::warn!(%err, "could not grow the root filesystem");
+    if !req.is_restored {
+        let mut step = progress::step("grow");
+        if let Err(err) = rootdisk::grow(0) {
+            tracing::warn!(%err, "could not grow the root filesystem");
+            step.fail(err);
+        }
     }
     // After the network, because a mount is local work and nothing above
     // depends on it, and before the response, because a caller that gets a
     // successful handshake is entitled to find its volumes mounted.
+    let mut step = progress::step("volumes");
     if let Err(err) = init::mount_volumes(&req.volumes) {
         tracing::error!(%err, "failed to mount volumes");
+        step.fail(&err);
         return Err(Status::internal(format!("mounting volumes: {err}")));
     }
+    drop(step);
     rootdisk::schedule_trim(req.trim_interval_secs);
     // A clone, a sandbox made from a snapshot or a first boot is another
     // machine than the one this guest last answered as. After the volumes, so
     // a restore hook finds them, and before systemd starts on a cold boot.
     let unidentified = started.elapsed();
+    let step = progress::step("identity");
     identity::assume(&req.sandbox_id, &req.ssh_host_keys).await;
+    drop(step);
     let identified = started.elapsed();
     // Last, so systemd boots with the guest's clock, name and volumes in
     // place, and because waiting for it can take as long as its boot. A warm
     // snapshot is taken when this returns, so its clones restore with systemd
     // up. A host shipping another agent upgrades this one first.
     if req.agent_digest.is_empty() || req.agent_digest == self_digest() {
+        let _step = progress::step("systemd");
         systemd::start_held();
         systemd::wait_ready(SYSTEMD_READY_TIMEOUT).await;
     }
@@ -317,6 +342,7 @@ pub async fn handshake(
         features: features(),
         is_systemd_held: systemd::is_held(),
         is_restarting: false,
+        ..Default::default()
     })
 }
 

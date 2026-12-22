@@ -96,6 +96,128 @@ service Guest {
   // Installs a product key or points the guest at a KMS host, as asked, then
   // activates and answers with the license status. Windows guests only.
   rpc Activate(ActivateRequest) returns (ActivateResponse);
+  // The steps of the handshake in progress, or of the last one: those taken
+  // so far, then the whole list again each time a step starts or ends, for
+  // as long as the host keeps the stream open. Opened beside a Handshake on
+  // the same connection, so the host knows how far the guest got even when
+  // the answer never comes.
+  rpc Progress(ProgressRequest) returns (stream ProgressUpdate);
+  // What the guest can say about its own health: how late its timers wake,
+  // CPU and steal time, pressure, kernel stall reports and the busiest
+  // processes. Diagnostic only; nothing the host bills or limits by.
+  rpc Diagnose(DiagnoseRequest) returns (Diagnosis);
+}
+
+message ProgressRequest {}
+
+message ProgressUpdate {
+  // Every step of the handshake so far, in the order they started.
+  repeated HandshakeStep steps = 1;
+  // The guest's monotonic clock as the update was sent, and when the
+  // handshake began on it, in nanoseconds. The host pairs the first with
+  // its own clock as the update arrives, to place the steps on its own
+  // timeline.
+  uint64 monotonic_ns = 2;
+  uint64 began_monotonic_ns = 3;
+  // The handshake has answered.
+  bool is_done = 4;
+  // The request's handshake_id.
+  uint64 handshake_id = 5;
+}
+
+// One step of a handshake, timed on the guest's monotonic clock from when the
+// handshake began.
+message HandshakeStep {
+  // "reseed", "clock", "trust", "network", "hostname", "grow", "volumes",
+  // "identity", "systemd", and on other platforms their equivalents.
+  string name = 1;
+  uint64 started_us = 2;
+  // 0 while the step runs.
+  uint64 took_us = 3;
+  bool is_done = 4;
+  // Why it failed, when it did.
+  string error = 5;
+}
+
+message DiagnoseRequest {
+  // How long to watch CPU use for the rates; 0 is 250 milliseconds, and it
+  // is held to at most 2 seconds.
+  uint32 sample_ms = 1;
+}
+
+message Diagnosis {
+  // How late the agent's timer has woken, since the last handshake.
+  Scheduling scheduling = 1;
+  // Over the sample, per CPU and in all; empty where the platform does not
+  // say.
+  repeated CpuUse cpus = 2;
+  CpuUse total = 3;
+  uint32 sample_ms = 4;
+  // Load averages over 1, 5 and 15 minutes.
+  double load1 = 5;
+  double load5 = 6;
+  double load15 = 7;
+  // Pressure stall information, where the kernel keeps it.
+  Pressure cpu_pressure = 8;
+  Pressure memory_pressure = 9;
+  Pressure io_pressure = 10;
+  // The newest kernel log lines that report a stall: RCU stalls, soft and
+  // hard lockups, hung tasks and the OOM killer, oldest first.
+  repeated KernelLine kernel_stalls = 11;
+  // The processes that used the most CPU over the sample.
+  repeated ProcessUse top = 12;
+  // What this platform cannot report, and why.
+  repeated string unavailable = 13;
+  uint64 monotonic_ns = 14;
+}
+
+message Scheduling {
+  // The timer's period, in milliseconds.
+  uint32 period_ms = 1;
+  uint64 wakeups = 2;
+  // Wakeups more than one period late.
+  uint64 late_wakeups = 3;
+  uint64 max_late_ms = 4;
+  uint64 p99_late_ms = 5;
+  // The latest wakeups at least a second late.
+  repeated LateWakeup recent = 6;
+}
+
+message LateWakeup {
+  // When the timer woke, on the guest's monotonic clock and its wall clock.
+  uint64 monotonic_ns = 1;
+  int64 at_unix_ms = 2;
+  uint64 late_ms = 3;
+}
+
+message CpuUse {
+  // -1 for the total.
+  int32 cpu = 1;
+  double busy_percent = 2;
+  double steal_percent = 3;
+  double iowait_percent = 4;
+  // Since boot, in milliseconds.
+  uint64 steal_ms = 5;
+}
+
+message Pressure {
+  bool is_known = 1;
+  double some_avg10 = 2;
+  double full_avg10 = 3;
+  uint64 some_total_us = 4;
+  uint64 full_total_us = 5;
+}
+
+message KernelLine {
+  // Seconds since the guest booted, as the kernel stamps it.
+  double at_secs = 1;
+  string text = 2;
+}
+
+message ProcessUse {
+  uint32 pid = 1;
+  string name = 2;
+  double cpu_percent = 3;
 }
 
 message ActivateRequest {
@@ -501,6 +623,9 @@ message HandshakeRequest {
   // it takes a new identity, and a warm snapshot's own build writes them
   // where the image has none; any other guest ignores them.
   repeated SshHostKey ssh_host_keys = 13;
+  // Names this handshake in what Progress streams, so the host can tell its
+  // steps from an earlier handshake's. 0 for none.
+  uint64 handshake_id = 14;
 }
 
 message SshHostKey {
@@ -634,6 +759,10 @@ message HandshakeResponse {
   // The guest restarts once this response is out, to boot under the name the
   // request gave it. The host reconnects and handshakes again.
   bool is_restarting = 6;
+  // Each step this handshake took, as Progress streams them.
+  repeated HandshakeStep steps = 7;
+  // How late the agent's timer woke while the handshake ran.
+  Scheduling scheduling = 8;
 }
 
 message UpgradeChunk {

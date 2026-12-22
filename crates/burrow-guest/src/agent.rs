@@ -19,6 +19,7 @@ struct AgentService;
 
 /// The service, for a platform's listener to serve.
 pub fn service() -> GuestServer<impl Guest> {
+    crate::watchdog::start();
     GuestServer::new(AgentService)
         .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)
         .max_encoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)
@@ -31,9 +32,41 @@ impl Guest for AgentService {
         req: Request<guestpb::HandshakeRequest>,
     ) -> Result<Response<guestpb::HandshakeResponse>, Status> {
         let arrival = req.extensions().get::<os::Arrival>().copied();
-        Ok(Response::new(
-            os::handshake(arrival, req.into_inner()).await?,
-        ))
+        let req = req.into_inner();
+        crate::progress::begin(req.handshake_id);
+        let answered = os::handshake(arrival, req).await;
+        let steps = crate::progress::finish();
+        Ok(Response::new(guestpb::HandshakeResponse {
+            steps,
+            scheduling: Some(crate::watchdog::scheduling()),
+            ..answered?
+        }))
+    }
+
+    type ProgressStream = crate::progress::Updates;
+
+    async fn progress(
+        &self,
+        _req: Request<guestpb::ProgressRequest>,
+    ) -> Result<Response<Self::ProgressStream>, Status> {
+        Ok(Response::new(crate::progress::updates()))
+    }
+
+    async fn diagnose(
+        &self,
+        req: Request<guestpb::DiagnoseRequest>,
+    ) -> Result<Response<guestpb::Diagnosis>, Status> {
+        const DEFAULT_SAMPLE: std::time::Duration = std::time::Duration::from_millis(250);
+        const MAX_SAMPLE: std::time::Duration = std::time::Duration::from_secs(2);
+        let sample = match req.into_inner().sample_ms {
+            0 => DEFAULT_SAMPLE,
+            ms => std::time::Duration::from_millis(ms.into()).min(MAX_SAMPLE),
+        };
+        let mut diagnosis = os::diagnose(sample).await?;
+        diagnosis.scheduling = Some(crate::watchdog::scheduling());
+        diagnosis.sample_ms = sample.as_millis() as u32;
+        diagnosis.monotonic_ns = crate::progress::monotonic_ns();
+        Ok(Response::new(diagnosis))
     }
 
     /// Replaces this agent with the binary streamed in. Refused while a

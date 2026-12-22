@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 burrow-proto = { workspace = true }
 tokio = { workspace = true }
-tokio-stream = { workspace = true }
+tokio-stream = { workspace = true, features = ["sync"] }
 tonic = { workspace = true, features = ["transport", "router"] }
 futures = { workspace = true }
 anyhow = { workspace = true }

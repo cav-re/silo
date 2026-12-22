@@ -34,6 +34,7 @@ use tonic::Status;
 use burrow_proto::guest::v1 as guestpb;
 
 use crate::macos::vsock;
+use crate::progress;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -48,26 +49,35 @@ pub async fn handshake(
 ) -> Result<guestpb::HandshakeResponse, Status> {
     tracing::debug!(restored = req.is_restored, "handshake from host");
     let started = std::time::Instant::now();
+    let mut step = progress::step("reseed");
     if let Err(err) = reseed(&req.entropy) {
         tracing::error!(%err, "failed to reseed rng");
+        step.fail(err);
     }
+    drop(step);
     let reseeded = started.elapsed();
+    let mut step = progress::step("clock");
     if let Err(err) = set_clock(req.host_time_unix_nanos) {
         tracing::error!(%err, "failed to set guest clock");
+        step.fail(err);
     }
+    drop(step);
     let clocked = started.elapsed();
 
     // Fatal, as on Linux: a sandbox told to trust a CA and unable to would
     // fail every HTTPS request through the inspecting proxy.
     let pem = req.inspection_ca_pem.clone();
     let bundles = req.extra_trust_bundles.clone();
+    let mut step = progress::step("trust");
     tokio::task::spawn_blocking(move || install_inspection_ca(&pem, &bundles))
         .await
         .map_err(|err| Status::internal(format!("trust install did not run: {err}")))?
         .map_err(|err| {
             tracing::error!(%err, "failed to install the inspection ca");
+            step.fail(&err);
             Status::internal(format!("installing the inspection ca: {err}"))
         })?;
+    drop(step);
     let trusted = started.elapsed();
 
     if let Some(network) = &req.network {
@@ -80,7 +90,11 @@ pub async fn handshake(
 
     // Fatal, as on Linux: a sandbox whose volume is missing would write to
     // the directory beneath instead.
-    crate::macos::volumes::mount(&req.volumes).await?;
+    let mut step = progress::step("volumes");
+    crate::macos::volumes::mount(&req.volumes)
+        .await
+        .inspect_err(|err| step.fail(err.message()))?;
+    drop(step);
 
     let total = started.elapsed();
     let timing = guestpb::GuestResumeTiming {
@@ -103,6 +117,7 @@ pub async fn handshake(
         features: crate::macos::features(),
         is_systemd_held: false,
         is_restarting: false,
+        ..Default::default()
     })
 }
 

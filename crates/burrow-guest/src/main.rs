@@ -4,8 +4,9 @@
 //!
 //! - the OS-neutral core at the top: the service wiring ([`agent`]), the
 //!   command registry and output feed ([`commands`]), clock resync
-//!   ([`clock`]), path scopes and mapping ([`paths`]) and the errno names
-//!   ([`errno`]);
+//!   ([`clock`]), path scopes and mapping ([`paths`]), the errno names
+//!   ([`errno`]), and what the host is told of the guest's own health: the
+//!   handshake's steps ([`progress`]) and timer lateness ([`watchdog`]);
 //! - `unix`: what POSIX systems share, the `Fs` operations, file transfer as
 //!   a user, exec, terminals and the reaper;
 //! - `linux`: the microVM's PID 1, its network, systemd mode and vsock;
@@ -29,6 +30,12 @@ mod commands;
 mod errno;
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 mod paths;
+#[cfg(any(target_os = "linux", test))]
+mod procfs;
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+mod progress;
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+mod watchdog;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 mod trust;

@@ -19,6 +19,7 @@ use tonic::Status;
 
 use burrow_proto::guest::v1 as guestpb;
 
+use crate::progress;
 use crate::windows::{netcfg, vsock, win};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -30,33 +31,41 @@ pub async fn handshake(
     tracing::debug!(restored = req.is_restored, "handshake from host");
     let started = std::time::Instant::now();
     let reseeded = started.elapsed();
+    let mut step = progress::step("clock");
     if let Err(err) = set_clock(req.host_time_unix_nanos) {
         tracing::error!(%err, "failed to set guest clock");
+        step.fail(err);
     }
+    drop(step);
     let clocked = started.elapsed();
 
     // Fatal, as on Linux: a sandbox told to trust a CA and unable to would
     // fail every HTTPS request through the inspecting proxy.
     let pem = req.inspection_ca_pem.clone();
     let bundles = req.extra_trust_bundles.clone();
+    let mut step = progress::step("trust");
     tokio::task::spawn_blocking(move || install_inspection_ca(&pem, &bundles))
         .await
         .map_err(|err| Status::internal(format!("trust install did not run: {err}")))?
         .map_err(|err| {
             tracing::error!(%err, "failed to install the inspection ca");
+            step.fail(&err);
             Status::internal(format!("installing the inspection ca: {err}"))
         })?;
+    drop(step);
     let trusted = started.elapsed();
 
     // Applied on every handshake that carries one, cold boot included:
     // Windows has no kernel command line to have brought the address up
     // with. Fatal, as on Linux.
     if let Some(network) = req.network.filter(|network| !network.ip.is_empty()) {
+        let mut step = progress::step("network");
         tokio::task::spawn_blocking(move || apply_network(&network))
             .await
             .map_err(|err| Status::internal(format!("network did not run: {err}")))?
             .map_err(|err| {
                 tracing::error!(%err, "failed to apply network");
+                step.fail(&err);
                 Status::internal(format!("applying network: {err}"))
             })?;
     }
@@ -64,24 +73,39 @@ pub async fn handshake(
 
     // Fatal, as on Linux: a sandbox whose volume is missing would write to
     // the directory beneath instead.
-    crate::windows::volumes::mount(&req.volumes).await?;
+    let mut step = progress::step("volumes");
+    crate::windows::volumes::mount(&req.volumes)
+        .await
+        .inspect_err(|err| step.fail(err.message()))?;
+    drop(step);
     let sandbox_id = req.sandbox_id.clone();
+    let mut step = progress::step("identity");
     match tokio::task::spawn_blocking(move || crate::windows::identity::assume(&sandbox_id)).await {
-        Ok(Err(err)) => tracing::error!(%err, "could not take a new machine guid"),
-        Err(err) => tracing::error!(%err, "taking a new machine guid did not run"),
+        Ok(Err(err)) => {
+            tracing::error!(%err, "could not take a new machine guid");
+            step.fail(err);
+        }
+        Err(err) => {
+            tracing::error!(%err, "taking a new machine guid did not run");
+            step.fail(err);
+        }
         Ok(Ok(())) => {}
     }
+    drop(step);
 
     // The host names a new sandbox's disk before its first boot, so a cold
     // boot normally has its name already; one the host could not name
     // restarts to take it. A restored guest takes it at its next boot rather
     // than lose the state it was restored for. A TPM provisioned on this
     // boot needs the same restart.
+    let step = progress::step("tpm");
     let is_provisioned = !req.is_restored
         && !crate::windows::machine::is_restarting()
         && tokio::task::spawn_blocking(crate::windows::tpm::provision)
             .await
             .unwrap_or(false);
+    drop(step);
+    let mut step = progress::step("hostname");
     let is_renamed = match req.hostname.as_str() {
         _ if crate::windows::machine::is_restarting() => true,
         "" => false,
@@ -89,15 +113,19 @@ pub async fn handshake(
             Ok(changed) => changed && !req.is_restored,
             Err(err) => {
                 tracing::warn!(%err, "could not set the computer name");
+                step.fail(err);
                 false
             }
         },
     };
+    drop(step);
     // After the name, so automatic logon is to the machine it boots as.
     let is_display_attached = req.is_display_attached;
+    let step = progress::step("desktop");
     let _ =
         tokio::task::spawn_blocking(move || crate::windows::desktop::prepare(is_display_attached))
             .await;
+    drop(step);
     let is_restarting = is_renamed || is_provisioned;
     if is_restarting && !crate::windows::machine::is_restarting() {
         crate::windows::machine::restart_soon();
@@ -130,6 +158,7 @@ pub async fn handshake(
         features: crate::windows::features(),
         is_systemd_held: false,
         is_restarting,
+        ..Default::default()
     })
 }
 

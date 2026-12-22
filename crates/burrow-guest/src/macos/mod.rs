@@ -32,6 +32,27 @@ pub fn is_desktop_ready() -> bool {
 pub fn is_autologon() -> bool {
     false
 }
+
+/// What a macOS guest can say of its health beyond the timer: its load.
+/// The rest is named as unavailable, with why.
+pub async fn diagnose(_sample: std::time::Duration) -> Result<guestpb::Diagnosis, Status> {
+    let mut loads = [0f64; 3];
+    // SAFETY: `loads` holds the three averages asked for.
+    let read = unsafe { nix::libc::getloadavg(loads.as_mut_ptr(), 3) };
+    let mut diagnosis = guestpb::Diagnosis {
+        unavailable: vec![
+            "cpu and steal time: XNU keeps no steal time, and per-CPU use needs the host_processor_info Mach call, which the agent does not make".into(),
+            "pressure: XNU keeps no pressure stall information".into(),
+            "kernel stall log: XNU reports no RCU stalls, lockups or hung tasks in its log".into(),
+            "top processes: not sampled on macOS".into(),
+        ],
+        ..Default::default()
+    };
+    if read == 3 {
+        [diagnosis.load1, diagnosis.load5, diagnosis.load15] = loads;
+    }
+    Ok(diagnosis)
+}
 pub use vsock::Arrival;
 
 use std::os::unix::fs::PermissionsExt as _;

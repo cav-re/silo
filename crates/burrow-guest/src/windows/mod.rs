@@ -69,6 +69,24 @@ pub fn features() -> Vec<String> {
 #[cfg(windows)]
 pub use desktop::{is_autologon, is_desktop_ready};
 
+/// What a Windows guest can say of its health beyond the timer. The rest is
+/// named as unavailable, with why.
+#[cfg(windows)]
+pub async fn diagnose(
+    _sample: std::time::Duration,
+) -> Result<burrow_proto::guest::v1::Diagnosis, tonic::Status> {
+    Ok(burrow_proto::guest::v1::Diagnosis {
+        unavailable: vec![
+            "cpu and steal time: Windows keeps no steal time the agent can read".into(),
+            "load averages: Windows keeps none".into(),
+            "pressure: Windows keeps no pressure stall information".into(),
+            "kernel stall log: Windows reports no RCU stalls, lockups or hung tasks".into(),
+            "top processes: not sampled on Windows".into(),
+        ],
+        ..Default::default()
+    })
+}
+
 /// Windows scrolls the way the wheel turns.
 #[cfg(windows)]
 pub fn is_scroll_inverted() -> bool {
