@@ -3,16 +3,21 @@ use burrow_proto::common::v1 as common;
 use clap::Args as ClapArgs;
 
 use crate::client::{Client, issuing_access};
+use crate::cmd::access::AccessFlags;
+use crate::cmd::config::{
+    BandwidthFlags, DiskIoFlags, HostLimitFlags, bandwidth_text, disk_io_text, host_limits_text,
+};
 use crate::cmd::exec::connect_shell;
+use crate::cmd::network::{
+    NetworkFlags, describe_ingress_rule, describe_port_rule, describe_rule, network_policy,
+    parse_memberships,
+};
+use crate::cmd::ports::publish_ports;
 use crate::cmd::stats::usage_line;
 use crate::exit::exit_status;
 use crate::format::{age, bytes, format_tags, pairs_json, rfc3339_from_unix_ms, truncate};
 use crate::parse::{parse_pairs, parse_resolution, parse_size_mib, parse_wait};
-use crate::{
-    AccessFlags, BandwidthFlags, DiskIoFlags, HostLimitFlags, NetworkFlags, bandwidth_text,
-    describe_ingress_rule, describe_port_rule, describe_rule, disk_io_text, host_limits_text,
-    network_policy, parse_memberships, parse_mounts, publish_ports, timing,
-};
+use crate::{parse_mounts, timing};
 
 #[derive(ClapArgs)]
 pub struct CreateArgs {
@@ -1404,9 +1409,11 @@ pub fn sandbox_json(sandbox: &common::Sandbox) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::access::AccessFlags;
     use crate::cmd::exec::RunArgs;
+    use crate::cmd::network::NetworkFlags;
     use crate::tests::parse;
-    use crate::{AccessFlags, Args, Command, NetworkFlags};
+    use crate::{Args, Command};
     use clap::Parser;
 
     #[test]

@@ -7,13 +7,14 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::client::{Client, Passage, issuing_access, route, route_granted};
+use crate::cmd::ports::publish_ports;
 use crate::cmd::sandbox::{
     CreateFlags, create_request, print_remote_desktop, warn_memory_discarded,
 };
 use crate::exit::exit_status;
 use crate::format::{sanitize, truncate};
 use crate::parse::{parse_pairs, parse_size};
-use crate::{publish_ports, term};
+use crate::term;
 
 #[derive(ClapArgs)]
 pub struct TopArgs {

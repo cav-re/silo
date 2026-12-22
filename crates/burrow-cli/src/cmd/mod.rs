@@ -1,10 +1,14 @@
+pub mod access;
 pub mod cluster;
+pub mod config;
 pub mod display;
 pub mod exec;
 pub mod files;
 pub mod leases;
 pub mod lifecycle;
+pub mod network;
 pub mod nodes;
+pub mod ports;
 pub mod sandbox;
 pub mod secrets;
 pub mod stats;
