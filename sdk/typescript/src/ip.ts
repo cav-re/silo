@@ -99,7 +99,7 @@ export class Ips {
     await this.transport.unary("ReleaseIp", { address }, options.timeoutMs, options.signal);
   }
 
-  /** Routes an address to a sandbox, by id or name. */
+  /** Routes an address to a sandbox, by id, short id or name. */
   async attach(address: string, sandboxId: string, options: CallOptions = {}): Promise<PublicIp> {
     const raw = await this.transport.unary<any, any>(
       "AttachIp",

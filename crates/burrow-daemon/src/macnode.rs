@@ -500,7 +500,7 @@ pub(crate) async fn machine_manifest(
             .map_err(|err| Status::internal(format!("image config: {err}")))?,
         hypervisor: environment.hypervisor.clone(),
         guest_os: environment.guest_os.clone(),
-        agent,
+        agent: burrow_common::build::key_form(&agent).to_string(),
         ..Default::default()
     })
 }

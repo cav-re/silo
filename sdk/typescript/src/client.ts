@@ -218,7 +218,10 @@ export class Snapshots {
   /** @internal */
   constructor(private readonly transport: Transport) {}
 
-  /** Returns a handle for a snapshot that already exists. */
+  /**
+   * Returns a handle for a snapshot that already exists, by id or short id
+   * (`snap_` and at least 8 hex digits).
+   */
   async get(id: string, options: CallOptions = {}): Promise<Snapshot> {
     const raw = await this.transport.unary<any, any>(
       "GetSnapshot",
@@ -685,7 +688,7 @@ export class Burrow {
    * injects it into matching requests, so a guest never holds it. `name` is lowercase kebab-case, the
    * `service` a Kit credential names.
    *
-   * `scope` limits which sandboxes may use it, by id or name or by tag; a
+   * `scope` limits which sandboxes may use it, by id, short id or name or by tag; a
    * reference from any other sandbox is refused. Omitted, every sandbox may.
    * Setting a secret replaces its scope along with its value.
    */

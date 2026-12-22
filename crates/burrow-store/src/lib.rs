@@ -1849,6 +1849,45 @@ impl Store {
         Ok(done == 1)
     }
 
+    /// The values of `key` in `table` that start with `prefix`, in order, at
+    /// most `limit`, read as a range so the key's index serves it.
+    pub(crate) async fn keys_starting(
+        &self,
+        table: &str,
+        key: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Keys are ASCII: the prefix with its last character advanced bounds
+        // everything that starts with it.
+        let mut to = prefix.to_string();
+        let last = to.pop().map(|c| char::from(c as u8 + 1)).unwrap_or('\u{1}');
+        to.push(last);
+        let sql = format!(
+            "SELECT {key} FROM {table} WHERE {key} >= $1 AND {key} < $2 ORDER BY {key} LIMIT $3"
+        );
+        let rows: Vec<(String,)> = on_pool!(self, pool => sqlx::query_as(AssertSqlSafe(&*sql))
+            .bind(prefix)
+            .bind(&to)
+            .bind(limit as i64)
+            .fetch_all(pool)
+            .await)?;
+        Ok(rows.into_iter().map(|(value,)| value).collect())
+    }
+
+    /// Ids of placed sandboxes starting with `prefix`, at most `limit`.
+    pub async fn placement_ids_starting(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
+        self.keys_starting("placements", "id", prefix, limit).await
+    }
+
+    /// Ids of snapshots starting with `prefix`, at most `limit`.
+    pub async fn snapshot_ids_starting(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
+        self.keys_starting("snapshots", "id", prefix, limit).await
+    }
+
     async fn list_named(
         &self,
         table: &str,
@@ -3440,6 +3479,42 @@ mod tests {
         assert_eq!(
             store.replicas(50).await.unwrap(),
             [replica("a", "10.0.0.1", 100), replica("b", "", 100)]
+        );
+    }
+
+    #[tokio::test]
+    async fn ids_are_found_by_their_start() {
+        let store = Store::open_in_memory().await.unwrap();
+        for id in ["snap_2f0c1a9b00", "snap_2f0c1a9bff", "snap_2f0c1a9c00"] {
+            assert!(store.insert_snapshot(id, "n1", 0).await.unwrap());
+        }
+        assert_eq!(
+            store
+                .snapshot_ids_starting("snap_2f0c1a9b", 10)
+                .await
+                .unwrap(),
+            ["snap_2f0c1a9b00", "snap_2f0c1a9bff"]
+        );
+        assert_eq!(
+            store
+                .snapshot_ids_starting("snap_2f0c1a9b", 1)
+                .await
+                .unwrap(),
+            ["snap_2f0c1a9b00"]
+        );
+        assert!(
+            store
+                .snapshot_ids_starting("snap_3", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .placement_ids_starting("snap_2f0c", 10)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

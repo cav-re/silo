@@ -812,14 +812,14 @@ export interface AllocateIpOptions extends CallOptions {
   pool?: string;
   /** 4 (the default) or 6. */
   family?: 4 | 6;
-  /** Take one reaching this sandbox's node and attach it there, by id or name. */
+  /** Take one reaching this sandbox's node and attach it there, by id, short id or name. */
   sandboxId?: string;
 }
 
 /** Options for {@link Ips.list}. */
 export interface ListIpsOptions extends CallOptions {
   pool?: string;
-  /** Only those attached to this sandbox, by id or name. */
+  /** Only those attached to this sandbox, by id, short id or name. */
   sandboxId?: string;
   /** Quarantined addresses too. Operators only. */
   quarantined?: boolean;
@@ -892,7 +892,10 @@ export interface CreateOptions extends CallOptions, HandleOptions {
    * characters of `[A-Za-z0-9._:-]`, such as a UUID.
    */
   requestId?: string;
-  /** Guest image to boot. */
+  /**
+   * Template to boot: `name`, `name:tag`, `name@sha256:<hex>` or
+   * `sha256:<hex>`, where the hex may be a unique start of at least 12 digits.
+   */
   template?: string;
   /**
    * Boot with a verbose kernel console, for debugging a template that does
@@ -1010,7 +1013,11 @@ export interface CreateOptions extends CallOptions, HandleOptions {
 
 /** Options for {@link Sandbox.get}. */
 export interface GetOptions extends CallOptions, HandleOptions {
-  /** Id or name. Every reference the API takes accepts either. */
+  /**
+   * Id, short id (`sbx_` and at least 8 hex digits) or name. Every sandbox
+   * reference the API takes accepts any of them; a short id more than one
+   * sandbox starts with is refused with the candidates.
+   */
   id: string;
 }
 
@@ -1741,7 +1748,7 @@ export interface LifecycleEvent {
 export interface EventsOptions extends CallOptions {
   /** Start after this `seq`. Omitted replays from the oldest event kept. */
   after?: number;
-  /** Only events for this sandbox, by id or name. */
+  /** Only events for this sandbox, by id, short id or name. */
   sandboxId?: string;
   /** Keep yielding new events after the replay instead of ending. */
   follow?: boolean;
@@ -1765,7 +1772,7 @@ export interface UsageQuery extends CallOptions {
   from?: Date | number;
   /** Intervals that start before this. */
   to?: Date | number;
-  /** One sandbox, by id or by the name of one that still exists. */
+  /** One sandbox, by id, short id or the name of one that still exists. */
   sandboxId?: string;
   /** Only sandboxes that carried every one of these tags. */
   tags?: Record<string, string>;

@@ -602,7 +602,7 @@ message HandshakeRequest {
   // restarts once to take it (see HandshakeResponse.is_restarting), a
   // restored guest keeps its old name until it is next booted.
   string hostname = 8;
-  // SHA-256 of the agent the host ships, lowercase hex. A systemd guest whose
+  // The agent the host ships, `sha256:<hex>`. A systemd guest whose
   // agent is another build answers without starting systemd, so that the host
   // can upgrade it first and systemd always boots under the host's agent.
   // Empty starts it under whatever agent answers.
@@ -750,8 +750,8 @@ message HandshakeResponse {
   // attributed to a guest-side step rather than guessed at. A guest that does
   // not fill these in reports zeros, which read as "not measured".
   GuestResumeTiming timing = 2;
-  // SHA-256 of the running agent binary, lowercase hex. The host compares it
-  // with the binary it ships and upgrades a guest that differs.
+  // The running agent binary, `sha256:<hex>`. The host compares it with the
+  // binary it ships and upgrades a guest that differs.
   string agent_digest = 3;
   // What Health would answer, so the host knows without asking.
   repeated string features = 4;
@@ -769,7 +769,7 @@ message HandshakeResponse {
 
 message UpgradeChunk {
   bytes data = 1;
-  // Expected SHA-256 of the whole binary, lowercase hex, on every chunk.
+  // The whole binary's expected digest, `sha256:<hex>`, on every chunk.
   string digest = 2;
 }
 
@@ -868,7 +868,7 @@ message GuestHealthResponse {
   // "output-feed": Feed, and command output kept on the host.
   // "set-cpus": SetCpus.
   repeated string features = 1;
-  // SHA-256 of the running agent binary, as the handshake reports it.
+  // The running agent binary, `sha256:<hex>`, as the handshake reports it.
   string agent_digest = 2;
   // The guest turns a wheel's scrolling around, as macOS does with natural
   // scrolling on. The host turns its scrolling around to match, so that a

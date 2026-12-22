@@ -261,7 +261,7 @@ mod probe {
             "handshake answers with a version and digest",
             handshake
                 .as_ref()
-                .is_ok_and(|r| !r.get_ref().agent_version.is_empty() && digest.len() == 64),
+                .is_ok_and(|r| !r.get_ref().agent_version.is_empty() && digest.len() == 71),
             &handshake,
         );
         let clock = sh(&mut client, "date +%s").await;
@@ -974,10 +974,11 @@ mod probe {
         if let Some(binary) = upgrade_binary {
             use sha2::Digest as _;
             let bytes = std::fs::read(&binary)?;
-            let new_digest: String = sha2::Sha256::digest(&bytes)
+            let hex: String = sha2::Sha256::digest(&bytes)
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
+            let new_digest = format!("sha256:{hex}");
             let opened = fs(&mut client, "", &[], open("/tmp/probe/scope/mine", 0)).await;
             let kept = match opened {
                 Outcome::Handle(handle) => handle,

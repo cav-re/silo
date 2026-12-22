@@ -301,7 +301,10 @@ impl SandboxManager {
         }
         if discarded.is_none()
             && !self.inspection_ca_for(&policy).is_empty()
-            && let Err(err) = self.require_inspection_root(&id, &manifest.inspection_root)
+            && let Err(err) = self.require_inspection_root(
+                &id,
+                &burrow_common::build::prefixed(&manifest.inspection_root),
+            )
         {
             self.creating.lock().await.remove(&id);
             return Err(err);
@@ -881,7 +884,7 @@ impl SandboxManager {
                 .base_record
                 .lock()
                 .unwrap()
-                .inspection_root_fingerprint
+                .inspection_root_digest
                 .clone();
             self.require_inspection_root(&child_id, &parent)?;
         }
@@ -1384,7 +1387,7 @@ impl SandboxManager {
             guest_os: guest_os.as_str().to_string(),
             template_kind: guest_os.kind().as_str().to_string(),
             template_boot: guest_os.boot().as_str().to_string(),
-            inspection_root_fingerprint: inspection_root,
+            inspection_root_digest: inspection_root,
             kernel,
             public_ips,
             is_tpm,

@@ -132,7 +132,10 @@ impl SandboxManager {
         // files are. Secrets are sealed field by field, so the record decodes
         // without them.
         let mut stored = match <common::Sandbox as prost::Message>::decode(&row.record[..]) {
-            Ok(stored) => stored,
+            Ok(mut stored) => {
+                super::migrate_0_4::prefix_digests(&mut stored);
+                stored
+            }
             Err(err) => {
                 let stored = common::Sandbox {
                     template: row.template.clone(),
@@ -602,7 +605,10 @@ impl SandboxManager {
             .inspection_ca_for(&record.policy.clone().unwrap_or_default())
             .is_empty()
         {
-            self.require_inspection_root(&id, &manifest.inspection_root)?;
+            self.require_inspection_root(
+                &id,
+                &burrow_common::build::prefixed(&manifest.inspection_root),
+            )?;
         }
         let mut record = record;
         self.secrets

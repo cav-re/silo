@@ -152,10 +152,10 @@ pub struct Manifest {
     /// sees them redacted, so this is the one place an adopting node can get
     /// them back from.
     pub secrets: std::collections::BTreeMap<String, String>,
-    /// SHA-256 of the TLS inspection root the guest was told to trust, when
-    /// it is inspected. Its processes hold that root in memory, so the state
-    /// restores only on a node whose leaves chain to the same one. Empty when
-    /// it is not inspected.
+    /// SHA-256 of the TLS inspection root the guest was told to trust, in key
+    /// form, the bare hex, when it is inspected. Its processes hold that root
+    /// in memory, so the state restores only on a node whose leaves chain to
+    /// the same one. Empty when it is not inspected.
     pub inspection_root: String,
     /// [`CHECKPOINT_DISK`] or [`CHECKPOINT_MEMORY`] for state uploaded while
     /// the sandbox ran; empty for a suspend's.
@@ -188,7 +188,7 @@ impl Manifest {
     pub fn kernel(&self) -> Option<burrow_proto::common::v1::Kernel> {
         (!self.kernel_digest.is_empty()).then(|| burrow_proto::common::v1::Kernel {
             name: self.kernel.clone(),
-            digest: self.kernel_digest.clone(),
+            digest: burrow_common::build::prefixed(&self.kernel_digest),
             ..Default::default()
         })
     }

@@ -1765,10 +1765,7 @@ impl RunningSandbox {
             .await?;
         let (kernel, inspection_root) = {
             let record = self.base_record.lock().unwrap();
-            (
-                record.kernel.clone(),
-                record.inspection_root_fingerprint.clone(),
-            )
+            (record.kernel.clone(), record.inspection_root_digest.clone())
         };
         let cpu = self.recorded_cpu();
         Ok(crate::snapshot::Staged {

@@ -136,8 +136,8 @@ pub struct Manifest {
     /// written, so a half-finished upload never reads as restorable.
     pub is_durable: bool,
     /// The kernel the guest ran, the only one its memory restores onto: the
-    /// node's name for it, and its digest. The kernel goes to the store as a
-    /// blob under its digest.
+    /// node's name for it, and its digest in key form, the bare hex. The
+    /// kernel goes to the store as a blob under it.
     pub kernel: String,
     pub kernel_digest: String,
     /// The guest's OS, its template's kind and its boot method, which say
@@ -156,8 +156,8 @@ pub struct Manifest {
     /// The template's image by content, filled in when uploaded: chunks under
     /// `images/`, which the disk's index is a diff against.
     pub rootfs_digest: String,
-    /// The inspection root its guest trusted, when it was inspected; see
-    /// [`crate::durable::Manifest::inspection_root`].
+    /// The inspection root its guest trusted, when it was inspected, in key
+    /// form; see [`crate::durable::Manifest::inspection_root`].
     pub inspection_root: String,
     /// The snapshot is a machine's disk and nothing of its memory: a macOS
     /// guest's, whose saved state restores only on the Mac that wrote it. A
@@ -170,7 +170,7 @@ impl Manifest {
     pub fn kernel(&self) -> Option<common::Kernel> {
         (!self.kernel_digest.is_empty()).then(|| common::Kernel {
             name: self.kernel.clone(),
-            digest: self.kernel_digest.clone(),
+            digest: burrow_common::build::prefixed(&self.kernel_digest),
             ..Default::default()
         })
     }
@@ -246,7 +246,7 @@ impl Manifest {
             hypervisor: self
                 .hypervisor()
                 .map_or_else(|_| self.hypervisor.clone(), |h| h.to_string()),
-            inspection_root_fingerprint: self.inspection_root.clone(),
+            inspection_root_digest: burrow_common::build::prefixed(&self.inspection_root),
         }
     }
 }
@@ -559,14 +559,17 @@ impl SnapshotStore {
                 .as_ref()
                 .map(|k| k.name.clone())
                 .unwrap_or_default(),
-            kernel_digest: staged.kernel.map(|k| k.digest).unwrap_or_default(),
+            kernel_digest: staged
+                .kernel
+                .map(|k| burrow_common::build::key_form(&k.digest).to_string())
+                .unwrap_or_default(),
             guest_os: staged.guest_os.as_str().to_string(),
             kind: staged.guest_os.kind().as_str().to_string(),
             boot: staged.guest_os.boot().as_str().to_string(),
             firmware_digest: String::new(),
             tpm_digest: String::new(),
             rootfs_digest: String::new(),
-            inspection_root: staged.inspection_root,
+            inspection_root: burrow_common::build::key_form(&staged.inspection_root).to_string(),
             is_disk_only: staged.is_disk_only,
         };
         write_manifest(&dir, &manifest).await?;

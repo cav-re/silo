@@ -727,7 +727,8 @@ impl Storage {
             rx_bytes: record.rx_bytes,
             tx_bytes: record.tx_bytes,
             secrets,
-            inspection_root: record.inspection_root_fingerprint.clone(),
+            inspection_root: burrow_common::build::key_form(&record.inspection_root_digest)
+                .to_string(),
             checkpoint: String::new(),
             checkpoint_at_ms: 0,
             volumes: Default::default(),

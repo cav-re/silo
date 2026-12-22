@@ -404,6 +404,9 @@ impl ApiService {
                 "attach public IPs to a sandbox created from a snapshot once it exists",
             ));
         }
+        if !req.snapshot.is_empty() {
+            req.snapshot = self.resolve_snapshot(&req.snapshot).await?;
+        }
         // The caller's own, which every later placement holds to. An address
         // pins the sandbox and an activation's labels follow it anyway.
         let node_labels = req.node_labels.clone();
@@ -624,8 +627,8 @@ impl ApiService {
                  image:IMAGE`, or create from a snapshot with --snapshot",
             ));
         }
-        let template = req.template;
-        let build = crate::builds::resolve(crate::builds::store(&self.0)?, &template).await?;
+        let build = crate::builds::resolve(crate::builds::store(&self.0)?, &req.template).await?;
+        let template = crate::builds::recorded(&req.template, &build);
         // Read once; only what needs it refuses a build whose manifest
         // cannot be read.
         let manifest = self
@@ -975,24 +978,16 @@ impl ApiService {
         })
     }
 
-    /// Turns a caller's reference into the id it names.
-    ///
-    /// The public API takes a sandbox by id or by name; nodes are only ever
-    /// told ids. A reference that matches nothing is passed through unchanged,
-    /// so the caller gets the usual "no sandbox X".
-    async fn resolve(&self, reference: &str) -> String {
-        if self.0.sandboxes.get(reference).is_some() {
-            return reference.to_string();
-        }
-        if let Some(id) = self.0.sandboxes.id_by_name(reference) {
-            return id;
-        }
-        // Not in this replica's cache: possibly created through another one
-        // in the last second.
-        match self.0.sandboxes.load(reference).await {
-            Some(sandbox) => sandbox.id,
-            None => reference.to_string(),
-        }
+    /// Turns a caller's reference to a sandbox, an id, a short id or a name,
+    /// into the id it names; see [`crate::refs`]. Nodes are only ever told
+    /// ids.
+    async fn resolve(&self, reference: &str) -> Result<String, Status> {
+        crate::refs::sandbox(&self.0, reference).await
+    }
+
+    /// The id of the snapshot a caller's reference names.
+    async fn resolve_snapshot(&self, reference: &str) -> Result<String, Status> {
+        crate::refs::snapshot(&self.0, reference).await
     }
 
     fn node_of(&self, sandbox_id: &str) -> Result<String, Status> {
@@ -1867,7 +1862,7 @@ impl ApiService {
                     ..want.clone()
                 };
                 let root = match is_inspected {
-                    true => snapshot.inspection_root_fingerprint.as_str(),
+                    true => snapshot.inspection_root_digest.as_str(),
                     false => "",
                 };
                 let excluded = self.other_roots(&format!("snapshot {id}"), root, None)?;
@@ -2146,7 +2141,7 @@ impl ApiService {
             .0
             .nodes
             .info(node_id)
-            .map(|info| info.inspection_root_fingerprint)
+            .map(|info| info.inspection_root_digest)
             .unwrap_or_default();
         if root.is_empty() || theirs == root {
             return Ok(());
@@ -2182,7 +2177,7 @@ impl ApiService {
                 .0
                 .nodes
                 .info(&id)
-                .map(|info| info.inspection_root_fingerprint)
+                .map(|info| info.inspection_root_digest)
                 .unwrap_or_default();
             if theirs == root {
                 is_trusted |= except != Some(id.as_str());
@@ -2241,7 +2236,7 @@ impl ApiService {
     ) -> Result<common::Sandbox, Status> {
         let node_id = &self.pinned_target(&sandbox.id, node_id).await?;
         let subject = format!("sandbox {}", sandbox.id);
-        let root = sandbox.inspection_root_fingerprint.clone();
+        let root = sandbox.inspection_root_digest.clone();
         let mounts = sandbox
             .policy
             .as_ref()
@@ -2575,7 +2570,7 @@ impl ApiService {
         // The destination is chosen before anything is suspended, so a move
         // that has nowhere to go leaves the sandbox running where it is.
         let subject = format!("sandbox {id}");
-        let root = current.inspection_root_fingerprint.clone();
+        let root = current.inspection_root_digest.clone();
         let placed = if node_id.is_empty() {
             let labels = adoption_labels(
                 &current,
@@ -3119,7 +3114,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
-        let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let id = self.resolve(&req.into_inner().sandbox_id).await?;
         // Read through beside other replicas: a caller reading back what it
         // just did through one of them must not see the state from before.
         let sandbox = match self.is_replicated() {
@@ -3178,7 +3173,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<api::DeleteSandboxResponse>, Status> {
-        let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let id = self.resolve(&req.into_inner().sandbox_id).await?;
         let sandbox = self
             .0
             .sandboxes
@@ -3219,7 +3214,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
-        let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let id = self.resolve(&req.into_inner().sandbox_id).await?;
         let (mut client, _admitted) = self.admitted_node_for(&id).await?;
         let sandbox = client
             .suspend_sandbox(nodepb::NodeSandboxRef { sandbox_id: id })
@@ -3234,7 +3229,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
-        let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let id = self.resolve(&req.into_inner().sandbox_id).await?;
         if let Some(sandbox) = self.unplaced(&id).await {
             return self.take_up(sandbox).await.map(Response::new);
         }
@@ -3246,7 +3241,7 @@ impl Burrow for ApiService {
         req: Request<api::GetConsoleRequest>,
     ) -> Result<Response<api::ConsoleLog>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.get_console(req).await?.into_inner()))
     }
@@ -3255,7 +3250,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
-        let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let id = self.resolve(&req.into_inner().sandbox_id).await?;
         let cancelled = self
             .0
             .sandboxes
@@ -3282,7 +3277,7 @@ impl Burrow for ApiService {
         req: Request<api::StartSandboxRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let req = req.into_inner();
-        let id = self.resolve(&req.sandbox_id).await;
+        let id = self.resolve(&req.sandbox_id).await?;
         if let Some(sandbox) = self.unplaced(&id).await {
             if !req.kernel.is_empty() || req.is_build_kernel {
                 return Err(Status::failed_precondition(format!(
@@ -3306,7 +3301,7 @@ impl Burrow for ApiService {
     ) -> Result<Response<common::Sandbox>, Status> {
         let req = req.into_inner();
         let keep = burrow_common::keep::validate(&req.keep).map_err(Status::invalid_argument)?;
-        let id = self.resolve(&req.sandbox_id).await;
+        let id = self.resolve(&req.sandbox_id).await?;
         let current = self
             .0
             .sandboxes
@@ -3334,7 +3329,7 @@ impl Burrow for ApiService {
                     true => String::new(),
                     false => build.clone(),
                 },
-                template: req.template,
+                template: crate::builds::recorded(&req.template, &build),
                 kit: req.kit,
                 credentials,
                 keep,
@@ -3431,7 +3426,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<api::ListSessionsResponse>, Status> {
-        let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let id = self.resolve(&req.into_inner().sandbox_id).await?;
         let mut client = self.node_for(&id).await?;
         let sessions = client
             .list_sessions(nodepb::NodeSandboxRef { sandbox_id: id })
@@ -3450,7 +3445,7 @@ impl Burrow for ApiService {
         req: Request<api::UpdateLifetimeRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let req = req.into_inner();
-        let id = self.resolve(&req.sandbox_id).await;
+        let id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&id).await?;
         let sandbox = client
             .update_lifetime(nodepb::NodeUpdateLifetimeRequest {
@@ -3477,7 +3472,7 @@ impl Burrow for ApiService {
         req: Request<api::UpdateBandwidthRequest>,
     ) -> Result<Response<api::UpdateBandwidthResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         self.require_policy_features(
             &self.node_of(&req.sandbox_id)?,
             Some(&common::Policy {
@@ -3503,7 +3498,7 @@ impl Burrow for ApiService {
         req: Request<api::UpdateDiskIoRequest>,
     ) -> Result<Response<api::UpdateDiskIoResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         self.require_policy_features(
             &self.node_of(&req.sandbox_id)?,
             Some(&common::Policy {
@@ -3527,7 +3522,7 @@ impl Burrow for ApiService {
         req: Request<api::UpdateResourcesRequest>,
     ) -> Result<Response<api::UpdateResourcesResponse>, Status> {
         let req = req.into_inner();
-        let id = self.resolve(&req.sandbox_id).await;
+        let id = self.resolve(&req.sandbox_id).await?;
         let node_id = self.node_of(&id)?;
         let record = self.0.sandboxes.get(&id).unwrap_or_default();
         let current = record
@@ -3669,7 +3664,7 @@ impl Burrow for ApiService {
         req: Request<api::ForkSandboxRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let mut req = req.into_inner();
-        let source_id = self.resolve(&req.sandbox_id).await;
+        let source_id = self.resolve(&req.sandbox_id).await?;
         let node_id = self.node_of(&source_id)?;
         // A fork has no placement decision to constrain: the child is built
         // where its source's state is, so labels are checked against that node
@@ -3816,7 +3811,7 @@ impl Burrow for ApiService {
     ) -> Result<Response<common::Sandbox>, Status> {
         let req = req.into_inner();
         burrow_common::tags::validate_labels(&req.node_labels)?;
-        let id = self.resolve(&req.sandbox_id).await;
+        let id = self.resolve(&req.sandbox_id).await?;
         // Read from the store rather than the cache: the sandbox may have
         // moved through another replica in the last second.
         let (mut current, generation) = self.0.sandboxes.placed(&id).await?;
@@ -3876,7 +3871,7 @@ impl Burrow for ApiService {
         req: Request<api::CreateSnapshotRequest>,
     ) -> Result<Response<common::Snapshot>, Status> {
         let req = req.into_inner();
-        let sandbox_id = self.resolve(&req.sandbox_id).await;
+        let sandbox_id = self.resolve(&req.sandbox_id).await?;
         let node_id = self.node_of(&sandbox_id)?;
         // The orchestrator owns the id namespace, here as everywhere else.
         let snapshot_id = burrow_common::SnapshotId::generate().to_string();
@@ -3942,7 +3937,7 @@ impl Burrow for ApiService {
         let sandbox = if req.sandbox_id.is_empty() {
             None
         } else {
-            Some(self.resolve(&req.sandbox_id).await)
+            Some(self.resolve(&req.sandbox_id).await?)
         };
         let listed = self.0.snapshots.list(sandbox.as_deref());
         let mut snapshots = crate::named_snapshots(&self.0, listed)
@@ -3958,7 +3953,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SnapshotRef>,
     ) -> Result<Response<common::Snapshot>, Status> {
-        let id = req.into_inner().id;
+        let id = self.resolve_snapshot(&req.into_inner().id).await?;
         let snapshot = self
             .snapshot(&id)
             .await
@@ -3980,7 +3975,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SnapshotRef>,
     ) -> Result<Response<api::DeleteSnapshotResponse>, Status> {
-        let id = req.into_inner().id;
+        let id = self.resolve_snapshot(&req.into_inner().id).await?;
         let removed = self
             .0
             .sandboxes
@@ -4354,7 +4349,7 @@ impl Burrow for ApiService {
         req: Request<api::UpdateTagsRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let req = req.into_inner();
-        let id = self.resolve(&req.sandbox_id).await;
+        let id = self.resolve(&req.sandbox_id).await?;
         burrow_common::tags::validate(&req.tags)?;
         let mut client = self.node_for(&id).await?;
         let sandbox = client
@@ -4378,7 +4373,7 @@ impl Burrow for ApiService {
         req: Request<api::UpdateAccessPolicyRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let req = req.into_inner();
-        let id = self.resolve(&req.sandbox_id).await;
+        let id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&id).await?;
         let sandbox = client
             .update_access_policy(nodepb::NodeUpdateAccessRequest {
@@ -4402,7 +4397,7 @@ impl Burrow for ApiService {
         req: Request<api::UpdateNetworkPolicyRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let req = req.into_inner();
-        let id = self.resolve(&req.sandbox_id).await;
+        let id = self.resolve(&req.sandbox_id).await?;
         let mut network = req
             .network
             .ok_or_else(|| Status::invalid_argument("network is required"))?;
@@ -4440,7 +4435,7 @@ impl Burrow for ApiService {
         req: Request<api::UpdateNetworksRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let id = req.sandbox_id.clone();
         let node_id = self.node_of(&id)?;
         let current = self.0.sandboxes.get(&id).unwrap_or_default();
@@ -4672,7 +4667,7 @@ impl Burrow for ApiService {
         req: Request<api::ExposePortRequest>,
     ) -> Result<Response<api::PortMapping>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let node_id = self.node_of(&req.sandbox_id)?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         let sandbox_id = req.sandbox_id.clone();
@@ -4690,7 +4685,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<api::ListPortsResponse>, Status> {
-        let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let id = self.resolve(&req.into_inner().sandbox_id).await?;
         let node_id = self.node_of(&id)?;
         let mut client = self.node_for(&id).await?;
         let mut resp = client
@@ -4716,7 +4711,7 @@ impl Burrow for ApiService {
         req: Request<api::ClosePortRequest>,
     ) -> Result<Response<api::ClosePortResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.close_port(req).await?.into_inner()))
     }
@@ -4726,7 +4721,7 @@ impl Burrow for ApiService {
         req: Request<api::ShareRequest>,
     ) -> Result<Response<api::Share>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.share_sandbox(req).await?.into_inner()))
     }
@@ -4735,7 +4730,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<api::Share>, Status> {
-        let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let id = self.resolve(&req.into_inner().sandbox_id).await?;
         let mut client = self.node_for(&id).await?;
         Ok(Response::new(
             client
@@ -4749,7 +4744,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<api::UnshareResponse>, Status> {
-        let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let id = self.resolve(&req.into_inner().sandbox_id).await?;
         let mut client = self.node_for(&id).await?;
         Ok(Response::new(
             client
@@ -4771,7 +4766,7 @@ impl Burrow for ApiService {
         req: Request<api::AuditQuery>,
     ) -> Result<Response<Self::QueryAuditStream>, Status> {
         let mut query = req.into_inner();
-        query.sandbox_id = self.resolve(&query.sandbox_id).await;
+        query.sandbox_id = self.resolve(&query.sandbox_id).await?;
         let limit = if query.limit == 0 { 100 } else { query.limit } as usize;
 
         // Every node holds part of the answer, and the pages are merged
@@ -4814,7 +4809,7 @@ impl Burrow for ApiService {
         let sandbox = if req.sandbox_id.is_empty() {
             None
         } else {
-            Some(self.resolve(&req.sandbox_id).await)
+            Some(self.resolve(&req.sandbox_id).await?)
         };
         let resp = crate::ledger::query(store, &req, sandbox)
             .await
@@ -4827,7 +4822,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<api::SandboxStats>, Status> {
-        let sandbox_id = self.resolve(&req.into_inner().sandbox_id).await;
+        let sandbox_id = self.resolve(&req.into_inner().sandbox_id).await?;
         let mut client = self.node_for(&sandbox_id).await?;
         let stats = client
             .get_sandbox_stats(nodepb::NodeSandboxRef { sandbox_id })
@@ -4842,7 +4837,7 @@ impl Burrow for ApiService {
         req: Request<api::WatchSandboxStatsRequest>,
     ) -> Result<Response<Self::WatchSandboxStatsStream>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         let stream = client.watch_sandbox_stats(req).await?.into_inner();
         Ok(Response::new(Box::pin(stream)))
@@ -4853,7 +4848,7 @@ impl Burrow for ApiService {
         req: Request<api::GetOperationReportRequest>,
     ) -> Result<Response<api::GetOperationReportResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         let report = client.get_operation_report(req).await?;
         Ok(Response::new(report.into_inner()))
@@ -4871,7 +4866,7 @@ impl Burrow for ApiService {
         let sandbox = if req.sandbox_id.is_empty() {
             None
         } else {
-            Some(self.resolve(&req.sandbox_id).await)
+            Some(self.resolve(&req.sandbox_id).await?)
         };
         let limit = if req.limit == 0 {
             1000
@@ -4970,7 +4965,7 @@ impl Burrow for ApiService {
         };
         // Rewritten rather than merely resolved: the node is handed this same
         // message, and it only speaks ids.
-        start.sandbox_id = self.resolve(&start.sandbox_id).await;
+        start.sandbox_id = self.resolve(&start.sandbox_id).await?;
 
         let mut client = self.node_for(&start.sandbox_id).await?;
         let outbound = async_stream::stream! {
@@ -4991,7 +4986,7 @@ impl Burrow for ApiService {
         req: Request<api::WatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         // Watches are long-lived by nature, so no deadline is imposed here;
         // the client ends it by dropping the stream.
@@ -5001,7 +4996,7 @@ impl Burrow for ApiService {
 
     async fn fs(&self, req: Request<api::FsRequest>) -> Result<Response<api::FsResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.fs(req).await?.into_inner()))
     }
@@ -5024,7 +5019,7 @@ impl Burrow for ApiService {
                 "first Attach message must be Start",
             ));
         };
-        start.sandbox_id = self.resolve(&start.sandbox_id).await;
+        start.sandbox_id = self.resolve(&start.sandbox_id).await?;
         let mut client = self.node_for(&start.sandbox_id).await?;
         let outbound = async_stream::stream! {
             yield first;
@@ -5041,7 +5036,7 @@ impl Burrow for ApiService {
         req: Request<api::IssueAccessRequest>,
     ) -> Result<Response<common::AccessGrant>, Status> {
         let req = req.into_inner();
-        let id = self.resolve(&req.sandbox_id).await;
+        let id = self.resolve(&req.sandbox_id).await?;
         let node_id = self.placed_on(&id).await?;
         self.grant_access(&id, &node_id, req.ops, req.user, req.ttl_secs)
             .map(Response::new)
@@ -5051,7 +5046,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<api::RevokeAccessResponse>, Status> {
-        let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let id = self.resolve(&req.into_inner().sandbox_id).await?;
         // By the clock tokens are issued by, so a token issued a moment after
         // this, in the same second, is told apart from one issued before.
         let revoked_at_ms = burrow_common::unix_now_ms();
@@ -5091,7 +5086,7 @@ impl Burrow for ApiService {
         req: Request<api::ListCommandsRequest>,
     ) -> Result<Response<api::ListCommandsResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.list_commands(req).await?.into_inner()))
     }
@@ -5101,7 +5096,7 @@ impl Burrow for ApiService {
         req: Request<api::GetCommandRequest>,
     ) -> Result<Response<api::CommandInfo>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.get_command(req).await?.into_inner()))
     }
@@ -5111,7 +5106,7 @@ impl Burrow for ApiService {
         req: Request<api::SignalCommandRequest>,
     ) -> Result<Response<api::SignalCommandResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(
             client.signal_command(req).await?.into_inner(),
@@ -5123,7 +5118,7 @@ impl Burrow for ApiService {
         req: Request<api::PruneCommandsRequest>,
     ) -> Result<Response<api::PruneCommandsResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(
             client.prune_commands(req).await?.into_inner(),
@@ -5135,7 +5130,7 @@ impl Burrow for ApiService {
         req: Request<api::CreateUserRequest>,
     ) -> Result<Response<api::CreateUserResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.create_user(req).await?.into_inner()))
     }
@@ -5145,7 +5140,7 @@ impl Burrow for ApiService {
         req: Request<api::SetPasswordRequest>,
     ) -> Result<Response<api::SetPasswordResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.set_password(req).await?.into_inner()))
     }
@@ -5155,7 +5150,7 @@ impl Burrow for ApiService {
         req: Request<api::CreateGroupRequest>,
     ) -> Result<Response<api::CreateGroupResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.create_group(req).await?.into_inner()))
     }
@@ -5165,7 +5160,7 @@ impl Burrow for ApiService {
         req: Request<api::GroupMembershipRequest>,
     ) -> Result<Response<api::GroupMembershipResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(
             client.add_user_to_group(req).await?.into_inner(),
@@ -5177,7 +5172,7 @@ impl Burrow for ApiService {
         req: Request<api::GroupMembershipRequest>,
     ) -> Result<Response<api::GroupMembershipResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(
             client.remove_user_from_group(req).await?.into_inner(),
@@ -5189,7 +5184,7 @@ impl Burrow for ApiService {
         req: Request<api::DeleteUserRequest>,
     ) -> Result<Response<api::DeleteUserResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.delete_user(req).await?.into_inner()))
     }
@@ -5199,7 +5194,7 @@ impl Burrow for ApiService {
         req: Request<api::DeleteGroupRequest>,
     ) -> Result<Response<api::DeleteGroupResponse>, Status> {
         let mut req = req.into_inner();
-        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        req.sandbox_id = self.resolve(&req.sandbox_id).await?;
         let mut client = self.node_for(&req.sandbox_id).await?;
         Ok(Response::new(client.delete_group(req).await?.into_inner()))
     }
@@ -5993,7 +5988,7 @@ pub(crate) mod tests {
             let info = burrow_proto::common::v1::NodeInfo {
                 id: id.to_string(),
                 address: format!("{id}:7071"),
-                inspection_root_fingerprint: root.to_string(),
+                inspection_root_digest: format!("sha256:{root}"),
                 hypervisors: vec!["firecracker".into()],
                 ..Default::default()
             };
@@ -6010,7 +6005,7 @@ pub(crate) mod tests {
             id: id.into(),
             node_id: node.into(),
             state: common::SandboxState::Running as i32,
-            inspection_root_fingerprint: root.into(),
+            inspection_root_digest: format!("sha256:{root}"),
             hypervisor: "firecracker".into(),
             ..Default::default()
         }
@@ -6037,7 +6032,8 @@ pub(crate) mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
         assert!(err.message().contains("aaaa"), "{err}");
         assert!(
-            err.message().contains("node2's inspection root is bbbb"),
+            err.message()
+                .contains("node2's inspection root is sha256:bbbb"),
             "{err}"
         );
 
@@ -6074,17 +6070,17 @@ pub(crate) mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
         assert!(
             err.message()
-                .contains("trusts the TLS inspection root aaaa"),
+                .contains("trusts the TLS inspection root sha256:aaaa"),
             "{err}"
         );
-        assert!(err.message().contains("node2: bbbb"), "{err}");
+        assert!(err.message().contains("node2: sha256:bbbb"), "{err}");
     }
 
     #[tokio::test]
     async fn placement_passes_over_nodes_under_another_root() {
         let api = under_roots(&[("node1", "aaaa"), ("node2", "bbbb"), ("node3", "aaaa")]).await;
         let excluded = api
-            .other_roots("sandbox sbx_a", "aaaa", Some("node1"))
+            .other_roots("sandbox sbx_a", "sha256:aaaa", Some("node1"))
             .unwrap();
         assert_eq!(
             excluded,
@@ -6100,7 +6096,10 @@ pub(crate) mod tests {
             api.require_inspection_root("node2", "sandbox sbx_b", "")
                 .is_ok()
         );
-        assert!(api.other_roots("sandbox sbx_a", "cccc", None).is_err());
+        assert!(
+            api.other_roots("sandbox sbx_a", "sha256:cccc", None)
+                .is_err()
+        );
     }
 
     /// The request names the source, never the child: a fork of `sbx_a`, by

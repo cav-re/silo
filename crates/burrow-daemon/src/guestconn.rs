@@ -509,7 +509,7 @@ pub struct GuestUpgrade {
     pub path: std::path::PathBuf,
     /// The guest it runs on; another guest's agent is never replaced with it.
     pub guest_os: burrow_vmm::GuestOs,
-    /// SHA-256 of `path`, lowercase hex.
+    /// The digest of `path`, `sha256:<hex>`.
     pub digest: String,
 }
 
@@ -652,6 +652,16 @@ async fn wait_until_gone(mut agent: GuestClient<Channel>) -> Result<(), tonic::S
     ))
 }
 
+/// The digest of an agent binary, `sha256:<hex>`.
+pub(crate) fn agent_digest(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!(
+        "{}{}",
+        burrow_common::build::DIGEST_PREFIX,
+        hex::encode(sha2::Sha256::digest(bytes))
+    )
+}
+
 #[allow(clippy::result_large_err)]
 async fn handshake_upgrading_once(
     mut agent: GuestClient<Channel>,
@@ -692,10 +702,7 @@ async fn handshake_upgrading_once(
     let bytes = tokio::fs::read(&upgrade.path).await.map_err(|err| {
         tonic::Status::internal(format!("reading {}: {err}", upgrade.path.display()))
     })?;
-    let digest = {
-        use sha2::Digest as _;
-        hex::encode(sha2::Sha256::digest(&bytes))
-    };
+    let digest = agent_digest(&bytes);
     let kept = async |mut agent: GuestClient<Channel>, response: guestpb::HandshakeResponse| {
         if !response.is_systemd_held {
             return Ok((agent, response));
@@ -721,7 +728,7 @@ async fn handshake_upgrading_once(
         .chunks(256 * 1024)
         .map(|chunk| guestpb::UpgradeChunk {
             data: chunk.to_vec(),
-            digest: digest.clone(),
+            digest: migrate_0_4::upgrade_digest(&response.agent_digest, &digest),
         })
         .collect::<Vec<_>>();
     let started = std::time::Instant::now();

@@ -35,7 +35,9 @@ pub(crate) fn encode(sandbox: &common::Sandbox) -> Vec<u8> {
 
 pub(crate) fn decode(bytes: &[u8]) -> Option<common::Sandbox> {
     use prost::Message as _;
-    common::Sandbox::decode(bytes).ok()
+    let mut sandbox = common::Sandbox::decode(bytes).ok()?;
+    crate::migrate_0_4::prefix_digests(&mut sandbox);
+    Some(sandbox)
 }
 
 /// The generation of every sandbox's first placement. A create, a fork and
@@ -203,7 +205,8 @@ struct Placed {
 /// them walks every sandbox in the fleet.
 #[derive(Default)]
 struct Cache {
-    placed: HashMap<String, Placed>,
+    /// Ordered, so the ids starting with a short id are one range.
+    placed: std::collections::BTreeMap<String, Placed>,
     by_name: HashMap<String, String>,
     by_request: HashMap<String, String>,
     by_network: HashMap<String, std::collections::BTreeSet<String>>,
@@ -282,6 +285,16 @@ impl Cache {
             }
         }
         Some(held)
+    }
+
+    /// Ids starting with `prefix`, in order, at most `limit`.
+    fn ids_starting(&self, prefix: &str, limit: usize) -> Vec<String> {
+        let (from, to) = burrow_common::ids::prefix_range(prefix);
+        self.placed
+            .range(from..to)
+            .take(limit)
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// The members of `network`.
@@ -925,6 +938,31 @@ impl SandboxRegistry {
             .unwrap()
             .get(id)
             .map(|p| p.sandbox.node_id.clone())
+    }
+
+    /// Ids of the sandboxes starting with `prefix` this replica holds, at
+    /// most `limit`.
+    pub fn ids_starting(&self, prefix: &str, limit: usize) -> Vec<String> {
+        self.cache.lock().unwrap().ids_starting(prefix, limit)
+    }
+
+    /// Ids of the sandboxes starting with `prefix`, read from the store and
+    /// cached, for one this replica has not caught up with yet.
+    pub async fn load_starting(&self, prefix: &str, limit: usize) -> Result<Vec<String>, Status> {
+        let ids = self
+            .store
+            .placement_ids_starting(prefix, limit)
+            .await
+            .map_err(unavailable)?;
+        let mut found = Vec::new();
+        for id in ids {
+            if let Ok(Some(row)) = self.store.get_placement(&id).await
+                && let Some(sandbox) = self.cache_row(&row)
+            {
+                found.push(sandbox.id);
+            }
+        }
+        Ok(found)
     }
 
     /// The id of the sandbox carrying this name, if one does.

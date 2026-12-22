@@ -3709,17 +3709,18 @@ impl SandboxManager {
             .unwrap_or_default()
     }
 
-    /// The fingerprint of the root this node's inspected sandboxes trust.
+    /// The digest of the root this node's inspected sandboxes trust,
+    /// `sha256:<hex>`.
     fn inspection_root(&self) -> String {
         self.inspection_ca
             .lock()
             .unwrap()
             .as_ref()
-            .map(|root| root.fingerprint.clone())
+            .map(|root| burrow_common::build::prefixed(&root.fingerprint))
             .unwrap_or_default()
     }
 
-    /// The fingerprint to record for a sandbox given `request`: the node's
+    /// The digest to record for a sandbox given `request`: the node's
     /// root when the handshake carries it, nothing otherwise.
     fn inspection_root_of(&self, request: &burrow_proto::guest::v1::HandshakeRequest) -> String {
         if request.inspection_ca_pem.is_empty() {
@@ -4202,7 +4203,7 @@ async fn no_virtio_mem(workdir: &Path) -> Option<String> {
              while it runs; stop it, update it, and start it, or rebuild its template with \
              a kernel that has CONFIG_VIRTIO_MEM",
             inspected.detected.version,
-            crate::kernels::short(&inspected.digest)
+            burrow_common::build::short(&burrow_common::build::prefixed(&inspected.digest))
         )
     })
 }

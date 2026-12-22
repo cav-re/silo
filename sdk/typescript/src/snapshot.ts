@@ -17,7 +17,7 @@ export interface SnapshotOptions extends CallOptions {
 
 /** Options for {@link Snapshot.list}. */
 export interface ListSnapshotsOptions extends CallOptions {
-  /** Only snapshots taken of this sandbox, by id or name. */
+  /** Only snapshots taken of this sandbox, by id, short id or name. */
   sandboxId?: string;
   /** Only snapshots of this lessee's sandboxes. */
   lessee?: string;

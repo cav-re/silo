@@ -246,6 +246,7 @@ pub(crate) async fn manifest_for(
     config: &crate::oci::ImageEnvironment,
     agent: String,
 ) -> Result<burrow_common::build::Manifest, Status> {
+    let agent = burrow_common::build::key_form(&agent).to_string();
     let rootfs = dir.join(crate::rootdisk::IMAGE);
     let bytes = tokio::fs::metadata(&rootfs)
         .await

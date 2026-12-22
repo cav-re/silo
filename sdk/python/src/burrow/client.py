@@ -107,6 +107,10 @@ class Sandboxes:
         sandbox = burrow.sandboxes.create(template="python")
         ```
 
+        `template` is `name`, `name:tag`, `name@sha256:<hex>` or
+        `sha256:<hex>`, where the hex may be a unique start of at least 12
+        digits; `snapshot` is a snapshot's id or short id.
+
         Policy sections take their dataclass (`ResourcePolicy`,
         `LifetimePolicy`, `SnapshotPolicy`, `NetworkPolicy`, `ExecPolicy`,
         `FsPolicy`, `BandwidthPolicy`, `DiskIoPolicy`) or a dict of the same
@@ -267,10 +271,11 @@ class Sandboxes:
         auto_resume: bool = True,
         env: Optional[Dict[str, str]] = None,
     ) -> Sandbox:
-        """Returns a handle for a sandbox that already exists, by id or name.
+        """Returns a handle for a sandbox that already exists, by id, short id or name.
 
-        The server resolves a reference as an id first and as a name second,
-        and the two cannot collide.
+        The server resolves a reference as an id, a short id (`sbx_` and at
+        least 8 hex digits) or a name, which cannot collide. A short id more
+        than one sandbox starts with is refused with the candidates.
         """
         raw = self._transport.unary("GetSandbox", api_pb2.SandboxRef(sandbox_id=sandbox))
         return Sandbox(self._transport.retain(), _to_sandbox_info(raw), True, auto_resume, env)
@@ -291,12 +296,13 @@ class Snapshots:
         self._transport = transport
 
     def get(self, snapshot_id: str) -> Snapshot:
+        """A snapshot by id or short id (`snap_` and at least 8 hex digits)."""
         raw = self._transport.unary("GetSnapshot", api_pb2.SnapshotRef(id=snapshot_id))
         return Snapshot(self._transport.retain(), raw)
 
     def list(self, *, sandbox_id: str = "", lessee: str = "") -> List[Snapshot]:
         """Lists snapshots, newest first, optionally only those taken of one
-        sandbox (by id or name), or of one lessee's sandboxes."""
+        sandbox (by id, short id or name), or of one lessee's sandboxes."""
         res = self._transport.unary(
             "ListSnapshots", api_pb2.ListSnapshotsRequest(sandbox_id=sandbox_id, lessee=lessee)
         )

@@ -1073,7 +1073,7 @@ fn local_node_info(args: &ServeArgs) -> anyhow::Result<NodeInfo> {
         vmm_memory_overhead_mib: Default::default(),
         cpu: None,
         // Filled in once the inspection authority is loaded.
-        inspection_root_fingerprint: String::new(),
+        inspection_root_digest: String::new(),
         inspection_ca_expires_at_unix_ms: 0,
         policy_features: burrow_common::features::enforced()
             .iter()
@@ -2515,8 +2515,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         let Some(path) = path else { continue };
         let digest = crate::blobs::hash_file(path)
             .await
-            .map_err(|err| anyhow::anyhow!("{flag} {}: {err}", path.display()))?
-            .to_string();
+            .map_err(|err| anyhow::anyhow!("{flag} {}: {err}", path.display()))?;
+        let digest = burrow_common::build::prefixed(&digest.to_string());
         guest_upgrades.push(Arc::new(crate::guestconn::GuestUpgrade {
             path: path.clone(),
             guest_os,
@@ -2884,7 +2884,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
     warn_if_ca_expiring(ca_expires_at_ms);
-    node_info.inspection_root_fingerprint = authority.root_fingerprint().to_string();
+    node_info.inspection_root_digest = burrow_common::build::prefixed(authority.root_fingerprint());
     node_info.inspection_ca_expires_at_unix_ms = ca_expires_at_ms;
     // Handed to guests that opt in, so they trust the certificates the proxy
     // presents for the hosts they asked for.

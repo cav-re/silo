@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tonic::Status;
 
-use burrow_common::build::{Digest, Manifest, TemplateRef};
+use burrow_common::build::{Digest, DigestPrefix, Manifest, TemplateRef};
 use burrow_common::hypervisor::{BootMethod, Guest, Hypervisor};
 use burrow_proto::api::v1 as api;
 use burrow_proto::common::v1 as common;
@@ -46,8 +46,31 @@ pub fn store(state: &OrchestratorState) -> Result<&Arc<Store>, Status> {
     })
 }
 
+/// Candidates read for a short digest: enough to list in the error.
+const CANDIDATES: usize = 100;
+
+/// The build a digest or a unique start of one names, of any status.
+async fn build_of(store: &Store, digest: &DigestPrefix) -> Result<Option<BuildRow>, Status> {
+    let found = match digest.full() {
+        Some(full) => vec![full.to_string()],
+        None => store
+            .build_digests_starting(&digest.to_string(), CANDIDATES)
+            .await
+            .map_err(store_error)?,
+    };
+    match found.as_slice() {
+        [] => Ok(None),
+        [one] => store.get_build(one).await.map_err(store_error),
+        _ => Err(Status::invalid_argument(burrow_common::ids::ambiguous(
+            "build",
+            &digest.to_string(),
+            &found,
+        ))),
+    }
+}
+
 /// The ready build `text` names: `name`, `name:tag`, `name@sha256:<hex>` or
-/// `sha256:<hex>`.
+/// `sha256:<hex>`, where the hex may be a unique start of at least 12 digits.
 pub async fn resolve(store: &Store, text: &str) -> Result<String, Status> {
     let reference = TemplateRef::parse(text).map_err(Status::invalid_argument)?;
     match &reference {
@@ -60,14 +83,15 @@ pub async fn resolve(store: &Store, text: &str) -> Result<String, Status> {
                     "no ready build of template {reference}; make one with `burrow templates build`"
                 ))
             }),
-        TemplateRef::Build { name, digest } => {
-            let digest = digest.to_string();
-            let build = store
-                .get_build(&digest)
-                .await
-                .map_err(store_error)?
+        TemplateRef::Build {
+            name,
+            digest: given,
+        } => {
+            let build = build_of(store, given)
+                .await?
                 .filter(|build| build.status == burrow_store::READY)
-                .ok_or_else(|| Status::not_found(format!("no ready build {digest}")))?;
+                .ok_or_else(|| Status::not_found(format!("no ready build {given}")))?;
+            let digest = build.digest.clone();
             if let Some(name) = name
                 && &build.template != name
                 && !store
@@ -181,6 +205,19 @@ fn guest_of(manifest: &Manifest) -> Guest {
     .unwrap_or_default()
 }
 
+/// The reference a sandbox records for `text`, which resolved to `digest`: a
+/// tag as given, a build by its whole digest, so a short one stays
+/// unambiguous after more builds are made.
+pub fn recorded(text: &str, digest: &str) -> String {
+    match TemplateRef::parse(text) {
+        Ok(TemplateRef::Build {
+            name: Some(name), ..
+        }) => format!("{name}@{digest}"),
+        Ok(TemplateRef::Build { name: None, .. }) => digest.to_string(),
+        _ => text.to_string(),
+    }
+}
+
 /// What a build is tagged under: `name` or `name:tag`.
 pub fn target(text: &str) -> Result<(String, String), Status> {
     match TemplateRef::parse(text).map_err(Status::invalid_argument)? {
@@ -237,7 +274,7 @@ impl Recorder {
     ) -> Result<Self, Status> {
         let mut recorder = Self {
             store,
-            id: format!("bld_{}", uuid::Uuid::new_v4().simple()),
+            id: burrow_common::BuildId::generate().to_string(),
             name,
             tag,
             node_id,
@@ -280,7 +317,7 @@ impl Recorder {
                 };
                 self.store
                     .put_ready_build(&BuildRow {
-                        id: format!("bld_{}", uuid::Uuid::new_v4().simple()),
+                        id: burrow_common::BuildId::generate().to_string(),
                         digest,
                         template,
                         manifest: layer.manifest.clone(),
@@ -583,10 +620,23 @@ pub async fn list(state: &OrchestratorState) -> Result<Vec<api::TemplateInfo>, S
     Ok(out)
 }
 
-/// One template's builds, its tag history and where each build is.
-pub async fn detail(state: &OrchestratorState, name: &str) -> Result<api::TemplateDetail, Status> {
+/// One template's builds, its tag history and where each build is: the
+/// template `text` names, as `name`, `name:tag`, or the digest of one of its
+/// builds or a unique start of it.
+pub async fn detail(state: &OrchestratorState, text: &str) -> Result<api::TemplateDetail, Status> {
     let store = store(state)?;
-    burrow_common::build::validate_name(name).map_err(Status::invalid_argument)?;
+    let name = match TemplateRef::parse(text).map_err(Status::invalid_argument)? {
+        TemplateRef::Tag { name, .. }
+        | TemplateRef::Build {
+            name: Some(name), ..
+        } => name,
+        TemplateRef::Build { name: None, digest } => build_of(store, &digest)
+            .await?
+            .map(|build| build.template)
+            .filter(|template| !template.is_empty())
+            .ok_or_else(|| Status::not_found(format!("no build {digest}")))?,
+    };
+    let name = name.as_str();
     let exists = store
         .list_templates()
         .await
@@ -675,11 +725,19 @@ pub async fn detail(state: &OrchestratorState, name: &str) -> Result<api::Templa
 /// drops them, which it does once nothing uses them.
 pub async fn delete(state: &OrchestratorState, text: &str) -> Result<(), Status> {
     let store = store(state)?;
+    if matches!(
+        TemplateRef::parse(text).map_err(Status::invalid_argument)?,
+        TemplateRef::Build { .. }
+    ) {
+        return Err(Status::invalid_argument(
+            "a template is deleted by name or name:tag; a build no tag keeps is dropped by \
+             retention once nothing uses it",
+        ));
+    }
     let (name, tag) = match text.split_once(':') {
         Some((name, tag)) => (name, Some(tag)),
         None => (text, None),
     };
-    burrow_common::build::validate_name(name).map_err(Status::invalid_argument)?;
     let removed = match tag {
         Some(tag) => {
             store
@@ -1228,6 +1286,42 @@ mod tests {
         assert_eq!(
             resolve(&store, "py@sha256:zz").await.unwrap_err().code(),
             tonic::Code::InvalidArgument
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_digest_resolves_while_it_is_unique() {
+        let store = Store::open_in_memory().await.unwrap();
+        let first = format!("sha256:{}{}", "ab".repeat(8), "1".repeat(48));
+        let second = format!("sha256:{}{}", "ab".repeat(8), "2".repeat(48));
+        let short = burrow_common::build::short(&first);
+        for (id, digest) in [("b1", &first), ("b2", &second)] {
+            store
+                .put_ready_build(&BuildRow {
+                    id: id.into(),
+                    digest: digest.clone(),
+                    template: "py".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let err = resolve(&store, &short).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains(&first) && err.message().contains(&second));
+        let longer = &first[..short.len() + 5];
+        assert_eq!(resolve(&store, longer).await.unwrap(), first);
+        assert_eq!(
+            resolve(&store, &format!("py@{longer}")).await.unwrap(),
+            first
+        );
+        assert!(resolve(&store, &format!("other@{longer}")).await.is_err());
+        assert_eq!(
+            resolve(&store, "sha256:ffffffffffff")
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
         );
     }
 }

@@ -609,7 +609,7 @@ impl Kernels {
             .iter()
             .map(|kernel| common::Kernel {
                 name: kernel.name.clone(),
-                digest: kernel.digest.clone(),
+                digest: burrow_common::build::prefixed(&kernel.digest),
                 hypervisors: kernel.hypervisors.iter().map(|h| h.to_string()).collect(),
                 default_for: self
                     .defaults
@@ -723,7 +723,7 @@ async fn read_kernel(arg: &KernelArg, offered: &[Hypervisor]) -> anyhow::Result<
 pub fn describe(name: &str, digest: &str, detected: &Detected) -> common::Kernel {
     common::Kernel {
         name: name.to_string(),
-        digest: digest.to_string(),
+        digest: burrow_common::build::prefixed(digest),
         capabilities: Some(detected.capabilities.to_proto()),
         version: detected.version.clone(),
         arch: detected.arch.to_string(),
@@ -765,22 +765,18 @@ pub async fn require_saved(
             "the saved memory was written by kernel {} ({}), and this restore would boot {}; \
              memory restores only onto the kernel that wrote it",
             saved.name,
-            short(&saved.digest),
-            short(&found.digest)
+            burrow_common::build::short(&saved.digest),
+            burrow_common::build::short(&found.digest)
         ))),
         (Some(saved), None) => Err(Status::failed_precondition(format!(
             "the saved memory was written by kernel {} ({}), which did not come with it",
             saved.name,
-            short(&saved.digest)
+            burrow_common::build::short(&saved.digest)
         ))),
         (None, Some(_)) => Err(Status::failed_precondition(
             "the saved memory records no kernel, and a kernel came with it",
         )),
     }
-}
-
-pub fn short(digest: &str) -> &str {
-    &digest[..digest.len().min(12)]
 }
 
 #[cfg(test)]

@@ -333,6 +333,13 @@ impl Store {
         Ok(row.map(build_row))
     }
 
+    /// Digests of builds starting with `prefix`, `sha256:` and some hex, at
+    /// most `limit`.
+    pub async fn build_digests_starting(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
+        self.keys_starting("template_builds", "digest", prefix, limit)
+            .await
+    }
+
     /// Builds of `template`, or of every template, oldest first.
     pub async fn list_builds(&self, template: Option<&str>) -> Result<Vec<BuildRow>> {
         let rows: Vec<BuildRaw> = on_pool!(self, pool => sqlx::query_as(AssertSqlSafe(format!(

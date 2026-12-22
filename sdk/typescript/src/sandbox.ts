@@ -527,7 +527,7 @@ export class Sandbox {
   }
 
   /**
-   * Returns a handle for a sandbox that already exists, by id or name.
+   * Returns a handle for a sandbox that already exists, by id, short id or name.
    *
    * ```ts
    * const sandbox = await Sandbox.get("build-482");

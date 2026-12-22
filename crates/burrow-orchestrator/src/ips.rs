@@ -455,7 +455,7 @@ impl ApiService {
         let sandbox = match req.sandbox_id.is_empty() {
             true => None,
             false => {
-                let id = self.resolve(&req.sandbox_id).await;
+                let id = self.resolve(&req.sandbox_id).await?;
                 let node = self.node_of(&id)?;
                 Some((id, node))
             }
@@ -556,7 +556,7 @@ impl ApiService {
     ) -> Result<common::PublicIp, Status> {
         let caller = caller(metadata, &self.0.ips);
         let (row, ip) = self.owned_ip(address, &caller).await?;
-        let id = self.resolve(sandbox).await;
+        let id = self.resolve(sandbox).await?;
         self.attach_to(row, ip, &id).await
     }
 
@@ -738,7 +738,7 @@ impl ApiService {
         let caller = caller(metadata, &self.0.ips);
         let sandbox = match req.sandbox_id.is_empty() {
             true => None,
-            false => Some(self.resolve(&req.sandbox_id).await),
+            false => Some(self.resolve(&req.sandbox_id).await?),
         };
         let now = burrow_common::unix_now_ms();
         let rows = self.ip_store()?.list_ips().await.map_err(store_error)?;

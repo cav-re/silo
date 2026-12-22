@@ -331,11 +331,7 @@ impl SandboxManager {
             return Err(err);
         }
         self.readdress_resumed(&sandbox).await;
-        sandbox
-            .base_record
-            .lock()
-            .unwrap()
-            .inspection_root_fingerprint = inspection_root;
+        sandbox.base_record.lock().unwrap().inspection_root_digest = inspection_root;
         // A fresh stack knows nothing of the sandbox's published ports until
         // a sync hands them over again.
         if !sandbox.hypervisor.capabilities().is_tap_networked

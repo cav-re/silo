@@ -98,7 +98,7 @@ class Ips:
         self._transport.unary("ReleaseIp", api_pb2.IpRef(address=address))
 
     def attach(self, address: str, sandbox_id: str) -> PublicIp:
-        """Routes an address to a sandbox, by id or name."""
+        """Routes an address to a sandbox, by id, short id or name."""
         return to_public_ip(
             self._transport.unary(
                 "AttachIp", api_pb2.AttachIpRequest(address=address, sandbox_id=sandbox_id)

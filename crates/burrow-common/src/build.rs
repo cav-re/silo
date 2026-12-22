@@ -4,7 +4,9 @@
 //! A build is immutable and named by the SHA-256 of its canonical manifest,
 //! written `sha256:<hex>`. A template is a name; `name` means `name:latest`,
 //! `name:tag` resolves to the newest ready build assigned to that tag, and
-//! `name@sha256:<hex>` or a bare `sha256:<hex>` names one build exactly.
+//! `name@sha256:<hex>` or a bare `sha256:<hex>` names one build exactly. The
+//! hex there may be shortened to any unique start of at least
+//! [`MIN_SHORT_DIGEST_HEX`] digits, the form listings print.
 
 use std::collections::BTreeMap;
 
@@ -13,6 +15,15 @@ use sha2::{Digest as _, Sha256};
 
 pub const DIGEST_PREFIX: &str = "sha256:";
 pub const DEFAULT_TAG: &str = "latest";
+/// Hex digits of a digest that listings print and a reference gives at the
+/// least.
+pub const MIN_SHORT_DIGEST_HEX: usize = 12;
+const DIGEST_HEX: usize = 64;
+
+fn is_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 /// A build digest. Holds the lowercase hex; displays as `sha256:<hex>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -22,11 +33,7 @@ impl Digest {
     /// `sha256:<64 lowercase hex>`, or the hex alone.
     pub fn parse(text: &str) -> Option<Self> {
         let hex = text.strip_prefix(DIGEST_PREFIX).unwrap_or(text);
-        let valid = hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        valid.then(|| Self(hex.to_string()))
+        (hex.len() == DIGEST_HEX && is_hex(hex)).then(|| Self(hex.to_string()))
     }
 
     pub fn of(bytes: &[u8]) -> Self {
@@ -37,9 +44,9 @@ impl Digest {
         &self.0
     }
 
-    /// The first 12 hex digits, for display.
+    /// The first [`MIN_SHORT_DIGEST_HEX`] hex digits, for display.
     pub fn short(&self) -> &str {
-        &self.0[..12]
+        &self.0[..MIN_SHORT_DIGEST_HEX]
     }
 }
 
@@ -61,6 +68,54 @@ pub fn short(digest: &str) -> String {
     }
 }
 
+/// `sha256:<hex>` for a SHA-256 held in key form, the bare hex that file
+/// and object names use; empty stays empty.
+pub fn prefixed(hex: &str) -> String {
+    match hex.is_empty() || hex.starts_with(DIGEST_PREFIX) {
+        true => hex.to_string(),
+        false => format!("{DIGEST_PREFIX}{hex}"),
+    }
+}
+
+/// The key form of a digest: its hex without `sha256:`.
+pub fn key_form(digest: &str) -> &str {
+    digest.strip_prefix(DIGEST_PREFIX).unwrap_or(digest)
+}
+
+/// A build digest or a start of one: `sha256:` and [`MIN_SHORT_DIGEST_HEX`]
+/// to 64 lowercase hex digits. Holds the hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestPrefix(String);
+
+impl DigestPrefix {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let invalid = || {
+            format!(
+                "{text:?} is not a digest: sha256: and {MIN_SHORT_DIGEST_HEX} to {DIGEST_HEX} \
+                 lowercase hex digits"
+            )
+        };
+        let hex = text.strip_prefix(DIGEST_PREFIX).ok_or_else(invalid)?;
+        let valid = (MIN_SHORT_DIGEST_HEX..=DIGEST_HEX).contains(&hex.len()) && is_hex(hex);
+        valid.then(|| Self(hex.to_string())).ok_or_else(invalid)
+    }
+
+    pub fn hex(&self) -> &str {
+        &self.0
+    }
+
+    /// The digest, when the whole of it was given.
+    pub fn full(&self) -> Option<Digest> {
+        Digest::parse(&self.0)
+    }
+}
+
+impl std::fmt::Display for DigestPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{DIGEST_PREFIX}{}", self.0)
+    }
+}
+
 /// What a caller names a template by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateRef {
@@ -68,9 +123,10 @@ pub enum TemplateRef {
         name: String,
         tag: String,
     },
+    /// One build, by its digest or a unique start of it.
     Build {
         name: Option<String>,
-        digest: Digest,
+        digest: DigestPrefix,
     },
 }
 
@@ -129,11 +185,8 @@ impl std::fmt::Display for TemplateRef {
     }
 }
 
-fn parse_digest(text: &str) -> Result<Digest, String> {
-    if !text.starts_with(DIGEST_PREFIX) {
-        return Err(format!("{text:?} is not a sha256:<hex> digest"));
-    }
-    Digest::parse(text).ok_or_else(|| format!("{text:?} is not a sha256:<hex> digest"))
+fn parse_digest(text: &str) -> Result<DigestPrefix, String> {
+    DigestPrefix::parse(text)
 }
 
 fn is_name_char(c: char) -> bool {
@@ -271,6 +324,17 @@ mod tests {
         assert_eq!(by_build.to_string(), format!("python@{digest}"));
         let bare = TemplateRef::parse(&digest).unwrap();
         assert_eq!(bare.name(), None);
+        let short = format!("sha256:{}", &hex64('a')[..MIN_SHORT_DIGEST_HEX]);
+        assert_eq!(short, super::short(&digest));
+        match TemplateRef::parse(&short).unwrap() {
+            TemplateRef::Build { name: None, digest } => {
+                assert_eq!(digest.to_string(), short);
+                assert!(digest.full().is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        let named = TemplateRef::parse(&format!("python@{short}")).unwrap();
+        assert_eq!(named.to_string(), format!("python@{short}"));
         for bad in [
             "",
             ".hidden",
@@ -279,6 +343,8 @@ mod tests {
             "py@sha256:zz",
             &format!("py@{}", hex64('a')),
             "sha256:abc",
+            &format!("sha256:{}", &hex64('a')[..MIN_SHORT_DIGEST_HEX - 1]),
+            &format!("sha256:{}a", hex64('a')),
             &format!("sha256:{}", hex64('A')),
         ] {
             assert!(TemplateRef::parse(bad).is_err(), "{bad:?}");

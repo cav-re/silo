@@ -447,7 +447,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         route: Optional[str] = None,
         auto_resume: bool = True,
     ) -> "Sandbox":
-        """Returns a handle for a sandbox that already exists, by id or name.
+        """Returns a handle for a sandbox that already exists, by id, short id or name.
 
         ```python
         sandbox = Sandbox.get("sbx_...")

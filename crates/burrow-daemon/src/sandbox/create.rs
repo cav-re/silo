@@ -145,7 +145,7 @@ impl SandboxManager {
             &record.template_boot,
         )
         .is_some_and(|guest| guest.os().is_machine());
-        if !is_machine || record.inspection_root_fingerprint.is_empty() {
+        if !is_machine || record.inspection_root_digest.is_empty() {
             return;
         }
         let manager = self.clone();
@@ -1160,7 +1160,7 @@ impl SandboxManager {
             guest_os: guest_os.as_str().to_string(),
             template_kind: guest_os.kind().as_str().to_string(),
             template_boot: guest_os.boot().as_str().to_string(),
-            inspection_root_fingerprint: inspection_root,
+            inspection_root_digest: inspection_root,
             kernel,
             is_tpm: environment.tpm,
             display: environment.display.map(crate::oci::Display::to_proto),

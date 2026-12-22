@@ -7,6 +7,10 @@
 //! 0.4's agent cannot route through a gateway outside its address, so it is
 //! handshaken without an IPv4 gateway, upgraded, and the upgraded agent is
 //! handshaken with it.
+//!
+//! 0.4 also wrote agent, kernel and inspection-root digests as bare hex:
+//! its agents are told what to expect of an upgrade in that form, and the
+//! records it wrote are read with `sha256:` added.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -197,6 +201,27 @@ fn without_gateway(request: &guestpb::HandshakeRequest) -> guestpb::HandshakeReq
     request
 }
 
+/// The digest an agent reporting `running` is told to expect of an upgrade
+/// to `shipped`: an agent from 0.4 reports and checks bare hex, and refuses
+/// an upgrade it is told to expect `sha256:<hex>` of.
+pub(crate) fn upgrade_digest(running: &str, shipped: &str) -> String {
+    let prefix = burrow_common::build::DIGEST_PREFIX;
+    match running.is_empty() || running.starts_with(prefix) {
+        true => shipped.to_string(),
+        false => burrow_common::build::key_form(shipped).to_string(),
+    }
+}
+
+/// 0.4 recorded a sandbox's kernel and inspection-root digests as bare hex;
+/// 0.5 records `sha256:<hex>`, which placement and restores compare.
+pub(crate) fn prefix_digests(sandbox: &mut common::Sandbox) {
+    if let Some(kernel) = sandbox.kernel.as_mut() {
+        kernel.digest = burrow_common::build::prefixed(&kernel.digest);
+    }
+    sandbox.inspection_root_digest =
+        burrow_common::build::prefixed(&sandbox.inspection_root_digest);
+}
+
 /// Answers a handshake `err` failed. A 0.4 agent refusing the shared gateway
 /// is handshaken again without it, so that it can be upgraded; the caller
 /// handshakes the upgraded agent with `request`. Any other failure, or a
@@ -294,10 +319,7 @@ async fn upgrade_idle(
     let bytes = tokio::fs::read(&upgrade.path)
         .await
         .map_err(|err| Status::internal(format!("reading {}: {err}", upgrade.path.display())))?;
-    let digest = {
-        use sha2::Digest as _;
-        hex::encode(sha2::Sha256::digest(&bytes))
-    };
+    let digest = guestconn::agent_digest(&bytes);
     let running = agent
         .health(guestpb::GuestHealthRequest {})
         .await?
@@ -308,7 +330,7 @@ async fn upgrade_idle(
             .chunks(256 * 1024)
             .map(|chunk| guestpb::UpgradeChunk {
                 data: chunk.to_vec(),
-                digest: digest.clone(),
+                digest: upgrade_digest(&running, &digest),
             })
             .collect::<Vec<_>>();
         match agent.upgrade(tokio_stream::iter(chunks)).await {
@@ -366,6 +388,44 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_agent_from_0_4_is_told_to_expect_bare_hex() {
+        let shipped = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(upgrade_digest(&"b".repeat(64), &shipped), "a".repeat(64));
+        assert_eq!(
+            upgrade_digest(&format!("sha256:{}", "b".repeat(64)), &shipped),
+            shipped
+        );
+        assert_eq!(upgrade_digest("", &shipped), shipped);
+    }
+
+    #[test]
+    fn digests_0_4_recorded_read_with_their_prefix() {
+        let mut sandbox = common::Sandbox {
+            kernel: Some(common::Kernel {
+                digest: "c".repeat(64),
+                ..Default::default()
+            }),
+            inspection_root_digest: "d".repeat(64),
+            ..Default::default()
+        };
+        prefix_digests(&mut sandbox);
+        let once = sandbox.clone();
+        prefix_digests(&mut sandbox);
+        assert_eq!(sandbox, once);
+        assert_eq!(
+            sandbox.kernel.unwrap().digest,
+            format!("sha256:{}", "c".repeat(64))
+        );
+        assert_eq!(
+            sandbox.inspection_root_digest,
+            format!("sha256:{}", "d".repeat(64))
+        );
+        let mut uninspected = common::Sandbox::default();
+        prefix_digests(&mut uninspected);
+        assert!(uninspected.inspection_root_digest.is_empty());
     }
 
     /// Only a refused network, on a handshake naming the shared gateway, is

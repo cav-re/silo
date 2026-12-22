@@ -11,6 +11,7 @@ mod ledger;
 mod migrate_0_4;
 mod nodeauth;
 mod objstore;
+mod refs;
 mod refuse_0_3;
 mod registry;
 mod sandboxes;

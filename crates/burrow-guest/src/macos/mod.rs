@@ -127,13 +127,15 @@ pub fn self_digest() -> &'static str {
         use sha2::Digest as _;
         std::env::current_exe()
             .and_then(std::fs::read)
-            .map(|bytes| hex_lower(&sha2::Sha256::digest(&bytes)))
+            .map(|bytes| sha256_digest(&sha2::Sha256::digest(&bytes)))
             .unwrap_or_default()
     })
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+/// `sha256:<hex>` for a SHA-256, the form every digest takes on the wire.
+fn sha256_digest(bytes: &[u8]) -> String {
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
 }
 
 /// Grows or shrinks the boot disk's APFS container; see [`rootdisk`].
@@ -215,7 +217,7 @@ pub async fn upgrade(
         .await
         .map_err(|err| Status::internal(format!("syncing {}: {err}", temp.display())))?;
     drop(file);
-    let actual = hex_lower(&hasher.finalize());
+    let actual = sha256_digest(&hasher.finalize());
     if written == 0 || expected.is_empty() || actual != expected {
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(Status::invalid_argument(format!(

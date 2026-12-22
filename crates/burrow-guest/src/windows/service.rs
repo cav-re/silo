@@ -289,14 +289,15 @@ pub fn self_digest() -> &'static str {
         use sha2::Digest as _;
         std::env::current_exe()
             .and_then(std::fs::read)
-            .map(|bytes| {
-                sha2::Sha256::digest(&bytes)
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect()
-            })
+            .map(|bytes| sha256_digest(&sha2::Sha256::digest(&bytes)))
             .unwrap_or_default()
     })
+}
+
+/// `sha256:<hex>` for a SHA-256, the form every digest takes on the wire.
+fn sha256_digest(bytes: &[u8]) -> String {
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
 }
 
 /// Replaces this agent with the binary streamed in, then restarts.
@@ -343,11 +344,7 @@ pub async fn upgrade(
         .await
         .map_err(|err| Status::internal(format!("syncing {}: {err}", temp.display())))?;
     drop(file);
-    let actual: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let actual = sha256_digest(&hasher.finalize());
     if written == 0 || expected.is_empty() || actual != expected {
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(Status::invalid_argument(format!(

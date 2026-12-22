@@ -14,6 +14,7 @@ pub mod features;
 pub mod glob;
 pub mod health;
 pub mod hypervisor;
+pub mod ids;
 pub mod keep;
 pub mod kit;
 pub mod nodecall;
@@ -29,7 +30,7 @@ use serde::{Deserialize, Serialize};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 macro_rules! id_type {
-    ($name:ident, $prefix:literal) => {
+    ($name:ident, $prefix:expr) => {
         #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(String);
@@ -58,13 +59,16 @@ macro_rules! id_type {
     };
 }
 
-id_type!(NodeId, "node");
-id_type!(SandboxId, "sbx");
-id_type!(SnapshotId, "snap");
+id_type!(NodeId, ids::NODE);
+id_type!(SandboxId, ids::SANDBOX);
+id_type!(SnapshotId, ids::SNAPSHOT);
 // One VM boot inside a sandbox's life. Minted by the node that started the VM,
 // unlike sandbox and snapshot ids: a session is never named by a caller and
 // never has to be reserved before it exists.
-id_type!(SessionId, "ses");
+id_type!(SessionId, ids::SESSION);
+id_type!(RecordingId, ids::RECORDING);
+// A template build's row in the orchestrator's store.
+id_type!(BuildId, ids::BUILD);
 
 /// RFC 3339 UTC timestamp `days` in the past, for retention cutoffs.
 pub fn rfc3339_days_ago(days: u64) -> String {

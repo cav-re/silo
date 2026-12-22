@@ -922,7 +922,8 @@ impl Spares {
         let version = image_version(&image).map_err(io)?;
         let is_agent_installed = match &self.agent {
             Some(agent) if wanted.is_ext4 && !wanted.is_agent_kept => {
-                crate::template::baked_agent(templates_dir, template).await != agent.digest
+                crate::template::baked_agent(templates_dir, template).await
+                    != burrow_common::build::key_form(&agent.digest)
             }
             _ => false,
         };

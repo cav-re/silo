@@ -327,8 +327,9 @@ export class TemplateBuilder {
 
   /**
    * Builds on another template: `name`, `name:tag`, `name@sha256:<hex>` or
-   * `sha256:<hex>`. Its kind, OS, boot method, hypervisor, kernel and display
-   * carry over unless the build names others.
+   * `sha256:<hex>`, where the hex may be a unique start of at least 12 digits.
+   * Its kind, OS, boot method, hypervisor, kernel and display carry over
+   * unless the build names others.
    */
   fromTemplate(name: string): this {
     return this.setSource({ template: { name } });

@@ -73,6 +73,17 @@ impl SnapshotRegistry {
         self.snapshots.lock().unwrap().get(id).cloned()
     }
 
+    /// Ids of the snapshots known here starting with `prefix`.
+    pub fn ids_starting(&self, prefix: &str) -> Vec<String> {
+        self.snapshots
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|id| id.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
     /// Marks a snapshot already recorded as also being in the object store.
     pub fn mark_durable(&self, id: &str) {
         if let Some(snapshot) = self.snapshots.lock().unwrap().get_mut(id) {

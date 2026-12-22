@@ -272,8 +272,9 @@ class TemplateBuilder:
 
     def from_template(self, name: str) -> "TemplateBuilder":
         """Builds on another template: `name`, `name:tag`, `name@sha256:<hex>`
-        or `sha256:<hex>`. Its kind, OS, boot method, hypervisor, kernel and
-        display carry over unless the build names others."""
+        or `sha256:<hex>`, where the hex may be a unique start of at least 12
+        digits. Its kind, OS, boot method, hypervisor, kernel and display
+        carry over unless the build names others."""
         self._set_source("template", api_pb2.TemplateSource(name=name))
         return self
 

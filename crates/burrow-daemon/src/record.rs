@@ -67,7 +67,7 @@ impl Recordings {
         ended: tokio_util::sync::CancellationToken,
         held: impl Send + 'static,
     ) -> Result<(String, String), Status> {
-        let id = format!("rec_{}", uuid::Uuid::new_v4().simple());
+        let id = burrow_common::RecordingId::generate().to_string();
         let path = match start.path.is_empty() {
             true => format!("/tmp/burrow-recording-{id}.mp4"),
             false => start.path,

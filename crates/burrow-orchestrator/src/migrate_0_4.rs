@@ -5,8 +5,20 @@
 //! from 0.4 an address of its slice of the pool it is given at registration,
 //! so the pool 0.4 recorded gives way to the configured one once, with them
 //! placed.
+//!
+//! 0.4 also recorded kernel and inspection-root digests as bare hex, which
+//! placement compares with what 0.5 nodes report as `sha256:<hex>`.
 
 use anyhow::Context as _;
+
+/// Gives the digests 0.4 recorded on `sandbox` their `sha256:` prefix.
+pub fn prefix_digests(sandbox: &mut burrow_proto::common::v1::Sandbox) {
+    if let Some(kernel) = sandbox.kernel.as_mut() {
+        kernel.digest = burrow_common::build::prefixed(&kernel.digest);
+    }
+    sandbox.inspection_root_digest =
+        burrow_common::build::prefixed(&sandbox.inspection_root_digest);
+}
 
 /// Makes `pool` the fleet's pool in a store 0.4 last migrated, whatever is
 /// placed on the pool it records.
