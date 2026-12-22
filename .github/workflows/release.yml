@@ -1,4 +1,5 @@
-# Publishes the container images and the Linux binaries for a tagged release.
+# Publishes the container images, the Linux binaries and the Mac node's
+# binaries for a tagged release.
 #
 # Triggered by pushing a version tag:
 #
@@ -245,6 +246,77 @@ jobs:
           path: release/
           overwrite: true
 
+  # A Mac node: burrowd, the macOS guest agent and the CLI, built natively on
+  # Apple Silicon. Virtualization.framework refuses a process without the
+  # virtualization entitlement, and an ad-hoc signature carrying it is all a
+  # node needs. The agent is signed ad hoc without it: the node hands it to
+  # guests and template builds, and a guest assesses it on its first launch.
+  # The assets are named like the Linux ones, with aarch64-apple-darwin as
+  # the architecture, and have a SHA256SUMS file of their own.
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            crate=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+            echo "version=${crate}-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-aarch64-apple-darwin-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-aarch64-apple-darwin-cargo-
+
+      # As in the Linux build. BSD sed has no 0,/re/ address, so perl
+      # replaces the first version line instead.
+      - name: Set crate versions from the tag
+        if: github.ref_type == 'tag'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -eu
+          case "$VERSION" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "tag ${GITHUB_REF_NAME} is not a version" >&2; exit 1 ;;
+          esac
+          perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml
+          grep -m1 '^version' Cargo.toml
+
+      - name: Build
+        run: cargo build --release -p burrow-daemon -p burrow-guest -p burrow-cli
+
+      - name: Sign and stage
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -eu
+          out=target/release
+          codesign --force --sign - --entitlements deploy/macos/vz.entitlements "$out/burrowd"
+          codesign --force --sign - "$out/burrow-guest"
+          codesign -d --entitlements - "$out/burrowd" 2>/dev/null | grep -q com.apple.security.virtualization
+          mkdir -p release
+          for bin in burrowd burrow-guest burrow; do
+            codesign --verify --strict "$out/$bin"
+            cp "$out/$bin" "release/$bin-aarch64-apple-darwin-$VERSION"
+          done
+          cd release && shasum -a 256 -- * > "SHA256SUMS-aarch64-apple-darwin-$VERSION"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-aarch64-apple-darwin
+          path: release/
+
   # Each architecture is built on a runner of its own kind, so nothing runs
   # under emulation, and pushed by digest alone. The layer cache is the one
   # CI's hypervisors job writes from main (hypervisor-<stage>-<arch>), which
@@ -393,7 +465,7 @@ jobs:
           done
 
   release:
-    needs: assets
+    needs: [assets, macos]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
