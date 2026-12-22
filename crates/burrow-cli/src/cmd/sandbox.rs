@@ -3,14 +3,15 @@ use burrow_proto::common::v1 as common;
 use clap::Args as ClapArgs;
 
 use crate::client::{Client, issuing_access};
+use crate::cmd::exec::connect_shell;
 use crate::cmd::stats::usage_line;
 use crate::exit::exit_status;
 use crate::format::{age, bytes, format_tags, pairs_json, rfc3339_from_unix_ms, truncate};
 use crate::parse::{parse_pairs, parse_resolution, parse_size_mib, parse_wait};
 use crate::{
     AccessFlags, BandwidthFlags, DiskIoFlags, HostLimitFlags, NetworkFlags, bandwidth_text,
-    connect_shell, describe_ingress_rule, describe_port_rule, describe_rule, disk_io_text,
-    host_limits_text, network_policy, parse_memberships, parse_mounts, publish_ports, timing,
+    describe_ingress_rule, describe_port_rule, describe_rule, disk_io_text, host_limits_text,
+    network_policy, parse_memberships, parse_mounts, publish_ports, timing,
 };
 
 #[derive(ClapArgs)]
@@ -1403,6 +1404,7 @@ pub fn sandbox_json(sandbox: &common::Sandbox) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::exec::RunArgs;
     use crate::tests::parse;
     use crate::{AccessFlags, Args, Command, NetworkFlags};
     use clap::Parser;
@@ -1468,7 +1470,7 @@ mod tests {
         };
         assert_eq!(create.publish, vec![80, 8080]);
 
-        let Command::Run { create, .. } =
+        let Command::Run(RunArgs { create, .. }) =
             parse(&["burrow", "run", "--publish", "8000", "--", "sh"]).command
         else {
             panic!("expected run");

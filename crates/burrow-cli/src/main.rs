@@ -1,31 +1,23 @@
-use std::io::{IsTerminal, Write};
-
 use burrow_proto::api::v1 as api;
 use burrow_proto::api::v1::burrow_client::BurrowClient;
 use burrow_proto::common::v1 as common;
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::ReceiverStream;
 
-use crate::client::{
-    BearerAuth, Client, Direct, INSECURE, Passage, RELAYED, connect, direct, issuing_access,
-    load_api_key, route, route_granted,
-};
+use crate::client::{BearerAuth, Client, Direct, INSECURE, RELAYED, connect, direct, load_api_key};
 use crate::cmd::cluster::UpgradeCommand;
 use crate::cmd::leases::LeasesCommand;
 use crate::cmd::nodes::NodesCommand;
-use crate::cmd::sandbox::{
-    CreateFlags, create_request, print_config, print_remote_desktop, sandbox_json,
-    warn_memory_discarded,
-};
-use crate::exit::exit_status;
+use crate::cmd::sandbox::{print_config, sandbox_json};
+use crate::cmd::secrets::SecretCommand;
+use crate::cmd::users::{GroupCommand, UserCommand};
 use crate::format::{
     bytes, duration_ms, or_dash, pairs_json, rfc3339_from_unix_ms, sanitize, short_digest,
     truncate, unix_ms_now,
 };
 use crate::parse::{
-    parse_bytes, parse_duration_secs, parse_mib, parse_pairs, parse_resolution, parse_size,
-    parse_size_mib, unix_ms_from_utc,
+    parse_bytes, parse_duration_secs, parse_mib, parse_pairs, parse_resolution, parse_size_mib,
+    unix_ms_from_utc,
 };
 
 mod client;
@@ -113,7 +105,7 @@ enum Command {
     #[command(visible_aliases = ["list", "ls"])]
     Ps(cmd::sandbox::PsArgs),
     /// List the commands a sandbox has run, running and finished alike.
-    Top { id: String },
+    Top(cmd::exec::TopArgs),
     /// Print one sandbox's whole record.
     Inspect(cmd::sandbox::InspectArgs),
     /// Show sandboxes' live usage, as `docker stats` does: CPU, host
@@ -137,73 +129,27 @@ enum Command {
     /// to share an object store. The volumes it mounts move with it.
     Move(cmd::sandbox::MoveArgs),
     /// Run a command in an existing sandbox.
-    Exec {
-        id: String,
-        #[command(flatten)]
-        exec: ExecFlags,
-        #[arg(last = true, required = true)]
-        cmd: Vec<String>,
-    },
+    Exec(cmd::exec::ExecArgs),
     /// Open an interactive shell in a sandbox.
     #[command(visible_aliases = ["ssh", "shell"])]
-    Connect {
-        id: String,
-        /// Guest user to run the shell as. Defaults to root.
-        #[arg(long = "user", short = 'u')]
-        user: Option<String>,
-        /// Shell to start. Defaults to /bin/sh.
-        #[arg(last = true)]
-        cmd: Vec<String>,
-    },
+    Connect(cmd::exec::ConnectArgs),
     /// Replay and follow a command's output.
     ///
     /// Every byte is kept on the node until `burrow prune`, so this replays
     /// from the start unless the command asked for its log to rotate.
-    Logs {
-        id: String,
-        /// Command to follow, from `burrow top`. Required unless --console:
-        /// burrow's logs belong to a command, not to the sandbox as a whole.
-        command_id: Option<String>,
-        /// Print the end of the sandbox's serial console instead: the guest
-        /// kernel's boot and anything printed there since its VM last
-        /// started, as its node captured it.
-        #[arg(long, conflicts_with = "command_id")]
-        console: bool,
-        /// With --console, how much of the end to print, in bytes; at most
-        /// 2 MiB.
-        #[arg(long, default_value_t = 65536, requires = "console")]
-        tail_bytes: u32,
-    },
+    Logs(cmd::exec::LogsArgs),
     /// Remove finished commands and their output logs, as `docker container
     /// prune`. Running commands are left alone.
-    Prune { id: String },
+    Prune(cmd::exec::PruneArgs),
     /// Signal a running command.
-    Kill {
-        id: String,
-        /// Command to signal, from `burrow top`. Required: `kill` ends one
-        /// command, never the sandbox.
-        command_id: Option<String>,
-        /// Signal number. Defaults to 9 (SIGKILL).
-        #[arg(long, default_value_t = 9)]
-        signal: i32,
-    },
+    Kill(cmd::exec::KillArgs),
     /// Guest user operations.
     #[command(subcommand)]
     User(UserCommand),
     /// Set a guest account's password: root, or Administrator on Windows,
     /// unless --user names another. Prints a generated password once, or
     /// takes one from stdin with --stdin.
-    Passwd {
-        id: String,
-        #[arg(long)]
-        user: Option<String>,
-        /// Read the password from stdin instead of generating one.
-        #[arg(long = "stdin")]
-        is_stdin: bool,
-        /// Create the account when it does not exist.
-        #[arg(long = "create")]
-        is_created_if_missing: bool,
-    },
+    Passwd(cmd::users::PasswdArgs),
     /// Guest group operations.
     #[command(subcommand)]
     Group(GroupCommand),
@@ -211,30 +157,13 @@ enum Command {
     ///
     /// With --name this is get-or-create: the named sandbox is reused when it
     /// exists, resumed when it is suspended, and created when it is not there.
-    Run {
-        #[command(flatten)]
-        create: CreateFlags,
-        #[command(flatten)]
-        exec: ExecFlags,
-        /// Suspend the sandbox once the command exits.
-        #[arg(long = "stop", conflicts_with = "is_removed_after")]
-        is_suspended_after: bool,
-        /// Delete the sandbox once the command exits.
-        #[arg(long = "rm")]
-        is_removed_after: bool,
-        /// Start the command and return, printing the sandbox id. The command
-        /// keeps running; follow it with `burrow logs`.
-        #[arg(long = "detach", short = 'd', conflicts_with_all = ["is_suspended_after", "is_removed_after"])]
-        is_detached: bool,
-        #[arg(last = true, required = true)]
-        cmd: Vec<String>,
-    },
+    Run(cmd::exec::RunArgs),
     /// Copy a file between the local filesystem and a sandbox.
     ///
     /// Exactly one side is a sandbox path, written as <id>:<path>. A local
     /// destination of - writes the file to stdout.
     #[command(visible_alias = "cp")]
-    Copy { src: String, dst: String },
+    Copy(cmd::files::CopyArgs),
     /// Snapshot sandboxes to disk and stop their VMs.
     #[command(visible_alias = "pause")]
     Stop(cmd::lifecycle::StopArgs),
@@ -372,7 +301,7 @@ enum Command {
     /// Revoke a sandbox's share.
     Unshare { id: String },
     /// List a directory inside a sandbox.
-    Dir { id: String, path: String },
+    Dir(cmd::files::DirArgs),
     /// Template operations.
     #[command(subcommand, visible_alias = "template")]
     Templates(TemplatesCommand),
@@ -455,46 +384,6 @@ enum Command {
 enum UsageFormat {
     Table,
     Json,
-}
-
-#[derive(Subcommand)]
-enum UserCommand {
-    /// Create a user with a private home directory.
-    Create { id: String, name: String },
-    /// Delete a user that `user create` could have made. The home is kept,
-    /// handed to root, unless --remove-home.
-    Delete {
-        id: String,
-        name: String,
-        #[arg(long = "remove-home")]
-        is_home_removed: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum GroupCommand {
-    /// Create a group with a shared directory.
-    Create { id: String, name: String },
-    /// Add a user to a group.
-    Add {
-        id: String,
-        user: String,
-        group: String,
-    },
-    /// Remove a user from a group.
-    Remove {
-        id: String,
-        user: String,
-        group: String,
-    },
-    /// Delete a group that `group create` could have made. Its shared
-    /// directory is kept, handed to root, unless --remove-shared-dir.
-    Delete {
-        id: String,
-        name: String,
-        #[arg(long = "remove-shared-dir")]
-        is_shared_dir_removed: bool,
-    },
 }
 
 #[derive(Subcommand)]
@@ -928,33 +817,6 @@ impl AccessUpdateFlags {
             max_upload_bytes: self.max_upload_bytes.unwrap_or(0),
         })
     }
-}
-
-/// Everything an exec needs, shared by `exec`, `run` and `connect`.
-#[derive(ClapArgs)]
-struct ExecFlags {
-    /// Allocate a pty, so the command sees a terminal.
-    #[arg(long = "pty", short = 't', visible_alias = "tty")]
-    is_pty_allocated: bool,
-    /// Environment variable as key=value. Repeatable; wins over the image's
-    /// own environment.
-    #[arg(long = "env", short = 'e')]
-    envs: Vec<String>,
-    /// Directory to run in. Defaults to the image's WORKDIR, or the user's
-    /// home when --user is given.
-    #[arg(long = "workdir", short = 'w')]
-    workdir: Option<String>,
-    /// Guest user to run as. Defaults to root. Create one with
-    /// `burrow user create`.
-    #[arg(long = "user", short = 'u')]
-    user: Option<String>,
-    /// Rotate the command's output log once a file reaches this size, e.g.
-    /// 20m, as Docker's `--log-opt max-size`. Unset keeps every byte.
-    #[arg(long = "log-max-size", value_parser = parse_size)]
-    log_max_size: Option<u64>,
-    /// Log files kept once rotating, as Docker's `--log-opt max-file`.
-    #[arg(long = "log-max-files", default_value_t = 1, requires = "log_max_size")]
-    log_max_files: u32,
 }
 
 /// Egress policy, shared by `create`, `run` and `config network-policy` so they
@@ -2239,64 +2101,6 @@ enum TokenCommand {
     Revoke { id: String },
 }
 
-#[derive(Subcommand)]
-enum SecretCommand {
-    /// Store a secret. The value is read from --value, else from stdin.
-    Set {
-        /// Lowercase kebab-case, the `service` a kit credential names.
-        name: String,
-        #[arg(long)]
-        value: Option<String>,
-        /// Only this sandbox, by id or name, may use the secret. Repeatable;
-        /// with no --allow-sandbox or --allow-tag, every sandbox may.
-        #[arg(long = "allow-sandbox")]
-        allowed_sandboxes: Vec<String>,
-        /// Only sandboxes carrying this tag, as key=value, may use the secret.
-        /// Repeatable.
-        #[arg(long = "allow-tag")]
-        allowed_tags: Vec<String>,
-        /// The secret is a Windows product key, which `create
-        /// --product-key-secret` may hand to a guest: anyone who can create a
-        /// sandbox it is scoped to can read it there.
-        #[arg(long = "product-key")]
-        is_product_key: bool,
-        /// The value is a registry credential, as JSON: a Docker config with
-        /// one `auths` entry, or `{"registry": .., "username": ..,
-        /// "password": ..}`. Only builds of --lessee may use it.
-        #[arg(long = "registry", conflicts_with_all = ["allowed_sandboxes", "allowed_tags", "is_product_key"])]
-        is_registry_credential: bool,
-        /// With --registry: the lessee whose builds may use the credential.
-        /// Omitted, only builds with no lessee may.
-        #[arg(long, requires = "is_registry_credential")]
-        lessee: Option<String>,
-    },
-    /// Store a registry's username and password or token for builds to pull
-    /// with. The password is read from stdin.
-    SetRegistry {
-        /// Lowercase kebab-case, the name a build's --registry-secret gives.
-        name: String,
-        /// The registry host, e.g. `ghcr.io` or `registry.example.com:5000`.
-        #[arg(long)]
-        registry: String,
-        /// The account to sign in as.
-        #[arg(long)]
-        username: String,
-        /// Read the password or token from stdin.
-        #[arg(long = "password-stdin", required = true)]
-        is_password_stdin: bool,
-        /// The lessee whose builds may use the credential. Omitted, only
-        /// builds with no lessee may.
-        #[arg(long)]
-        lessee: Option<String>,
-    },
-    /// List secret names and their scopes. Values are never shown.
-    #[command(visible_alias = "list")]
-    Ls,
-    /// Delete a secret.
-    #[command(visible_alias = "remove")]
-    Rm { name: String },
-}
-
 /// The operating system on a disk to import.
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum DiskOs {
@@ -2368,7 +2172,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Command::Leases(command) => cmd::leases::leases(&mut client, command).await?,
         Command::Create(args) => cmd::sandbox::create(client, args).await?,
         Command::Ps(args) => cmd::sandbox::ps(client, args).await?,
-        Command::Top { id } => list_commands(&mut client, &id).await?,
+        Command::Top(args) => cmd::exec::top(client, args).await?,
         Command::Inspect(args) => cmd::sandbox::inspect(client, args).await?,
         Command::Stats(args) => cmd::stats::stats(client, args).await?,
         Command::Commit {
@@ -2377,321 +2181,22 @@ async fn run(args: Args) -> anyhow::Result<()> {
         } => create_snapshot(&mut client, sandbox, expiration_secs).await?,
         Command::Fork(args) => cmd::sandbox::fork(client, args).await?,
         Command::Move(args) => cmd::sandbox::move_sandbox(client, args).await?,
-        Command::Exec { id, exec, cmd } => {
-            let mut node = route(&client, &id).await?;
-            let code = run_exec(&mut node.client, &node.sandbox_id, &exec, cmd).await?;
-            if code != 0 {
-                std::process::exit(exit_status(code));
-            }
-        }
-        Command::Connect { id, user, cmd } => {
-            let code = connect_shell(&client, &id, user, cmd, None).await?;
-            if code != 0 {
-                std::process::exit(exit_status(code));
-            }
-        }
-        Command::Logs {
-            id,
-            console: true,
-            tail_bytes,
-            ..
-        } => {
-            let log = client
-                .get_console(api::GetConsoleRequest {
-                    sandbox_id: id,
-                    tail_bytes,
-                })
-                .await?
-                .into_inner();
-            if log.is_truncated {
-                eprintln!("(earlier console output not shown; raise --tail-bytes for more)");
-            }
-            print!("{}", log.text);
-        }
-        Command::Logs { id, command_id, .. } => {
-            // Naming that a command is needed beats picking one and calling it
-            // the sandbox's output.
-            let Some(command_id) = command_id else {
-                anyhow::bail!(
-                    "burrow logs follows one command, so it needs a command id: \
-                     `burrow logs {id} <COMMAND-ID>`, or `burrow logs --console {id}` for its \
-                     serial console. `burrow top {id}` lists them"
-                );
-            };
-            let code = attach_command(&client, &id, &command_id).await?;
-            if code != 0 {
-                std::process::exit(exit_status(code));
-            }
-        }
-        Command::Prune { id } => {
-            let pruned = client
-                .prune_commands(api::PruneCommandsRequest { sandbox_id: id })
-                .await?
-                .into_inner();
-            println!(
-                "removed {} finished command(s), freed {} bytes",
-                pruned.removed, pruned.freed_bytes
-            );
-        }
-        Command::Kill {
-            id,
-            command_id,
-            signal,
-        } => {
-            // Docker kills the container; burrow kills a command. Guessing
-            // which one a bare id meant would either signal the wrong process
-            // or destroy a sandbox nobody asked to lose.
-            let Some(command_id) = command_id else {
-                anyhow::bail!(
-                    "burrow kill signals one command, so it needs a command id: \
-                     `burrow kill {id} <COMMAND-ID>`. `burrow top {id}` lists them. \
-                     To stop the sandbox use `burrow stop {id}`, to destroy it \
-                     `burrow rm {id}`"
-                );
-            };
-            client
-                .signal_command(api::SignalCommandRequest {
-                    sandbox_id: id,
-                    command_id: command_id.clone(),
-                    signal,
-                })
-                .await?;
-            println!("signalled {command_id}");
-        }
-        Command::Passwd {
-            id,
-            user,
-            is_stdin,
-            is_created_if_missing,
-        } => {
-            let password = match is_stdin {
-                true => {
-                    let mut buf = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
-                    let password = buf.trim_end_matches(['\r', '\n']).to_string();
-                    anyhow::ensure!(!password.is_empty(), "no password on stdin");
-                    password
-                }
-                false => String::new(),
-            };
-            let resp = client
-                .set_password(api::SetPasswordRequest {
-                    sandbox_id: id,
-                    user: user.unwrap_or_default(),
-                    password,
-                    is_created_if_missing,
-                })
-                .await?
-                .into_inner();
-            let created = if resp.is_created { " (created)" } else { "" };
-            match resp.password.as_str() {
-                "" => println!("set the password of {}{created}", resp.username),
-                password => {
-                    eprintln!("password of {}{created}, shown once:", resp.username);
-                    println!("{password}");
-                }
-            }
-        }
-        Command::User(UserCommand::Create { id, name }) => {
-            let resp = client
-                .create_user(api::CreateUserRequest {
-                    sandbox_id: id,
-                    name,
-                })
-                .await?
-                .into_inner();
-            println!(
-                "{} uid={} gid={} home={}",
-                resp.username, resp.uid, resp.gid, resp.home
-            );
-        }
-        Command::User(UserCommand::Delete {
-            id,
-            name,
-            is_home_removed,
-        }) => {
-            let resp = client
-                .delete_user(api::DeleteUserRequest {
-                    sandbox_id: id,
-                    name: name.clone(),
-                    is_home_removed,
-                })
-                .await?
-                .into_inner();
-            match (resp.home.as_str(), resp.is_home_removed) {
-                ("", _) => println!("deleted {name}"),
-                (home, true) => println!("deleted {name}, removed {home}"),
-                (home, false) => println!("deleted {name}, kept {home}"),
-            }
-        }
-        Command::Group(GroupCommand::Create { id, name }) => {
-            let resp = client
-                .create_group(api::CreateGroupRequest {
-                    sandbox_id: id,
-                    name,
-                })
-                .await?
-                .into_inner();
-            println!(
-                "{} gid={} dir={}",
-                resp.groupname, resp.gid, resp.shared_dir
-            );
-        }
-        Command::Group(GroupCommand::Add { id, user, group }) => {
-            client
-                .add_user_to_group(api::GroupMembershipRequest {
-                    sandbox_id: id,
-                    user: user.clone(),
-                    group: group.clone(),
-                })
-                .await?;
-            println!("{user} joined {group}");
-        }
-        Command::Group(GroupCommand::Remove { id, user, group }) => {
-            client
-                .remove_user_from_group(api::GroupMembershipRequest {
-                    sandbox_id: id,
-                    user: user.clone(),
-                    group: group.clone(),
-                })
-                .await?;
-            println!("{user} left {group}");
-        }
-        Command::Group(GroupCommand::Delete {
-            id,
-            name,
-            is_shared_dir_removed,
-        }) => {
-            let resp = client
-                .delete_group(api::DeleteGroupRequest {
-                    sandbox_id: id,
-                    name: name.clone(),
-                    is_shared_dir_removed,
-                })
-                .await?
-                .into_inner();
-            match (resp.shared_dir.as_str(), resp.is_shared_dir_removed) {
-                ("", _) => println!("deleted {name}"),
-                (dir, true) => println!("deleted {name}, removed {dir}"),
-                (dir, false) => println!("deleted {name}, kept {dir}"),
-            }
-        }
-        Command::Run {
-            create,
-            exec,
-            is_suspended_after,
-            is_removed_after,
-            is_detached,
-            cmd,
-        } => {
-            let code = run_in_sandbox(
-                &mut client,
-                create,
-                exec,
-                is_suspended_after,
-                is_removed_after,
-                is_detached,
-                cmd,
-            )
-            .await?;
-            if code != 0 {
-                std::process::exit(exit_status(code));
-            }
-        }
-        Command::Copy { src, dst } => copy(&client, &src, &dst).await?,
+        Command::Exec(args) => cmd::exec::exec(client, args).await?,
+        Command::Connect(args) => cmd::exec::connect_sandbox(client, args).await?,
+        Command::Logs(args) => cmd::exec::logs(client, args).await?,
+        Command::Prune(args) => cmd::exec::prune(client, args).await?,
+        Command::Kill(args) => cmd::exec::kill(client, args).await?,
+        Command::Passwd(args) => cmd::users::passwd(client, args).await?,
+        Command::User(command) => cmd::users::user(client, command).await?,
+        Command::Group(command) => cmd::users::group(client, command).await?,
+        Command::Run(args) => cmd::exec::run(client, args).await?,
+        Command::Copy(args) => cmd::files::cp(client, args).await?,
         Command::Stop(args) => cmd::lifecycle::stop(client, args).await?,
         Command::Start(args) => cmd::lifecycle::start(client, args).await?,
         Command::Shutdown(args) => cmd::lifecycle::shutdown(client, args).await?,
         Command::Boot(args) => cmd::lifecycle::boot(client, args).await?,
         Command::Recreate(args) => cmd::lifecycle::recreate(client, args).await?,
-        Command::Secret(SecretCommand::Set {
-            name,
-            value,
-            allowed_sandboxes,
-            allowed_tags,
-            is_product_key,
-            is_registry_credential,
-            lessee,
-        }) => {
-            let value = match value {
-                Some(value) => value,
-                None => read_stdin_line()?,
-            };
-            client
-                .set_secret(api::SetSecretRequest {
-                    name: name.clone(),
-                    value,
-                    allowed_sandboxes,
-                    allowed_tags,
-                    is_product_key,
-                    is_registry_credential,
-                    lessee: lessee.unwrap_or_default(),
-                })
-                .await?;
-            println!("stored {name}");
-        }
-        Command::Secret(SecretCommand::SetRegistry {
-            name,
-            registry,
-            username,
-            is_password_stdin: _,
-            lessee,
-        }) => {
-            let password = read_stdin_line()?;
-            let value = serde_json::json!({
-                "registry": registry,
-                "username": username,
-                "password": password,
-            });
-            client
-                .set_secret(api::SetSecretRequest {
-                    name: name.clone(),
-                    value: value.to_string(),
-                    is_registry_credential: true,
-                    lessee: lessee.unwrap_or_default(),
-                    ..Default::default()
-                })
-                .await?;
-            println!("stored {name} for {registry}");
-        }
-        Command::Secret(SecretCommand::Ls) => {
-            let listed = client
-                .list_secrets(api::ListSecretsRequest {})
-                .await?
-                .into_inner();
-            for secret in listed.secrets {
-                let scope: Vec<String> =
-                    secret
-                        .allowed_sandboxes
-                        .iter()
-                        .map(|entry| format!("sandbox={entry}"))
-                        .chain(
-                            secret
-                                .allowed_tags
-                                .iter()
-                                .map(|entry| format!("tag:{entry}")),
-                        )
-                        .chain(secret.is_product_key.then(|| "product-key".to_string()))
-                        .chain(secret.is_registry_credential.then(
-                            || match secret.lessee.as_str() {
-                                "" => "registry".to_string(),
-                                lessee => format!("registry,lessee={lessee}"),
-                            },
-                        ))
-                        .collect();
-                if scope.is_empty() {
-                    println!("{}", secret.name);
-                } else {
-                    println!("{}\t{}", secret.name, scope.join(","));
-                }
-            }
-        }
-        Command::Secret(SecretCommand::Rm { name }) => {
-            client
-                .delete_secret(api::DeleteSecretRequest { name: name.clone() })
-                .await?;
-            println!("deleted {name}");
-        }
+        Command::Secret(command) => cmd::secrets::run(client, command).await?,
         Command::Sessions(args) => cmd::sandbox::sessions(client, args).await?,
         Command::Display {
             id,
@@ -3615,44 +3120,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 );
             }
         }
-        Command::Dir { id, path } => {
-            let mut node = route(&client, &id).await?;
-            let id = node.sandbox_id;
-            let FsResult::Entries(listed) = fs_call(
-                &mut node.client,
-                &id,
-                FsOp::ReadDir(api::FsReadDir { path: path.clone() }),
-            )
-            .await?
-            else {
-                anyhow::bail!("the node answered a listing with something else");
-            };
-            for entry in listed.entries {
-                let FsResult::Stat(stat) = fs_call(
-                    &mut node.client,
-                    &id,
-                    FsOp::Stat(api::FsStat {
-                        path: format!("{}/{}", path.trim_end_matches('/'), entry.name),
-                        is_nofollow: true,
-                    }),
-                )
-                .await?
-                else {
-                    anyhow::bail!("the node answered a stat with something else");
-                };
-                println!(
-                    "{:>10}  {:o}  {}{}",
-                    stat.size,
-                    stat.mode & 0o7777,
-                    sanitize(&entry.name),
-                    if entry.r#type == api::FileType::Dir as i32 {
-                        "/"
-                    } else {
-                        ""
-                    }
-                );
-            }
-        }
+        Command::Dir(args) => cmd::files::dir(client, args).await?,
     }
     if is_timed {
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
@@ -3821,161 +3289,6 @@ async fn run_ip(client: &mut Client, command: IpCommand) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-/// `run`: one command, in a sandbox that may or may not exist yet.
-///
-/// The sandbox outlives the command unless the caller says otherwise, so a
-/// crashed command leaves something to look at. Cleanup runs whatever the
-/// command exited with, and the command's own status is what the CLI returns.
-async fn run_in_sandbox(
-    client: &mut Client,
-    create: CreateFlags,
-    exec: ExecFlags,
-    stop: bool,
-    rm: bool,
-    detach: bool,
-    cmd: Vec<String>,
-) -> anyhow::Result<i32> {
-    let publish = create.publish.clone();
-    let mut grant = None;
-    let id = match create.name.clone() {
-        // A name makes this get-or-create: the same command is both the first
-        // run and every run after it. Ids cannot serve here, because nothing
-        // outside the server ever chooses one.
-        Some(name) => {
-            match client
-                .get_sandbox(api::SandboxRef {
-                    sandbox_id: name.clone(),
-                })
-                .await
-            {
-                Ok(existing) => {
-                    let sandbox = existing.into_inner();
-                    if create.is_stated() {
-                        eprintln!(
-                            "warning: sandbox {name} already exists, so the create flags are ignored"
-                        );
-                    }
-                    // A suspended sandbox is still the sandbox the caller
-                    // named; bring it back rather than failing the exec
-                    // against a stopped VM.
-                    if matches!(
-                        common::SandboxState::try_from(sandbox.state),
-                        Ok(common::SandboxState::Suspended)
-                    ) {
-                        client
-                            .resume_sandbox(api::SandboxRef {
-                                sandbox_id: sandbox.id.clone(),
-                            })
-                            .await?;
-                    }
-                    sandbox.id
-                }
-                Err(status) if status.code() == tonic::Code::NotFound => {
-                    let mut sandbox = client
-                        .create_sandbox(issuing_access(create_request(create)?))
-                        .await?
-                        .into_inner();
-                    grant = sandbox.access.take();
-                    // stderr, so piping the command's output stays clean.
-                    eprintln!("sandbox {}", sandbox.id);
-                    warn_memory_discarded(&sandbox);
-                    print_remote_desktop(&sandbox, false);
-                    sandbox.id
-                }
-                Err(status) => return Err(status.into()),
-            }
-        }
-        None => {
-            let mut sandbox = client
-                .create_sandbox(issuing_access(create_request(create)?))
-                .await?
-                .into_inner();
-            grant = sandbox.access.take();
-            // stderr, so piping the command's output stays clean.
-            eprintln!("sandbox {}", sandbox.id);
-            warn_memory_discarded(&sandbox);
-            print_remote_desktop(&sandbox, false);
-            sandbox.id
-        }
-    };
-
-    if !publish_ports(client, &id, &publish).await? {
-        return Ok(1);
-    }
-
-    // Detached: the command is started and left running, so there is no exit
-    // status to wait for and nothing to clean up afterwards.
-    let mut node = route_granted(client, &id, grant).await?;
-    if detach {
-        let command_id = start_detached(&mut node.client, &node.sandbox_id, &exec, cmd).await?;
-        eprintln!("command {command_id}");
-        println!("{id}");
-        return Ok(0);
-    }
-
-    // The sandbox `run` created is this function's to clean up, so --stop and
-    // --rm happen whatever the exec did. An exec that failed is exactly the
-    // case where a sandbox left behind holds capacity the caller cannot get
-    // back without digging its id out of the error.
-    let result = run_exec(&mut node.client, &node.sandbox_id, &exec, cmd).await;
-
-    if stop {
-        match client
-            .pause_sandbox(api::SandboxRef {
-                sandbox_id: id.clone(),
-            })
-            .await
-        {
-            Ok(_) => eprintln!("stopped {id}"),
-            // Reported, not returned: losing the exec's own outcome to a
-            // cleanup error would hide a command that did run.
-            Err(err) => eprintln!("could not stop {id}: {}", err.message()),
-        }
-    } else if rm {
-        match client
-            .delete_sandbox(api::SandboxRef {
-                sandbox_id: id.clone(),
-            })
-            .await
-        {
-            Ok(_) => eprintln!("deleted {id}"),
-            Err(err) => eprintln!("could not delete {id}: {}", err.message()),
-        }
-    }
-    result
-}
-
-/// `connect`: an interactive shell, which is `exec --pty` with a default
-/// command.
-async fn connect_shell(
-    client: &Client,
-    id: &str,
-    user: Option<String>,
-    cmd: Vec<String>,
-    grant: Option<common::AccessGrant>,
-) -> anyhow::Result<i32> {
-    // An interactive shell reading a pipe waits for input its own line editor
-    // will never see the end of. Say so instead of hanging.
-    if !std::io::stdin().is_terminal() {
-        anyhow::bail!("connect needs a terminal on stdin; use `burrow exec` to pipe a command in");
-    }
-    let cmd = if cmd.is_empty() {
-        vec!["/bin/sh".to_string()]
-    } else {
-        cmd
-    };
-    let flags = ExecFlags {
-        is_pty_allocated: true,
-        envs: Vec::new(),
-        workdir: None,
-        user,
-        log_max_size: None,
-        log_max_files: 1,
-    };
-    let mut node = route_granted(client, id, grant).await?;
-    run_exec(&mut node.client, &node.sandbox_id, &flags, cmd).await
 }
 
 /// Turns the network flags into the policy the server enforces.
@@ -4669,13 +3982,6 @@ fn template_name_for(image: &str) -> String {
     }
 }
 
-/// One line from stdin, without its line ending.
-fn read_stdin_line() -> anyhow::Result<String> {
-    let mut buf = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
-    Ok(buf.trim_end_matches(['\r', '\n']).to_string())
-}
-
 async fn build_template(
     client: &mut Client,
     request: api::BuildTemplateRequest,
@@ -4781,515 +4087,6 @@ fn display_volume_node(volume: &common::Volume) -> String {
         (false, false) => volume.node_id.clone(),
         (true, _) => "object store".to_string(),
     }
-}
-
-/// Streams one command's life: start, stdin, output, exit status.
-///
-/// With a pty and a terminal on stdin the local terminal goes raw, so keys
-/// reach the guest program rather than the local line discipline, and the
-/// window size is sent along and resent when it changes.
-async fn run_exec(
-    client: &mut Passage,
-    sandbox_id: &str,
-    flags: &ExecFlags,
-    cmd: Vec<String>,
-) -> anyhow::Result<i32> {
-    let env = parse_pairs("--env", &flags.envs)?;
-    let interactive = flags.is_pty_allocated && std::io::stdin().is_terminal();
-    let (rows, cols) = if interactive {
-        term::size().unwrap_or((24, 80))
-    } else {
-        (24, 80)
-    };
-
-    let start = api::ExecInput {
-        input: Some(api::exec_input::Input::Start(api::ExecStart {
-            sandbox_id: sandbox_id.to_string(),
-            cmd,
-            env,
-            cwd: flags.workdir.clone().unwrap_or_default(),
-            is_pty: flags.is_pty_allocated,
-            rows,
-            cols,
-            user: flags.user.clone().unwrap_or_default(),
-            log_max_bytes: flags.log_max_size.unwrap_or(0),
-            log_max_files: flags.log_max_files,
-        })),
-    };
-
-    // Capacity enough to keep a typing user ahead of the network without
-    // buffering a whole piped file in memory.
-    let (tx, rx) = tokio::sync::mpsc::channel(32);
-    tx.send(start).await.ok();
-
-    // A terminal that is not driving a pty has nothing to send: closing stdin
-    // straight away lets the command see EOF rather than hang on a user who is
-    // not typing at it. Anything else (a pipe, a file, an interactive pty) is
-    // forwarded.
-    if interactive || !std::io::stdin().is_terminal() {
-        forward_stdin(tx.clone(), flags.is_pty_allocated);
-    } else {
-        tx.send(api::ExecInput {
-            input: Some(api::exec_input::Input::IsStdinEof(true)),
-        })
-        .await
-        .ok();
-    }
-    if interactive {
-        tokio::spawn(forward_resizes(tx.clone()));
-    }
-    drop(tx);
-
-    // Raw mode for as long as the command runs, restored by the guard however
-    // this function leaves.
-    let _raw = if interactive {
-        Some(term::RawMode::enable()?)
-    } else {
-        None
-    };
-
-    let mut stream = client.exec(ReceiverStream::new(rx)).await?.into_inner();
-    let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
-    // `None` until the guest says how the command ended: defaulting to 0 would
-    // report a command whose stream was cut as a success.
-    let mut code = None;
-    while let Some(msg) = stream.next().await {
-        match msg?.output {
-            Some(api::exec_output::Output::Stdout(b)) => {
-                stdout.write_all(&b)?;
-                stdout.flush()?;
-            }
-            Some(api::exec_output::Output::Stderr(b)) => {
-                stderr.write_all(&b)?;
-                stderr.flush()?;
-            }
-            Some(api::exec_output::Output::ExitCode(c)) => code = Some(c),
-            // Not printed: it would land in the middle of the command's own
-            // output. `burrow ps` is where a command's id is read.
-            Some(api::exec_output::Output::CommandId(_))
-            | Some(api::exec_output::Output::ExitSignal(_))
-            | Some(api::exec_output::Output::LostBytes(_))
-            | None => {}
-        }
-    }
-    code.ok_or_else(|| {
-        anyhow::anyhow!(
-            "the exec stream ended without an exit status; `burrow top` lists \
-             what the sandbox is still running"
-        )
-    })
-}
-
-/// `run --detach`: start a command and leave it running.
-///
-/// The stream is held only until the guest reports the command id, which is
-/// what `logs` and `kill` need afterwards. A command outlives the exec that
-/// started it, so nothing here has to stay attached; it gets no stdin.
-async fn start_detached(
-    client: &mut Passage,
-    sandbox_id: &str,
-    flags: &ExecFlags,
-    cmd: Vec<String>,
-) -> anyhow::Result<String> {
-    let start = api::ExecInput {
-        input: Some(api::exec_input::Input::Start(api::ExecStart {
-            sandbox_id: sandbox_id.to_string(),
-            cmd,
-            env: parse_pairs("--env", &flags.envs)?,
-            cwd: flags.workdir.clone().unwrap_or_default(),
-            is_pty: flags.is_pty_allocated,
-            rows: 24,
-            cols: 80,
-            user: flags.user.clone().unwrap_or_default(),
-            log_max_bytes: flags.log_max_size.unwrap_or(0),
-            log_max_files: flags.log_max_files,
-        })),
-    };
-    let (tx, rx) = tokio::sync::mpsc::channel(1);
-    tx.send(start).await.ok();
-    let mut stream = client.exec(ReceiverStream::new(rx)).await?.into_inner();
-    while let Some(msg) = stream.next().await {
-        if let Some(api::exec_output::Output::CommandId(id)) = msg?.output {
-            return Ok(id);
-        }
-    }
-    anyhow::bail!("the command was started but the sandbox never reported its id")
-}
-
-/// `top`: the commands a sandbox has run, newest last.
-async fn list_commands(client: &mut Client, id: &str) -> anyhow::Result<()> {
-    let resp = client
-        .list_commands(api::ListCommandsRequest {
-            sandbox_id: id.to_string(),
-        })
-        .await?
-        .into_inner();
-    if resp.commands.is_empty() {
-        println!("no commands");
-        return Ok(());
-    }
-
-    println!(
-        "{:<10} {:<10} {:<8} {:<6} CMD",
-        "COMMAND", "USER", "STATE", "CODE"
-    );
-    for command in resp.commands {
-        let code = if command.state == api::CommandState::Exited as i32 {
-            command.exit_code.to_string()
-        } else {
-            "-".to_string()
-        };
-        println!(
-            "{:<10} {:<10} {:<8} {:<6} {}",
-            sanitize(&command.command_id),
-            sanitize(if command.user.is_empty() {
-                "root"
-            } else {
-                &command.user
-            }),
-            api::CommandState::try_from(command.state)
-                .unwrap_or_default()
-                .label(),
-            code,
-            truncate(&sanitize(&command.cmd.join(" ")), 60)
-        );
-    }
-    Ok(())
-}
-
-/// `logs`: what the guest still holds of a command, then the rest of it live.
-async fn attach_command(client: &Client, id: &str, command_id: &str) -> anyhow::Result<i32> {
-    let mut node = route(client, id).await?;
-    let start = api::AttachInput {
-        input: Some(api::attach_input::Input::Start(api::AttachStart {
-            sandbox_id: node.sandbox_id.clone(),
-            command_id: command_id.to_string(),
-            from_offset: 0,
-        })),
-    };
-    let mut stream = node
-        .client
-        .attach(tokio_stream::iter([start]))
-        .await?
-        .into_inner();
-
-    let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
-    // As in `run_exec`: no status on the stream is not the same as an exit 0.
-    let mut code = None;
-    while let Some(msg) = stream.next().await {
-        match msg?.output {
-            Some(api::exec_output::Output::Stdout(b)) => {
-                stdout.write_all(&b)?;
-                stdout.flush()?;
-            }
-            Some(api::exec_output::Output::Stderr(b)) => {
-                stderr.write_all(&b)?;
-                stderr.flush()?;
-            }
-            Some(api::exec_output::Output::ExitCode(c)) => code = Some(c),
-            // Said on stderr, where it does not land in the output itself.
-            Some(api::exec_output::Output::LostBytes(lost)) => {
-                eprintln!("burrow: {lost} bytes of earlier output are no longer held");
-            }
-            Some(api::exec_output::Output::CommandId(_))
-            | Some(api::exec_output::Output::ExitSignal(_))
-            | None => {}
-        }
-    }
-    code.ok_or_else(|| {
-        anyhow::anyhow!(
-            "the log stream ended without an exit status; `burrow top` shows \
-             the command's state"
-        )
-    })
-}
-
-/// Pumps local stdin into the command until it ends, then tells the command's
-/// stdin it is over.
-///
-/// How that is said depends on the terminal: closing a pty's master would tear
-/// the terminal down, so a pty session sends the EOF character and lets the
-/// guest's line discipline turn it into an end of file. Only a piped command
-/// gets a real close.
-///
-/// The reads run on a thread of their own: a read of a pipe nobody writes to
-/// cannot be cancelled, and on tokio's blocking pool it would hold the runtime
-/// open after the command has exited.
-fn forward_stdin(tx: tokio::sync::mpsc::Sender<api::ExecInput>, pty: bool) {
-    use std::io::Read;
-
-    /// ^D, the default VEOF.
-    const EOT: u8 = 0x04;
-
-    std::thread::spawn(move || {
-        let mut stdin = std::io::stdin().lock();
-        let mut buf = vec![0u8; 8 * 1024];
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let msg = api::ExecInput {
-                        input: Some(api::exec_input::Input::Stdin(buf[..n].to_vec())),
-                    };
-                    if tx.blocking_send(msg).is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-        let end = if pty {
-            api::exec_input::Input::Stdin(vec![EOT])
-        } else {
-            api::exec_input::Input::IsStdinEof(true)
-        };
-        tx.blocking_send(api::ExecInput { input: Some(end) }).ok();
-    });
-}
-
-/// Keeps the guest's pty the same size as the local terminal.
-async fn forward_resizes(tx: tokio::sync::mpsc::Sender<api::ExecInput>) {
-    let Ok(mut winch) =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
-    else {
-        return;
-    };
-    while winch.recv().await.is_some() {
-        let Some((rows, cols)) = term::size() else {
-            continue;
-        };
-        let msg = api::ExecInput {
-            input: Some(api::exec_input::Input::Resize(api::ExecResize {
-                rows,
-                cols,
-            })),
-        };
-        if tx.send(msg).await.is_err() {
-            return;
-        }
-    }
-}
-
-/// One side of a `copy`: a path in a sandbox, or a path on this machine.
-#[derive(Debug, PartialEq)]
-enum Endpoint {
-    Local(String),
-    Sandbox { id: String, path: String },
-}
-
-/// Reads `<id>:<path>` as a sandbox path and anything else as a local one.
-///
-/// A colon only marks a sandbox when what precedes it could be an id: no
-/// slash, and not empty. That keeps `./a:b` and `/tmp/a:b` local, which is
-/// what a caller writing a filename containing a colon meant.
-fn parse_endpoint(spec: &str) -> Endpoint {
-    match spec.split_once(':') {
-        Some((id, path)) if !id.is_empty() && !id.contains('/') && !path.is_empty() => {
-            Endpoint::Sandbox {
-                id: id.to_string(),
-                path: path.to_string(),
-            }
-        }
-        _ => Endpoint::Local(spec.to_string()),
-    }
-}
-
-/// `copy`: exactly one side names a sandbox.
-///
-/// Two sandbox paths would be a sandbox-to-sandbox transfer the API does not
-/// offer, and two local paths are a job for `cp`; both are refused rather than
-/// half-performed.
-async fn copy(client: &Client, src: &str, dst: &str) -> anyhow::Result<()> {
-    match (parse_endpoint(src), parse_endpoint(dst)) {
-        (Endpoint::Local(local), Endpoint::Sandbox { id, path }) => {
-            let mut node = route(client, &id).await?;
-            let bytes = push(
-                &mut node.client,
-                &node.sandbox_id,
-                std::path::Path::new(&local),
-                &path,
-            )
-            .await?;
-            println!("uploaded {bytes} bytes to {id}:{path}");
-            Ok(())
-        }
-        (Endpoint::Sandbox { id, path }, Endpoint::Local(local)) => {
-            // `-` is the usual spelling of "stdout" and cannot be a filename
-            // anyone meant.
-            let local = (local != "-").then(|| std::path::PathBuf::from(local));
-            let mut node = route(client, &id).await?;
-            pull(&mut node.client, &node.sandbox_id, &path, local).await
-        }
-        (Endpoint::Sandbox { .. }, Endpoint::Sandbox { .. }) => {
-            anyhow::bail!("copy moves a file between this machine and a sandbox, not between two")
-        }
-        (Endpoint::Local(_), Endpoint::Local(_)) => {
-            anyhow::bail!("one side has to be a sandbox path, written as <id>:<path>")
-        }
-    }
-}
-
-use api::fs_request::Op as FsOp;
-use api::fs_response::Result as FsResult;
-
-/// Pieces a transfer moves per call: the most one call carries, as the SDKs
-/// move them, since every call is a round trip to the guest.
-const FS_CHUNK: usize = burrow_proto::MAX_FILE_CHUNK;
-
-/// One Fs call as root, with the guest's error turned into this command's.
-async fn fs_call(client: &mut Passage, sandbox_id: &str, op: FsOp) -> anyhow::Result<FsResult> {
-    let resp = client
-        .fs(api::FsRequest {
-            sandbox_id: sandbox_id.to_string(),
-            user: String::new(),
-            op: Some(op),
-        })
-        .await?
-        .into_inner();
-    match resp.result {
-        Some(FsResult::Error(err)) => anyhow::bail!("{} {}: {}", err.syscall, err.path, err.code),
-        Some(result) => Ok(result),
-        None => anyhow::bail!("the node answered an fs call with nothing"),
-    }
-}
-
-async fn fs_open(
-    client: &mut Passage,
-    sandbox_id: &str,
-    path: &str,
-    flags: u32,
-    mode: u32,
-) -> anyhow::Result<u64> {
-    match fs_call(
-        client,
-        sandbox_id,
-        FsOp::Open(api::FsOpen {
-            path: path.to_string(),
-            flags,
-            mode,
-        }),
-    )
-    .await?
-    {
-        FsResult::Handle(handle) => Ok(handle),
-        _ => anyhow::bail!("the node answered an open with something else"),
-    }
-}
-
-async fn push(
-    client: &mut Passage,
-    sandbox_id: &str,
-    local: &std::path::Path,
-    remote: &str,
-) -> anyhow::Result<u64> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::io::AsyncReadExt;
-
-    const O_WRONLY: u32 = 1;
-    const O_CREAT: u32 = 0o100;
-    const O_TRUNC: u32 = 0o1000;
-
-    let mut file = tokio::fs::File::open(local).await?;
-    let mode = file
-        .metadata()
-        .await
-        .map(|m| m.permissions().mode() & 0o7777)
-        .unwrap_or(0o644);
-    let handle = fs_open(
-        client,
-        sandbox_id,
-        remote,
-        O_WRONLY | O_CREAT | O_TRUNC,
-        mode,
-    )
-    .await?;
-    let mut buf = vec![0u8; FS_CHUNK];
-    let mut total = 0u64;
-    let written = async {
-        loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            match fs_call(
-                client,
-                sandbox_id,
-                FsOp::Write(api::FsWrite {
-                    handle,
-                    position: -1,
-                    data: buf[..n].to_vec(),
-                }),
-            )
-            .await?
-            {
-                FsResult::Written(n) => total += n,
-                _ => anyhow::bail!("the node answered a write with something else"),
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    fs_call(client, sandbox_id, FsOp::Close(api::FsHandle { handle })).await?;
-    written?;
-    Ok(total)
-}
-
-async fn pull(
-    client: &mut Passage,
-    sandbox_id: &str,
-    remote: &str,
-    local: Option<std::path::PathBuf>,
-) -> anyhow::Result<()> {
-    let handle = fs_open(client, sandbox_id, remote, 0, 0).await?;
-
-    // 0600: a file copied out of a sandbox can hold anything that sandbox
-    // held, and the guest's own mode is not a permission grant to every other
-    // user of this machine. Only on create; an existing file keeps its mode.
-    let mut out: Box<dyn Write> = match &local {
-        Some(path) => {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            Box::new(
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(path)?,
-            )
-        }
-        None => Box::new(std::io::stdout()),
-    };
-    let mut total = 0u64;
-    let read = async {
-        loop {
-            match fs_call(
-                client,
-                sandbox_id,
-                FsOp::Read(api::FsRead {
-                    handle,
-                    position: -1,
-                    length: FS_CHUNK as u32,
-                }),
-            )
-            .await?
-            {
-                FsResult::Data(data) if data.is_empty() => break,
-                FsResult::Data(data) => {
-                    out.write_all(&data)?;
-                    total += data.len() as u64;
-                }
-                _ => anyhow::bail!("the node answered a read with something else"),
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    fs_call(client, sandbox_id, FsOp::Close(api::FsHandle { handle })).await?;
-    read?;
-    out.flush()?;
-    if let Some(path) = local {
-        println!("wrote {total} bytes to {}", path.display());
-    }
-    Ok(())
 }
 
 fn volumes_json(volumes: &[common::Volume]) -> String {
@@ -5924,58 +4721,6 @@ mod tests {
             assert!(Args::try_parse_from(gone).is_err(), "{gone:?}");
         }
     }
-    /// The two places burrow takes a command id where docker takes a
-    /// container: the id is optional to parse and refused in the handler, so
-    /// the error can say what to run instead.
-    #[test]
-    fn logs_and_kill_accept_a_sandbox_alone_only_to_refuse_it() {
-        assert!(matches!(
-            parse(&["burrow", "logs", "sbx_1"]).command,
-            Command::Logs {
-                command_id: None,
-                ..
-            }
-        ));
-        assert!(matches!(
-            parse(&["burrow", "logs", "sbx_1", "cmd_2"]).command,
-            Command::Logs {
-                command_id: Some(_),
-                ..
-            }
-        ));
-        assert!(matches!(
-            parse(&["burrow", "kill", "sbx_1"]).command,
-            Command::Kill {
-                command_id: None,
-                ..
-            }
-        ));
-        assert!(matches!(
-            parse(&["burrow", "kill", "sbx_1", "cmd_2", "--signal", "15"]).command,
-            Command::Kill {
-                command_id: Some(_),
-                signal: 15,
-                ..
-            }
-        ));
-    }
-
-    /// Detaching means there is no exit status to wait for, so the two
-    /// cleanups that key off one cannot be asked for alongside it.
-    #[test]
-    fn detach_rules_out_the_cleanup_flags() {
-        assert!(matches!(
-            parse(&["burrow", "run", "-d", "--", "sh"]).command,
-            Command::Run {
-                is_detached: true,
-                ..
-            }
-        ));
-        assert!(Args::try_parse_from(["burrow", "run", "-d", "--rm", "--", "sh"]).is_err());
-        assert!(Args::try_parse_from(["burrow", "run", "-d", "--stop", "--", "sh"]).is_err());
-        assert!(Args::try_parse_from(["burrow", "run", "--rm", "--stop", "--", "sh"]).is_err());
-    }
-
     /// A rename nobody can find is a rename that breaks scripts silently.
     #[test]
     fn every_alias_is_listed_in_help() {
@@ -6299,25 +5044,6 @@ mod tests {
         ipv6.deny_cidrs.clear();
         ipv6.is_ipv6_denied = true;
         assert!(ipv6.is_stated());
-    }
-
-    #[test]
-    fn a_copy_endpoint_needs_an_id_before_the_colon() {
-        assert_eq!(
-            parse_endpoint("sbx-1:/work/out.txt"),
-            Endpoint::Sandbox {
-                id: "sbx-1".into(),
-                path: "/work/out.txt".into()
-            }
-        );
-        // A path with a colon in it is still a local path.
-        for local in ["./a:b", "/tmp/a:b", "out.txt", "-", ":/work", "sbx-1:"] {
-            assert_eq!(
-                parse_endpoint(local),
-                Endpoint::Local(local.into()),
-                "{local:?} should be local"
-            );
-        }
     }
 
     /// Absent means allowed on the wire, so a create that restricted nothing
