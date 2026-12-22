@@ -42,6 +42,7 @@ mod mp4;
 mod nodeapi;
 mod objstore;
 mod oci;
+mod opreport;
 mod publicip;
 mod record;
 mod resizer;

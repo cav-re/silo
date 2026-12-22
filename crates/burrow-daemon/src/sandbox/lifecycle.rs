@@ -12,6 +12,7 @@ use burrow_proto::common::v1 as common;
 use burrow_vmm::HypervisorExt;
 
 use crate::guestconn;
+use crate::opreport::{OpTrace, Operation};
 
 use super::{
     BootKernel, DETAIL_UNLISTED, Destroy, ENDED_SUSPENDED, EVENT_DESTROYED, KernelTake,
@@ -190,6 +191,22 @@ impl SandboxManager {
 
     pub(super) async fn resume_now(&self, id: &str) -> Result<common::Sandbox, Status> {
         let sandbox = self.get(id).await?;
+        let trace = self.trace(Operation::Resume, &sandbox);
+        let resumed = self.resume_traced(Arc::clone(&sandbox), &trace).await;
+        self.finish_trace(
+            &sandbox,
+            &trace,
+            resumed.as_ref().err().map(Status::message),
+        );
+        resumed
+    }
+
+    async fn resume_traced(
+        &self,
+        sandbox: Arc<RunningSandbox>,
+        trace: &OpTrace,
+    ) -> Result<common::Sandbox, Status> {
+        let id = sandbox.id();
         if sandbox.state.load(std::sync::atomic::Ordering::Relaxed)
             == common::SandboxState::Stopped as i32
         {
@@ -245,6 +262,7 @@ impl SandboxManager {
         )
         .unwrap_or_default();
         let _slot = self.hold_slot(id, &sandbox.hypervisor.to_string()).await?;
+        trace.mark("admission");
         // Sent again, so a guest given another root before this node's
         // changed has the one its leaves now chain to. A guest that already
         // holds it has nothing to do.
@@ -291,12 +309,14 @@ impl SandboxManager {
                 return Err(err);
             }
         }
+        trace.mark("prepare");
         let resumed = sandbox
             .resume(
                 request,
                 self.config.agent_timeout(guest_os),
                 self.config.upgrade_for(guest_os.os()),
                 self.config.object_store.is_some(),
+                trace,
             )
             .await;
         drop(uploading);
@@ -330,6 +350,7 @@ impl SandboxManager {
         self.resync_public(&sandbox).await;
         self.open_session_behind(&sandbox, STARTED_RESUME, Some(from));
         self.persist(&sandbox).await;
+        trace.mark("finish");
         Ok(sandbox.record())
     }
 
@@ -601,8 +622,10 @@ impl SandboxManager {
             id,
         );
         let request = guestconn::desktop(request, &environment);
+        let trace = self.trace(Operation::Boot, &sandbox);
         let booted = match self.cold_boots.admit(id).await {
             Ok(cold_boot) => {
+                trace.mark("cold boot queue");
                 sandbox
                     .boot(
                         spec,
@@ -611,11 +634,13 @@ impl SandboxManager {
                         self.config.upgrade_for(guest_os.os()),
                         hotplugged,
                         cold_boot,
+                        &trace,
                     )
                     .await
             }
             Err(err) => Err(err),
         };
+        self.finish_trace(&sandbox, &trace, booted.as_ref().err().map(Status::message));
         if let Err(err) = booted {
             self.storage.volumes.release_all(id);
             sandbox.base_record.lock().unwrap().state_reason =

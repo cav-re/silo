@@ -223,6 +223,12 @@ pub struct ServeArgs {
     /// macOS); this only raises it, never lowers it.
     #[arg(long, default_value_t = 0)]
     pub agent_timeout: u64,
+    /// Seconds after which a create, boot, resume or exec start counts as
+    /// slow: the node then reads the sandbox's host side once a second, asks
+    /// its guest about itself, and keeps a report announced as a
+    /// `slow_operation` event. 0 reports every operation.
+    #[arg(long, default_value_t = crate::opreport::DEFAULT_THRESHOLD.as_secs(), env = "BURROW_SLOW_OPERATION_SECS")]
+    pub slow_operation_secs: u64,
     /// Default size a command's output log rotates at, as Docker's
     /// `max-size`; unset keeps every byte. An exec may ask for its own.
     #[arg(long, value_parser = burrow_common::cmdlog::parse_size, env = "BURROW_COMMAND_LOG_MAX_SIZE")]
@@ -2715,6 +2721,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             extra_boot_args: args.guest_boot_args.clone(),
             is_console_verbose: args.guest_console_verbose,
             min_agent_timeout: Duration::from_secs(args.agent_timeout),
+            slow_operation_threshold: Duration::from_secs(args.slow_operation_secs),
             command_log_rotation: burrow_common::cmdlog::Rotation {
                 max_bytes: args.command_log_max_size.unwrap_or(0),
                 max_files: args.command_log_max_files,

@@ -12,6 +12,7 @@ use burrow_proto::guest::v1::guest_client::GuestClient;
 use burrow_vmm::{GuestAddr, HypervisorExt, Layout, MachineSpec, Vm};
 
 use crate::guestconn;
+use crate::opreport::OpTrace;
 use crate::rootdisk::IMAGE as TEMPLATE_ROOTFS;
 
 use super::{
@@ -985,6 +986,7 @@ impl RunningSandbox {
         agent_timeout: std::time::Duration,
         upgrade: Option<&guestconn::GuestUpgrade>,
         is_stored: bool,
+        trace: &OpTrace,
     ) -> Result<(), Status> {
         let began = std::time::Instant::now();
         let mut phases = burrow_vmm::Phases::start();
@@ -993,6 +995,7 @@ impl RunningSandbox {
         if slot.is_some() {
             return Err(Status::failed_precondition("sandbox is already running"));
         }
+        trace.mark("vmm slot");
 
         let mut spec = self.spec.lock().unwrap().clone();
         spec.restore.memory.chain = self.memory_chain.lock().await.clone();
@@ -1000,6 +1003,7 @@ impl RunningSandbox {
         // served as the guest asks for it, so it has to be all here first.
         if !self.hypervisor.capabilities().is_lazy_memory_supported {
             self.durable.settle_memory().await;
+            trace.mark("memory download");
         }
         spec.restore.memory.source = self.durable.arriving().map(|h| burrow_vmm::MemorySource(h));
         record_working_set(&mut spec, is_stored);
@@ -1007,12 +1011,15 @@ impl RunningSandbox {
             .prepare(self.id(), &mut spec)
             .await?;
         phases.mark("keys");
+        trace.mark("keys");
         let limits = spec.limits.clone();
         phases.mark("spec");
         let mut vm = Vm::restore(spec, true)
             .await
             .map_err(|err| Status::internal(format!("restore failed: {err}")))?;
         phases.mark("vmm");
+        trace.mark_with("restore", vm.phases().to_string());
+        trace.attach(vm.probe());
         phases.append(&vm.phases());
         // Retried to the deadline, as a warm create's handshake is, and the
         // connection that succeeds is the one kept. Probing first and then
@@ -1027,12 +1034,25 @@ impl RunningSandbox {
             {
                 Ok((agent, _)) => {
                     phases.mark("dial");
-                    guestconn::handshake_upgrading(agent, guest, request, upgrade, agent_timeout)
-                        .await
+                    trace.mark("vsock connect");
+                    let handshook = guestconn::handshake_upgrading(
+                        agent,
+                        guest,
+                        request,
+                        upgrade,
+                        agent_timeout,
+                        trace,
+                    )
+                    .await;
+                    trace.mark("handshake");
+                    handshook
                         .map(|(agent, response)| (agent, response.features))
                         .map_err(|err| NoAgent::Handshake(err.message().to_string()))
                 }
-                Err(err) => Err(NoAgent::Unreachable(agent_timeout, error_chain(&*err))),
+                Err(err) => {
+                    trace.mark("vsock connect");
+                    Err(NoAgent::Unreachable(agent_timeout, error_chain(&*err)))
+                }
             };
         let (agent, features) = match handshook {
             Ok(handshook) => handshook,
@@ -1054,6 +1074,7 @@ impl RunningSandbox {
 
         self.touch();
         phases.mark("handshake");
+        trace.mark("cpu cap");
         tracing::info!(
             sandbox = self.id(),
             restore_ms = vm.boot_latency().as_millis() as u64,
@@ -1157,6 +1178,7 @@ impl RunningSandbox {
     /// boot, as a create on a root disk attaches them. `cold_boot` is the
     /// boot's slot, given back once the agent accepts.
     #[tracing::instrument(skip_all, fields(sandbox = %self.id()))]
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn boot(
         &self,
         spec: MachineSpec,
@@ -1165,6 +1187,7 @@ impl RunningSandbox {
         upgrade: Option<&guestconn::GuestUpgrade>,
         hotplugged: &[common::VolumeMount],
         cold_boot: crate::coldboot::ColdBoot,
+        trace: &OpTrace,
     ) -> Result<(), Status> {
         self.forget_agent().await;
         let mut slot = self.clear_stale_vmm(VMM_SLOT_WAIT).await?;
@@ -1190,11 +1213,15 @@ impl RunningSandbox {
             .prepare(self.id(), &mut sealed)
             .await?;
         let deferred = crate::diskio::defer(&mut sealed);
+        trace.mark("prepare");
         let mut vm = Vm::boot(sealed)
             .await
             .map_err(|err| Status::internal(format!("boot failed: {err}")))?;
+        trace.mark_with("vmm", vm.phases().to_string());
+        trace.attach(vm.probe());
         let connected =
             guestconn::connect_unless_crashed(vm.guest(), &spec.workdir, agent_timeout).await;
+        trace.mark("kernel boot and vsock connect");
         drop(cold_boot);
         let (agent, _) = match connected {
             Ok(ready) => ready,
@@ -1209,9 +1236,18 @@ impl RunningSandbox {
             let _ = vm.kill().await;
             return Err(err);
         }
-        if let Err(err) =
-            guestconn::handshake_upgrading(agent, vm.guest(), request, upgrade, agent_timeout).await
-        {
+        trace.mark("volumes");
+        let handshook = guestconn::handshake_upgrading(
+            agent,
+            vm.guest(),
+            request,
+            upgrade,
+            agent_timeout,
+            trace,
+        )
+        .await;
+        trace.mark("handshake");
+        if let Err(err) = handshook {
             let failure = NoAgent::Handshake(err.message().to_string());
             let reason = no_agent_reason(&mut vm, failure).await;
             let _ = vm.kill().await;

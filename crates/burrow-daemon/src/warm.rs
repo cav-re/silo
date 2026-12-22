@@ -1430,9 +1430,15 @@ async fn exercise_agent(
         ssh_host_keys: crate::hostkeys::take(),
         ..crate::guestconn::desktop(request, environment)
     };
-    let (mut agent, response) =
-        crate::guestconn::handshake_upgrading(agent, vm.guest(), request, upgrade, agent_timeout)
-            .await?;
+    let (mut agent, response) = crate::guestconn::handshake_upgrading(
+        agent,
+        vm.guest(),
+        request,
+        upgrade,
+        agent_timeout,
+        &crate::opreport::OpTrace::off(),
+    )
+    .await?;
     if let Err(err) = warm_up(&mut agent, guest_os).await {
         // Not fatal: a snapshot without the warm-up is slower, not wrong.
         tracing::warn!(%err, "could not pre-warm the guest before snapshotting");

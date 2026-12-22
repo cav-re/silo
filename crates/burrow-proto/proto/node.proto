@@ -239,6 +239,7 @@ service NodeService {
 
   rpc GetSandboxStats(NodeSandboxRef) returns (burrow.api.v1.SandboxStats);
   rpc WatchSandboxStats(burrow.api.v1.WatchSandboxStatsRequest) returns (stream burrow.api.v1.SandboxStats);
+  rpc GetOperationReport(burrow.api.v1.GetOperationReportRequest) returns (burrow.api.v1.GetOperationReportResponse);
 }
 
 message AuditPage {

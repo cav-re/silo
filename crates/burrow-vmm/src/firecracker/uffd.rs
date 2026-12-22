@@ -52,12 +52,17 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::memfile;
+use crate::probe::FaultStats;
 
 /// Socket Firecracker connects to, relative to the VM working directory.
 pub const UFFD_SOCK: &str = "uffd.sock";
 
 /// How long to wait for Firecracker to connect after `load_snapshot` is issued.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a fault's pages take to be found present at least, once they
+/// have to be fetched: a page already held is found in microseconds.
+const FETCH_WAIT: Duration = Duration::from_micros(100);
 
 /// What a fault is answered with when huge pages are on: one huge page.
 const BLOCK: u64 = 2 << 20;
@@ -574,8 +579,10 @@ impl Blocks {
         stop: &Stop,
         is_done: &AtomicBool,
         queued: std::sync::mpsc::Receiver<u64>,
+        stats: &FaultStats,
     ) {
         while let Ok(start) = queued.recv() {
+            stats.dequeued();
             if stop.is_set() || is_done.load(Ordering::Relaxed) {
                 return;
             }
@@ -924,6 +931,7 @@ pub struct UffdBackend {
     socket_path: PathBuf,
     stop: Arc<Stop>,
     served: Arc<Served>,
+    stats: Arc<FaultStats>,
     /// Where the early working set is written, which moves with the VM.
     early_to: Arc<Mutex<Option<PathBuf>>>,
     /// Whether the head of the prefetch plan is in place.
@@ -991,9 +999,11 @@ impl UffdBackend {
 
         let early_to = Arc::new(Mutex::new(plan.record_early_to.clone()));
         let (primed_tx, primed) = tokio::sync::watch::channel(false);
+        let stats = Arc::new(FaultStats::default());
         let thread = {
             let stop = Arc::clone(&stop);
             let served = Arc::clone(&served);
+            let stats = Arc::clone(&stats);
             let early_to = Arc::clone(&early_to);
             let memory_file = chain.last().cloned().unwrap_or_default();
             let plan = plan.clone();
@@ -1001,7 +1011,7 @@ impl UffdBackend {
                 .name("burrow-uffd".into())
                 .spawn(move || {
                     let served = serve(
-                        &listener, layers, &served, &stop, &plan, early_to, primed_tx,
+                        &listener, layers, &served, &stop, &plan, early_to, primed_tx, &stats,
                     );
                     if let Err(err) = served {
                         // A guest whose faults go unanswered stalls silently,
@@ -1018,6 +1028,7 @@ impl UffdBackend {
             socket_path,
             stop,
             served,
+            stats,
             early_to,
             primed,
             thread: Some(thread),
@@ -1060,6 +1071,11 @@ impl UffdBackend {
         self.stop.restored();
     }
 
+    /// What serving this VM's faults has cost so far.
+    pub fn stats(&self) -> Arc<FaultStats> {
+        Arc::clone(&self.stats)
+    }
+
     /// The pages a diff of this VM holds, at most: every page served so far.
     pub fn served_pages(&self) -> memfile::PageMap {
         self.served.lock().unwrap().clone()
@@ -1085,6 +1101,7 @@ impl Drop for UffdBackend {
 }
 
 /// Accepts Firecracker's connection, then serves faults until it exits.
+#[allow(clippy::too_many_arguments)]
 fn serve(
     listener: &UnixListener,
     layers: Vec<Layer>,
@@ -1093,6 +1110,7 @@ fn serve(
     plan: &MemoryPlan,
     early_to: Arc<Mutex<Option<PathBuf>>>,
     primed: tokio::sync::watch::Sender<bool>,
+    stats: &FaultStats,
 ) -> io::Result<()> {
     let stream = accept(listener, stop)?;
     let Some(stream) = stream else { return Ok(()) };
@@ -1160,6 +1178,7 @@ fn serve(
         blocks.as_ref(),
         &mut prefetch,
         &mut recorder,
+        stats,
     )?;
     if !recorder.is_early_closed {
         recorder.close_early(&prefetch);
@@ -1361,6 +1380,7 @@ fn handle_faults(
     blocks: Option<&Blocks>,
     prefetch: &mut Prefetch,
     recorder: &mut Recorder,
+    stats: &FaultStats,
 ) -> io::Result<()> {
     let fd = uffd.as_raw_fd();
     let is_done = AtomicBool::new(false);
@@ -1371,11 +1391,11 @@ fn handle_faults(
             std::thread::Builder::new()
                 .name("burrow-uffd-fill".into())
                 .spawn_scoped(scope, move || {
-                    blocks.fill_behind(fd, regions, layers, served, stop, is_done, queued)
+                    blocks.fill_behind(fd, regions, layers, served, stop, is_done, queued, stats)
                 })?;
         }
         let served = serve_faults(
-            fd, regions, layers, served, stop, blocks, prefetch, recorder, &behind,
+            fd, regions, layers, served, stop, blocks, prefetch, recorder, &behind, stats,
         );
         is_done.store(true, Ordering::Relaxed);
         drop(behind);
@@ -1394,6 +1414,7 @@ fn serve_faults(
     prefetch: &mut Prefetch,
     recorder: &mut Recorder,
     behind: &std::sync::mpsc::Sender<u64>,
+    stats: &FaultStats,
 ) -> io::Result<()> {
     let mut waiting = Waiting::default();
     let mut buf = [0u8; UFFD_MSG_SIZE];
@@ -1404,7 +1425,9 @@ fn serve_faults(
         if stop.is_restored() {
             recorder.restored();
             for start in waiting.blocks.drain(..) {
-                let _ = behind.send(start);
+                if behind.send(start).is_ok() {
+                    stats.queued();
+                }
             }
         }
         let now = Instant::now();
@@ -1426,6 +1449,7 @@ fn serve_faults(
         if !stop.wait(fd, timeout)? {
             if is_filling && !stop.is_set() {
                 prefetch.step(fd, regions, layers, blocks, &mut waiting, served, stop);
+                stats.set_prefetch_pending((prefetch.offsets.len() - prefetch.next) as u64);
             }
             continue;
         }
@@ -1459,13 +1483,15 @@ fn serve_faults(
                 let zeroes = blocks.map(|blocks| &blocks.zeroes);
                 let layer = memfile::resolve(layers, region.offset_of(page));
                 let size = region.page_size as u64;
-                fill(fd, region, page, size, layer, layers, zeroes, served)?;
+                fill(fd, region, page, size, layer, layers, zeroes, served, stats)?;
                 if blocks.is_some() && size == memfile::PAGE {
                     waiting.defer(region, page);
                 }
                 // Recorded by file offset, because the address a region lands
                 // at is a property of this restore, not of the snapshot.
-                recorder.fault(region.offset_of(page), began.elapsed());
+                let took = began.elapsed();
+                recorder.fault(region.offset_of(page), took);
+                stats.fault(size, took);
             }
             Event::Remove { start, end } => {
                 if let Some(region) = regions.iter().find(|r| r.is_in_region(start)) {
@@ -1525,8 +1551,16 @@ fn fill(
     layers: &[Layer],
     zeroes: Option<&Backing>,
     served: &Served,
+    stats: &FaultStats,
 ) -> io::Result<()> {
-    ensure(region, start, len, layer, layers)?;
+    if layer.is_some_and(|index| layers[index].source.is_some()) {
+        let began = Instant::now();
+        ensure(region, start, len, layer, layers)?;
+        let took = began.elapsed();
+        if took >= FETCH_WAIT {
+            stats.fetches.record(took);
+        }
+    }
     install(
         fd,
         region,
@@ -1707,6 +1741,7 @@ mod tests {
                     None,
                     &mut Prefetch::new(Vec::new()),
                     &mut Recorder::default(),
+                    &FaultStats::default(),
                 )
             })
         };
@@ -2022,6 +2057,7 @@ mod tests {
                             blocks,
                             &mut Prefetch::new(Vec::new()),
                             &mut recorder,
+                            &FaultStats::default(),
                         )
                         .map(|()| recorder.seen)
                     }
@@ -2261,6 +2297,7 @@ mod tests {
                     None,
                     &mut Prefetch::new(plan),
                     &mut Recorder::default(),
+                    &FaultStats::default(),
                 )
             });
             assert_eq!(guest.read(1000), 1001);

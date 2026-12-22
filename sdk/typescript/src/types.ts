@@ -1667,6 +1667,8 @@ export interface AuditQuery extends CallOptions {
  * `ip_attached` and `ip_detached` carry the address as their detail, and
  * `memory_discarded` why saved memory could not be restored. `resized` is a
  * running sandbox's vCPUs or memory changing, with the new shape.
+ * `slow_operation` is a create, boot, resume or exec start that took longer
+ * than its node's threshold, with where the time went as its detail.
  */
 export type EventKind =
   | "created"
@@ -1680,6 +1682,7 @@ export type EventKind =
   | "ip_detached"
   | "memory_discarded"
   | "resized"
+  | "slow_operation"
   | "unknown";
 
 /**

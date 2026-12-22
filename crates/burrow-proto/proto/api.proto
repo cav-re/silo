@@ -207,6 +207,11 @@ service Burrow {
   // A reading every interval until the caller ends the stream or the sandbox
   // is deleted.
   rpc WatchSandboxStats(WatchSandboxStatsRequest) returns (stream SandboxStats);
+  // Where a sandbox's latest create, boot, resume and exec start spent their
+  // time, the latest of each that took longer than the node's slow-operation
+  // threshold with the host and guest evidence gathered for it, and any still
+  // running. With `is_probed`, also the host and guest as they are now.
+  rpc GetOperationReport(GetOperationReportRequest) returns (GetOperationReportResponse);
 }
 
 // Exec, files and the display for one sandbox, served by the node that holds
@@ -2381,4 +2386,205 @@ message WatchSandboxStatsRequest {
   // Between readings: 0 and anything under 1 second is 1 second, and
   // anything over an hour is an hour.
   uint32 interval_ms = 2;
+}
+
+message GetOperationReportRequest {
+  string sandbox_id = 1;
+  // Also measure the host and ask the guest now, over about a second.
+  bool is_probed = 2;
+}
+
+message GetOperationReportResponse {
+  // The most recent operation of each kind, whatever it took. Kept in the
+  // node's memory only, so absent after the node restarts.
+  repeated OperationReport latest = 1;
+  // The most recent operation of each kind that took longer than the
+  // threshold. Kept with the sandbox, so it survives a node restart.
+  repeated OperationReport latest_slow = 2;
+  // With `is_probed`: the host over the probe, and what the guest reported.
+  HostEvidence probe_host = 3;
+  GuestEvidence probe_guest = 4;
+  // Operations still running on the sandbox, each as far as it has got.
+  repeated OperationReport in_progress = 5;
+}
+
+// Where one operation on a sandbox spent its time. Stage times are on the
+// node's clock, from the operation's start. Guest steps are what the guest
+// agent reported, placed on the node's clock.
+message OperationReport {
+  string sandbox_id = 1;
+  string node_id = 2;
+  // "create", "boot", "resume" or "exec".
+  string operation = 3;
+  int64 started_at_unix_ms = 4;
+  uint64 took_ms = 5;
+  // The node's slow-operation threshold when this ran.
+  uint64 threshold_ms = 6;
+  bool is_slow = 7;
+  // Empty when the operation succeeded; why it failed otherwise.
+  string error = 8;
+  repeated OperationStage stages = 9;
+  repeated OperationStage guest_steps = 10;
+  // The last step the guest reported reaching, and whether it finished.
+  string guest_last_step = 11;
+  bool is_guest_last_step_done = 12;
+  // Over the operation, from when its VM was running.
+  HostEvidence host = 13;
+  // Gathered from the guest once the operation was slow: after it ended
+  // when the guest answered, otherwise while it was still running.
+  GuestEvidence guest = 14;
+  string hypervisor = 15;
+  // Once the operation passed the threshold, a reading of the host each
+  // second until it ended.
+  repeated HostSample samples = 16;
+}
+
+// One second of a slow operation, as the host saw it. Counters are the change
+// since the reading before.
+message HostSample {
+  uint64 at_us = 1;
+  uint64 cpu_usage_usec = 2;
+  uint64 cpu_throttled_usec = 3;
+  uint64 cpu_throttled_periods = 4;
+  // Each vCPU thread's state, in vCPU order: R running or runnable, S
+  // sleeping, D in uninterruptible wait.
+  string vcpu_states = 5;
+  uint64 memory_faults = 6;
+  uint64 memory_serve_usec = 7;
+}
+
+message OperationStage {
+  string name = 1;
+  uint64 started_us = 2;
+  uint64 took_us = 3;
+  // What else is known: an attempt count, an error, a guest step's failure.
+  string detail = 4;
+}
+
+// What the node measured on its own side, over a window. Counters are the
+// change over the window.
+message HostEvidence {
+  uint64 window_ms = 1;
+  // From the VM's cgroup: `cpu.stat`.
+  uint64 cpu_usage_usec = 2;
+  uint64 cpu_periods = 3;
+  uint64 cpu_throttled_periods = 4;
+  uint64 cpu_throttled_usec = 5;
+  // The CPU cap in force at the end, in thousandths of a CPU; 0 is none.
+  uint64 cpu_cap_millis = 6;
+  // From the cgroup's pressure files: time some or all of its tasks were
+  // stalled.
+  uint64 cpu_pressure_some_usec = 7;
+  uint64 cpu_pressure_full_usec = 8;
+  uint64 memory_pressure_some_usec = 9;
+  uint64 memory_pressure_full_usec = 10;
+  uint64 io_pressure_some_usec = 11;
+  uint64 io_pressure_full_usec = 12;
+  // Each vCPU thread of the VMM.
+  repeated VcpuThread vcpus = 13;
+  // Guest memory served on demand from a snapshot, where it is.
+  MemoryServing memory = 14;
+  // The whole host: CPU time stolen from it by a hypervisor under it, how
+  // busy its CPUs were, its load and its CPU pressure.
+  double host_steal_percent = 15;
+  double host_busy_percent = 16;
+  double host_load1 = 17;
+  uint32 host_cpus = 18;
+  uint64 host_cpu_pressure_some_usec = 19;
+  // Whether the cgroup could be read; the cgroup figures are 0 when not.
+  bool is_cgroup_read = 20;
+}
+
+message VcpuThread {
+  uint32 index = 1;
+  // Time on a CPU, and time runnable but waiting for one.
+  uint64 run_usec = 2;
+  uint64 wait_usec = 3;
+  uint64 timeslices = 4;
+  // The thread's state as the window ended, as /proc names it: R, S, D.
+  string state = 5;
+}
+
+// The page-fault handler serving a restored guest's memory from its
+// snapshot. Counters are the change over the window, maxima over it.
+message MemoryServing {
+  uint64 faults = 1;
+  uint64 bytes = 2;
+  uint64 serve_usec = 3;
+  uint64 serve_max_usec = 4;
+  uint64 serve_p99_usec = 5;
+  // Faults that waited for a snapshot's memory to arrive from the object
+  // store, and how long they waited in all and at most.
+  uint64 fetch_waits = 6;
+  uint64 fetch_wait_usec = 7;
+  uint64 fetch_wait_max_usec = 8;
+  // The most huge-page blocks queued behind faults at once.
+  uint64 queue_max = 9;
+  // Pages of the restore's plan not yet in place as the window ended.
+  uint64 prefetch_pending_pages = 10;
+}
+
+// What the guest agent reported about itself. Diagnostic only: none of it
+// is billed, limited or exported as a metric.
+message GuestEvidence {
+  int64 collected_at_unix_ms = 1;
+  // Why there is nothing else here, when the guest could not be asked.
+  string error = 2;
+  // How late the agent's timer woke: a guest whose vCPUs are not getting a
+  // CPU, or are stalled inside the guest, wakes late.
+  uint32 timer_period_ms = 3;
+  uint64 timer_wakeups = 4;
+  uint64 timer_late_wakeups = 5;
+  uint64 timer_max_late_ms = 6;
+  uint64 timer_p99_late_ms = 7;
+  repeated GuestLateWakeup timer_recent_late = 8;
+  // Over a short sample.
+  uint32 sample_ms = 9;
+  double busy_percent = 10;
+  double steal_percent = 11;
+  repeated GuestCpu cpus = 12;
+  double load1 = 13;
+  double load5 = 14;
+  double load15 = 15;
+  GuestPressure cpu_pressure = 16;
+  GuestPressure memory_pressure = 17;
+  GuestPressure io_pressure = 18;
+  // Kernel log lines reporting stalls: RCU stalls, lockups, hung tasks and
+  // the OOM killer.
+  repeated GuestKernelLine kernel_stalls = 19;
+  repeated GuestProcess top = 20;
+  // What the guest's platform cannot report, and why.
+  repeated string unavailable = 21;
+}
+
+message GuestLateWakeup {
+  int64 at_unix_ms = 1;
+  uint64 late_ms = 2;
+}
+
+message GuestCpu {
+  uint32 cpu = 1;
+  double busy_percent = 2;
+  double steal_percent = 3;
+  double iowait_percent = 4;
+  uint64 steal_ms = 5;
+}
+
+message GuestPressure {
+  bool is_known = 1;
+  double some_avg10 = 2;
+  double full_avg10 = 3;
+  uint64 some_total_us = 4;
+  uint64 full_total_us = 5;
+}
+
+message GuestKernelLine {
+  double at_secs = 1;
+  string text = 2;
+}
+
+message GuestProcess {
+  uint32 pid = 1;
+  string name = 2;
+  double cpu_percent = 3;
 }

@@ -175,6 +175,7 @@ impl SandboxManager {
                         egress_throttled: record.egress_throttled,
                         ingress_throttled: record.ingress_throttled,
                         disk_throttled: record.disk_throttled,
+                        vm: Default::default(),
                     }
                 })
                 .collect(),

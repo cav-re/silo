@@ -1085,6 +1085,11 @@ impl Driver for MicroVm {
     fn process_mut(&mut self) -> Option<&mut VmmProcess> {
         Some(&mut self.process)
     }
+
+    #[cfg(target_os = "linux")]
+    fn fault_stats(&self) -> Option<std::sync::Arc<crate::probe::FaultStats>> {
+        self.memory.as_ref().map(UffdBackend::stats)
+    }
 }
 
 #[cfg(test)]

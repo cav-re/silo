@@ -15,6 +15,7 @@ use burrow_vmm::GuestAddr;
 use tokio_stream::StreamExt;
 use tonic::Status;
 
+use crate::opreport::{self, OpTrace};
 use crate::sandbox::{RunningSandbox, migrate_0_4};
 
 /// vsock port the agent listens on inside the guest.
@@ -246,6 +247,7 @@ pub fn handshake_full(
         },
         trim_interval_secs: TRIM_INTERVAL_SECS.load(std::sync::atomic::Ordering::Relaxed),
         is_display_attached: false,
+        handshake_id: 0,
     }
 }
 
@@ -272,6 +274,31 @@ pub(crate) fn stamped(request: &guestpb::HandshakeRequest) -> guestpb::Handshake
         host_time_unix_nanos: unix_nanos_now(),
         ..request.clone()
     }
+}
+
+/// Sends `request` as handshake `name` of `trace`, following the guest's
+/// progress through it while it runs.
+async fn handshake_traced(
+    agent: &mut GuestClient<Channel>,
+    request: &guestpb::HandshakeRequest,
+    trace: &OpTrace,
+    name: &str,
+) -> Result<tonic::Response<guestpb::HandshakeResponse>, tonic::Status> {
+    let request = guestpb::HandshakeRequest {
+        handshake_id: trace.handshake(),
+        ..stamped(request)
+    };
+    let _following = opreport::follow(trace, agent);
+    let started = std::time::Instant::now();
+    let answered = agent.handshake(request).await;
+    match &answered {
+        Ok(response) => {
+            trace.answered(&response.get_ref().steps);
+            trace.span(name, started, String::new());
+        }
+        Err(err) => trace.span(name, started, err.message().to_string()),
+    }
+    answered
 }
 
 /// The host clock as it goes out, and a step for the guest to take.
@@ -575,9 +602,17 @@ pub async fn handshake_upgrading(
     request: guestpb::HandshakeRequest,
     upgrade: Option<&GuestUpgrade>,
     timeout: std::time::Duration,
+    trace: &OpTrace,
 ) -> Result<(GuestClient<Channel>, guestpb::HandshakeResponse), tonic::Status> {
-    let (agent, response) =
-        handshake_upgrading_once(agent, guest.clone(), request.clone(), upgrade, timeout).await?;
+    let (agent, response) = handshake_upgrading_once(
+        agent,
+        guest.clone(),
+        request.clone(),
+        upgrade,
+        timeout,
+        trace,
+    )
+    .await?;
     if !response.is_restarting {
         return Ok((agent, response));
     }
@@ -586,8 +621,9 @@ pub async fn handshake_upgrading(
     let (agent, _) = connect_when_ready(guest.clone(), timeout)
         .await
         .map_err(|err| tonic::Status::internal(format!("the restarted guest: {err}")))?;
+    trace.span("restart for name", started, String::new());
     let (agent, response) =
-        handshake_upgrading_once(agent, guest, request, upgrade, timeout).await?;
+        handshake_upgrading_once(agent, guest, request, upgrade, timeout, trace).await?;
     tracing::info!(
         took_ms = started.elapsed().as_millis() as u64,
         "guest restarted to take its name"
@@ -623,9 +659,10 @@ async fn handshake_upgrading_once(
     request: guestpb::HandshakeRequest,
     upgrade: Option<&GuestUpgrade>,
     timeout: std::time::Duration,
+    trace: &OpTrace,
 ) -> Result<(GuestClient<Channel>, guestpb::HandshakeResponse), tonic::Status> {
     let Some(upgrade) = upgrade else {
-        let response = match agent.handshake(stamped(&request)).await {
+        let response = match handshake_traced(&mut agent, &request, trace, "handshake rpc").await {
             Ok(response) => response.into_inner(),
             Err(err) => migrate_0_4::handshake(&mut agent, &request, err, None).await?,
         };
@@ -635,15 +672,17 @@ async fn handshake_upgrading_once(
         agent_digest: digest.to_string(),
         ..request.clone()
     };
-    let (response, is_0_4) = match agent.handshake(stamped(&expecting(&upgrade.digest))).await {
-        Ok(response) => (response.into_inner(), false),
-        Err(err) => {
-            let request = expecting(&upgrade.digest);
-            let shipped = Some(upgrade.digest.as_str());
-            let response = migrate_0_4::handshake(&mut agent, &request, err, shipped).await?;
-            (response, true)
-        }
-    };
+    let first = expecting(&upgrade.digest);
+    let (response, is_0_4) =
+        match handshake_traced(&mut agent, &first, trace, "handshake rpc").await {
+            Ok(response) => (response.into_inner(), false),
+            Err(err) => {
+                let request = expecting(&upgrade.digest);
+                let shipped = Some(upgrade.digest.as_str());
+                let response = migrate_0_4::handshake(&mut agent, &request, err, shipped).await?;
+                (response, true)
+            }
+        };
     if response.agent_digest == upgrade.digest || response.is_restarting {
         return Ok((agent, response));
     }
@@ -661,10 +700,14 @@ async fn handshake_upgrading_once(
         if !response.is_systemd_held {
             return Ok((agent, response));
         }
-        let response = agent
-            .handshake(stamped(&expecting(&response.agent_digest)))
-            .await?
-            .into_inner();
+        let response = handshake_traced(
+            &mut agent,
+            &expecting(&response.agent_digest),
+            trace,
+            "handshake rpc (starting systemd)",
+        )
+        .await?
+        .into_inner();
         Ok((agent, response))
     };
     if digest == response.agent_digest {
@@ -685,7 +728,9 @@ async fn handshake_upgrading_once(
     // A guest with a command running cannot be upgraded until it is idle,
     // because the command's pipes live in the agent's process; that guest is
     // upgraded on its next handshake. Any other refusal is an error.
-    let restarting = match agent.upgrade(tokio_stream::iter(chunks)).await {
+    let upgraded = agent.upgrade(tokio_stream::iter(chunks)).await;
+    trace.span("agent upgrade", started, String::new());
+    let restarting = match upgraded {
         Ok(resp) => resp.into_inner().is_restarting,
         Err(err) if err.code() == tonic::Code::FailedPrecondition => {
             tracing::warn!(%err, "guest agent busy; upgrading it on its next handshake");
@@ -735,12 +780,17 @@ async fn handshake_upgrading_once(
         };
         match attempt {
             Ok((mut agent, running)) if running == digest => {
+                trace.span("upgraded agent reconnect", answered, String::new());
                 // Outside the attempt's bound: the handshake mounts volumes
                 // and waits for systemd, either of which can take longer.
-                let response = agent
-                    .handshake(stamped(&expecting(&digest)))
-                    .await?
-                    .into_inner();
+                let response = handshake_traced(
+                    &mut agent,
+                    &expecting(&digest),
+                    trace,
+                    "handshake rpc (upgraded)",
+                )
+                .await?
+                .into_inner();
                 tracing::info!(
                     version = response.agent_version,
                     took_ms = started.elapsed().as_millis() as u64,

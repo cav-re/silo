@@ -347,6 +347,7 @@ const EVENT_KINDS: readonly EventKind[] = [
   "ip_detached",
   "memory_discarded",
   "resized",
+  "slow_operation",
 ];
 
 const USAGE_STATES: readonly UsageState[] = ["running", "suspended", "stopped"];

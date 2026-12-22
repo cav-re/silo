@@ -1078,6 +1078,7 @@ pub(crate) async fn manager() -> SandboxManager {
             extra_boot_args: String::new(),
             is_console_verbose: false,
             min_agent_timeout: std::time::Duration::from_millis(1),
+            slow_operation_threshold: crate::opreport::DEFAULT_THRESHOLD,
             command_log_rotation: Default::default(),
             cgroup_root: None,
             is_resource_limits_required: false,
@@ -3173,6 +3174,7 @@ async fn a_sandbox_whose_agent_never_came_up_is_stopped_and_deletable() {
         None,
         std::time::Duration::from_millis(1),
         None,
+        crate::opreport::OpTrace::off(),
     );
     for _ in 0..200 {
         if !sandbox.is_running() {
@@ -3233,6 +3235,7 @@ async fn a_handshake_ends_at_a_guest_kernel_crash() {
         None,
         std::time::Duration::from_secs(60),
         None,
+        crate::opreport::OpTrace::off(),
     );
     let mut verdict = sandbox.handshake.subscribe();
     let failed = tokio::time::timeout(
@@ -3379,6 +3382,7 @@ async fn a_failed_handshake_without_a_vm_keeps_the_warm_snapshot() {
                 max_vcpus: 0,
             },
         }),
+        crate::opreport::OpTrace::off(),
     );
     for _ in 0..200 {
         if !sandbox.is_running() {

@@ -15,6 +15,7 @@ use burrow_proto::node::v1 as nodepb;
 use burrow_proto::node::v1::node_service_server::NodeService;
 use burrow_proxy::policy as proxypolicy;
 
+use crate::opreport::Operation;
 use crate::sandbox::{BootKernel, RunningSandbox, SandboxManager};
 
 pub struct NodeApi {
@@ -314,7 +315,19 @@ impl NodeApi {
         // Checked here rather than in the guest: the agent is inside the
         // boundary this policy draws, so it cannot be the thing that holds it.
         check_exec(&sandbox.policy())?;
-        let mut agent = sandbox.agent().await?;
+        let trace = self.sandboxes.trace(Operation::Exec, &sandbox);
+        if let Some(probe) = sandbox.probe() {
+            trace.attach_if_slow(probe);
+        }
+        let mut agent = match sandbox.agent().await {
+            Ok(agent) => agent,
+            Err(err) => {
+                self.sandboxes
+                    .finish_trace(&sandbox, &trace, Some(err.message()));
+                return Err(err);
+            }
+        };
+        trace.mark("agent");
         sandbox.ensure_feed();
 
         // A sandbox from an OCI image should behave like that image: its `PATH`
@@ -375,8 +388,24 @@ impl NodeApi {
             }
         };
 
-        let responses = agent.exec(outbound).await?.into_inner();
-        let mapped = responses.map(|res| res.map(translate_exec_output));
+        let responses = match agent.exec(outbound).await {
+            Ok(responses) => responses.into_inner(),
+            Err(err) => {
+                self.sandboxes
+                    .finish_trace(&sandbox, &trace, Some(err.message()));
+                return Err(err);
+            }
+        };
+        // The command's id comes first, once the guest has started it.
+        let (manager, mut started) = (self.sandboxes.clone(), Some((sandbox, trace)));
+        let mapped = responses.map(move |res| {
+            if let Some((sandbox, trace)) = started.take() {
+                trace.mark("start");
+                let error = res.as_ref().err().map(tonic::Status::message);
+                manager.finish_trace(&sandbox, &trace, error);
+            }
+            res.map(translate_exec_output)
+        });
         Ok(Box::pin(mapped))
     }
 
@@ -1422,6 +1451,18 @@ impl NodeService for NodeApi {
         let watch = self.sandboxes.watch_stats(&req.sandbox_id)?;
         let every = crate::sandbox::stats::interval(req.interval_ms);
         Ok(Response::new(Box::pin(watch.stream(every))))
+    }
+
+    async fn get_operation_report(
+        &self,
+        req: Request<api::GetOperationReportRequest>,
+    ) -> Result<Response<api::GetOperationReportResponse>, Status> {
+        let req = req.into_inner();
+        Ok(Response::new(
+            self.sandboxes
+                .operation_report(&req.sandbox_id, req.is_probed)
+                .await?,
+        ))
     }
 
     /// Replaces a sandbox's tags.

@@ -39,6 +39,7 @@ mod secrets;
 mod settings;
 pub mod stats;
 pub(crate) mod storage;
+mod timing;
 mod warm;
 pub(crate) use install::WindowsInstall;
 use net::{Ruled, Rules};
@@ -282,6 +283,8 @@ pub struct NodeConfig {
     /// `--agent-timeout`: raises every guest's agent timeout to at least this.
     /// Read through [`Self::agent_timeout`].
     pub min_agent_timeout: std::time::Duration,
+    /// `--slow-operation-secs`: past it, an operation is reported as slow.
+    pub slow_operation_threshold: std::time::Duration,
     /// How a command's log rotates when its exec does not say.
     pub command_log_rotation: burrow_common::cmdlog::Rotation,
     /// cgroup2 mount point; `None` disables resource limits entirely.
@@ -1592,6 +1595,7 @@ impl Drop for Provisioning<'_> {
 /// handshook, whose filesystem it grows to fill before the sandbox is ready.
 /// `dialing` is a connect to the guest already started, which is used rather
 /// than dialling again.
+#[allow(clippy::too_many_arguments)]
 fn spawn_handshake(
     manager: &SandboxManager,
     sandbox: &Arc<RunningSandbox>,
@@ -1600,6 +1604,7 @@ fn spawn_handshake(
     dialing: Option<guestconn::Dialing>,
     timeout: std::time::Duration,
     warm: Option<WarmOrigin>,
+    trace: crate::opreport::OpTrace,
 ) {
     let id = sandbox.id.clone();
     let guest = GuestAddr::in_workdir(&sandbox.workdir);
@@ -1639,19 +1644,28 @@ fn spawn_handshake(
                     .add("vsock", accepted_at.duration_since(began));
             }
             phases.lock().unwrap().mark("dial");
+            trace.span("vsock connect", began, String::new());
             *reached.lock().unwrap() = Reached::Accepted;
             *step.lock().unwrap() = "waiting for the agent to answer the handshake";
-            let (mut agent, response) =
-                guestconn::handshake_upgrading(agent, guest, request, upgrade.as_ref(), timeout)
-                    .await?;
+            let (mut agent, response) = guestconn::handshake_upgrading(
+                agent,
+                guest,
+                request,
+                upgrade.as_ref(),
+                timeout,
+                &trace,
+            )
+            .await?;
             *reached.lock().unwrap() = Reached::Answered;
             phases.lock().unwrap().mark("handshake");
             *guest_timing.lock().unwrap() = response.timing;
             let features = response.features;
             if let Some(size_bytes) = grow_to {
                 *step.lock().unwrap() = "waiting for the guest to grow its filesystem";
+                let growing = std::time::Instant::now();
                 grow_root_disk(&mut agent, &id, size_bytes).await?;
                 phases.lock().unwrap().mark("grow");
+                trace.span("grow", growing, String::new());
             }
             Ok::<_, anyhow::Error>((agent, features))
         });
@@ -1678,7 +1692,12 @@ fn spawn_handshake(
             (Err(err), Some(origin)) => match weak.upgrade() {
                 Some(sandbox) => match manager.boot_cold_after_warm(&sandbox, origin, &err).await {
                     ColdFallback::NotTried => Err(err),
-                    ColdFallback::Booted => return,
+                    ColdFallback::Booted => {
+                        let fell_back =
+                            format!("its restored guest never came up ({err:#}); booted cold");
+                        manager.finish_trace(&sandbox, &trace, Some(&fell_back));
+                        return;
+                    }
                     ColdFallback::Failed(reason) => Err(anyhow::anyhow!(reason)),
                 },
                 None => Err(err),
@@ -1690,6 +1709,13 @@ fn spawn_handshake(
             Err(err) => (Handshake::Failed(error_chain(&*err)), None),
         };
         let sandbox = weak.upgrade();
+        if let Some(sandbox) = &sandbox {
+            let error = match &state {
+                Handshake::Failed(err) => Some(err.as_str()),
+                _ => None,
+            };
+            manager.finish_trace(sandbox, &trace, error);
+        }
         // The channel this was made on is the one the first exec would
         // otherwise have to dial for itself, so it is in place before anything
         // waiting on the verdict wakes and looks for one.
@@ -2327,6 +2353,9 @@ pub struct SandboxManager {
     warm_wanted: Arc<std::sync::Mutex<Option<std::collections::HashSet<String>>>>,
     /// Taps, addresses, the ruleset and the proxy's view of it; see [`net`].
     net: Arc<net::Net>,
+    /// Each sandbox's operation under way, its latest and its latest slow
+    /// one; see [`crate::opreport`].
+    reports: Arc<crate::opreport::Reports>,
 }
 
 /// A sandbox recovery found on disk and could not bring back: its record,
@@ -2623,6 +2652,7 @@ impl SandboxManager {
             releasing: Default::default(),
             held: Default::default(),
             warm_wanted: Default::default(),
+            reports: Default::default(),
         }
     }
 
@@ -3218,15 +3248,24 @@ impl SandboxManager {
             // `try_lock`, because a suspend or a restore holds this slot for as
             // long as it takes to write a memory image. A sample skipped is
             // taken on the next tick; one that waited would stall the reaper.
-            if let Ok(slot) = sandbox.vm.try_lock()
-                && let Some(vm) = slot.as_ref()
-            {
-                sandbox.absorb_cpu(vm);
-                let _ = tokio::time::timeout(
-                    THROTTLED_TIMEOUT,
-                    sandbox.absorb_throttled(vm, self.net.usernets.throttled(sandbox.id())),
-                )
-                .await;
+            if let Ok(slot) = sandbox.vm.try_lock() {
+                // Its vCPU threads are left for a slow operation to read.
+                let counters = slot.as_ref().map(|vm| {
+                    let probe = burrow_vmm::probe::Probe {
+                        pid: None,
+                        ..vm.probe()
+                    };
+                    crate::metrics::VmCounters::of(&probe.sample())
+                });
+                self.metrics.record_vm(sandbox.id(), counters);
+                if let Some(vm) = slot.as_ref() {
+                    sandbox.absorb_cpu(vm);
+                    let _ = tokio::time::timeout(
+                        THROTTLED_TIMEOUT,
+                        sandbox.absorb_throttled(vm, self.net.usernets.throttled(sandbox.id())),
+                    )
+                    .await;
+                }
             }
             sandbox.ensure_feed();
         }))
@@ -3999,6 +4038,7 @@ impl SandboxManager {
         self.net.ports.lock().await.remove(id);
         self.shares.stop(id).await;
         if held.is_recorded {
+            self.reports.forget(id);
             if let Err(err) = self.store.delete_sandbox(id).await {
                 tracing::error!(sandbox = id, %err, "failed to remove sandbox from store");
             }

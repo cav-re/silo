@@ -1445,6 +1445,7 @@ impl SandboxManager {
             dialing,
             self.config.agent_timeout(guest_os),
             None,
+            crate::opreport::OpTrace::off(),
         );
         // A VMM that copies memory in at restore is done with the file, and
         // one fetched from the object store is sealed from now on.

@@ -61,6 +61,12 @@ pub(crate) trait Driver: Send + Sync {
         None
     }
 
+    /// What serving the guest's memory on demand has cost, for a VM whose
+    /// memory is served that way.
+    fn fault_stats(&self) -> Option<std::sync::Arc<crate::probe::FaultStats>> {
+        None
+    }
+
     fn phases(&self) -> Phases {
         Phases::default()
     }

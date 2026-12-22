@@ -13,6 +13,7 @@ use burrow_proto::common::v1 as common;
 use burrow_vmm::{Hypervisor, HypervisorExt, Vm};
 
 use crate::guestconn;
+use crate::opreport::{OpTrace, Operation};
 use crate::rootdisk::IMAGE as TEMPLATE_ROOTFS;
 
 use super::{
@@ -187,6 +188,7 @@ impl SandboxManager {
     ) -> Result<common::Sandbox, Status> {
         let began = std::time::Instant::now();
         let mut phases = burrow_vmm::Phases::start();
+        let trace = OpTrace::start(Operation::Create, &id, self.config.slow_operation_threshold);
         // Claimed before provisioning, not merely checked: provisioning takes
         // seconds, so two creates of the same id (an orchestrator retry, say)
         // would otherwise both get past the check and then share one lease,
@@ -237,12 +239,17 @@ impl SandboxManager {
                 node_id,
                 lessee,
                 &mut phases,
+                &trace,
             )
             .await;
         let (sandbox, disk, from_warm) = match provisioned {
             Ok(provisioned) => provisioned,
             Err(err) => {
                 self.creating.lock().await.remove(&id);
+                self.reports.end(&trace);
+                if let Some(report) = trace.finish(Some(err.message())) {
+                    crate::opreport::record_metrics(&report);
+                }
                 return Err(err);
             }
         };
@@ -288,6 +295,12 @@ impl SandboxManager {
             %phases,
             "create timing"
         );
+        trace.import(&phases);
+        // A create whose guest is still handshaking is reported once the
+        // handshake settles, by the task waiting on it.
+        if *sandbox.handshake.borrow() != Handshake::Pending {
+            self.finish_trace(&sandbox, &trace, None);
+        }
         Ok(record)
     }
 
@@ -301,6 +314,7 @@ impl SandboxManager {
         node_id: String,
         lessee: &str,
         phases: &mut burrow_vmm::Phases,
+        trace: &OpTrace,
     ) -> Result<(Arc<RunningSandbox>, Admitted, bool), Status> {
         let began = std::time::Instant::now();
         // The last place it can be checked before it is joined onto the
@@ -357,6 +371,9 @@ impl SandboxManager {
         }
         let layout = hypervisor.layout();
         let workdir = self.config.sandbox_dir(&id, hypervisor);
+        trace.set_hypervisor(&hypervisor.to_string());
+        self.reports.begin(trace);
+        crate::opreport::watch(trace, Some(burrow_vmm::GuestAddr::in_workdir(&workdir)));
         let mut resources = policy.resources.clone().unwrap_or_default();
         crate::macnode::default_shape(guest_os, &machine_dir, &mut resources)?;
         require_min_machine(&template, guest_os, crate::warm::Shape::wanted(&resources))?;
@@ -935,6 +952,7 @@ impl SandboxManager {
         // A warm create waits for its guest only when limits go on once the
         // guest has grown its filesystem.
         let is_awaited = !from_warm || !deferred_disk_io.is_unlimited();
+        trace.attach(guard.vm().probe());
         phases.mark("vmm");
         phases.append(&guard.vm().phases());
         // Dialled as soon as there is a guest to dial, so the wait for it to
@@ -1073,6 +1091,7 @@ impl SandboxManager {
                 request.clone(),
                 self.config.upgrade_for(guest_os.os()),
                 self.config.agent_timeout(guest_os),
+                trace,
             )
             .await
             {
@@ -1234,6 +1253,7 @@ impl SandboxManager {
                 dialing,
                 self.config.agent_timeout(guest_os),
                 warm_origin,
+                trace.clone(),
             );
         }
         phases.mark("record");

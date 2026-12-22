@@ -862,7 +862,9 @@ class LifecycleEvent:
     # "snapshot_created", "recovered" for each sandbox a node found on
     # restart, "ip_attached" and "ip_detached" with the address as detail,
     # "memory_discarded" with why saved memory could not be restored, or
-    # "resized" when a running sandbox's vCPUs or memory change.
+    # "resized" when a running sandbox's vCPUs or memory change, or
+    # "slow_operation" with where a slow create, boot, resume or exec start
+    # spent its time.
     kind: str
     state: str
     # How a VM started ("boot", "restore", "resume") or stopped ("suspended",

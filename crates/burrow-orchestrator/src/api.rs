@@ -4891,6 +4891,17 @@ impl Burrow for ApiService {
         Ok(Response::new(Box::pin(stream)))
     }
 
+    async fn get_operation_report(
+        &self,
+        req: Request<api::GetOperationReportRequest>,
+    ) -> Result<Response<api::GetOperationReportResponse>, Status> {
+        let mut req = req.into_inner();
+        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        let mut client = self.node_for(&req.sandbox_id).await?;
+        let report = client.get_operation_report(req).await?;
+        Ok(Response::new(report.into_inner()))
+    }
+
     /// Replays the fleet log after a position, then follows it. Subscribed
     /// before the replay so nothing between the two is missed, and live
     /// events at or below the last replayed position are dropped so nothing

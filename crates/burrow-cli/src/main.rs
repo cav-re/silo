@@ -10,6 +10,7 @@ use burrow_proto::common::v1 as common;
 
 mod display;
 mod term;
+mod timing;
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -432,6 +433,15 @@ enum Command {
         /// Emit the record as JSON instead of the readable field list.
         #[arg(long = "json")]
         is_json_requested: bool,
+        /// Show where the sandbox's latest create, boot, resume and exec
+        /// start spent their time instead, with the latest slow one of each
+        /// and the host and guest evidence its node gathered for it.
+        #[arg(long = "operations")]
+        is_operations_requested: bool,
+        /// With --operations, also measure the host and ask the guest now, over
+        /// about a second.
+        #[arg(long = "probe", requires = "is_operations_requested")]
+        is_probed: bool,
     },
     /// Show sandboxes' live usage, as `docker stats` does: CPU, host
     /// resident memory against the VM's memory, and network and disk rates.
@@ -3328,6 +3338,25 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Command::Inspect {
             id,
             is_json_requested: json,
+            is_operations_requested: true,
+            is_probed,
+        } => {
+            let response = client
+                .get_operation_report(api::GetOperationReportRequest {
+                    sandbox_id: id,
+                    is_probed,
+                })
+                .await?
+                .into_inner();
+            match json {
+                true => println!("{}", timing::json(&response)),
+                false => print!("{}", timing::text(&response)),
+            }
+        }
+        Command::Inspect {
+            id,
+            is_json_requested: json,
+            ..
         } => {
             let sandbox = client
                 .get_sandbox(api::SandboxRef { sandbox_id: id })
@@ -9465,6 +9494,26 @@ mod tests {
 
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn every_flag_is_named_once() {
+        Args::command().debug_assert();
+    }
+
+    #[test]
+    fn operations_are_inspected_with_a_probe_only_when_asked() {
+        let args = Args::try_parse_from(["burrow", "inspect", "sbx_1", "--operations", "--probe"])
+            .unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Inspect {
+                is_operations_requested: true,
+                is_probed: true,
+                ..
+            }
+        ));
+        assert!(Args::try_parse_from(["burrow", "inspect", "sbx_1", "--probe"]).is_err());
+    }
 
     #[test]
     fn the_warm_column_names_builds_not_ready_yet() {

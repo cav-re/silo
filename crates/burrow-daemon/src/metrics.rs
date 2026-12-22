@@ -33,6 +33,38 @@ pub struct Reading {
     /// Over the time since the last publish; filled in by
     /// [`SandboxMetrics::publish`].
     pub cpu_percent: f64,
+    /// The running VM's cgroup and page-fault handler, since it started;
+    /// filled in by [`SandboxMetrics::publish`] from [`SandboxMetrics::record_vm`].
+    pub vm: VmCounters,
+}
+
+/// What the host counts of one running VM, from its start: a resumed
+/// sandbox's VM is a new one and counts from zero again.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VmCounters {
+    pub cpu_throttled_usec: u64,
+    pub cpu_throttled_periods: u64,
+    pub cpu_pressure_some_usec: u64,
+    pub memory_pressure_some_usec: u64,
+    pub io_pressure_some_usec: u64,
+    pub memory_faults: u64,
+    pub memory_fault_usec: u64,
+}
+
+impl VmCounters {
+    pub fn of(sample: &burrow_vmm::probe::Sample) -> Self {
+        let cgroup = sample.cgroup.unwrap_or_default();
+        let faults = sample.faults.unwrap_or_default();
+        Self {
+            cpu_throttled_usec: cgroup.throttled_usec,
+            cpu_throttled_periods: cgroup.nr_throttled,
+            cpu_pressure_some_usec: cgroup.cpu.some_usec,
+            memory_pressure_some_usec: cgroup.memory.some_usec,
+            io_pressure_some_usec: cgroup.io.some_usec,
+            memory_faults: faults.served.count,
+            memory_fault_usec: faults.served.total_us,
+        }
+    }
 }
 
 impl Reading {
@@ -109,6 +141,8 @@ pub struct SandboxMetrics {
     readings: Arc<Mutex<Vec<Reading>>>,
     /// Each sandbox's CPU total at the last publish, and when.
     cpu_marks: Arc<Mutex<HashMap<String, (u64, std::time::Instant)>>>,
+    /// Each running VM's counters as the reaper last read them.
+    vms: Arc<Mutex<HashMap<String, VmCounters>>>,
     /// The node's CPU ledger at the last reaper tick: (committed, sleeping) millis.
     cpu_ledger: Arc<Mutex<(u64, u64)>>,
     /// Unix seconds the current drain began, or 0 when the node is not draining.
@@ -139,8 +173,25 @@ impl SandboxMetrics {
         }
     }
 
+    /// Records what the host counts of sandbox `id`'s running VM, or that it
+    /// has none.
+    pub fn record_vm(&self, id: &str, counters: Option<VmCounters>) {
+        let mut vms = self.vms.lock().unwrap();
+        match counters {
+            Some(counters) => vms.insert(id.to_string(), counters),
+            None => vms.remove(id),
+        };
+    }
+
     pub fn publish(&self, mut readings: Vec<Reading>) {
         let now = std::time::Instant::now();
+        {
+            let mut vms = self.vms.lock().unwrap();
+            vms.retain(|id, _| readings.iter().any(|reading| &reading.sandbox_id == id));
+            for reading in &mut readings {
+                reading.vm = vms.get(&reading.sandbox_id).copied().unwrap_or_default();
+            }
+        }
         let mut marks = self.cpu_marks.lock().unwrap();
         for reading in &mut readings {
             if let Some((usec, at)) = marks.get(&reading.sandbox_id) {
@@ -205,6 +256,55 @@ impl SandboxMetrics {
             .u64_observable_counter("burrow.sandbox.disk_throttled")
             .with_description("Times the sandbox's disk limit held back its drives' requests")
             .with_callback(observe(|r| r.disk_throttled))
+            .build();
+        meter
+            .u64_observable_counter("burrow.sandbox.cpu_throttled_usec")
+            .with_description(
+                "Time the sandbox's VM was held back by its CPU cap, since the VM started",
+            )
+            .with_callback(observe(|r| r.vm.cpu_throttled_usec))
+            .build();
+        meter
+            .u64_observable_counter("burrow.sandbox.cpu_throttled_periods")
+            .with_description(
+                "Scheduling periods in which the sandbox's VM used up its CPU cap, since the VM started",
+            )
+            .with_callback(observe(|r| r.vm.cpu_throttled_periods))
+            .build();
+        meter
+            .u64_observable_counter("burrow.sandbox.cpu_pressure_usec")
+            .with_description(
+                "Time some of the sandbox's VM threads were waiting for a CPU, since the VM started",
+            )
+            .with_callback(observe(|r| r.vm.cpu_pressure_some_usec))
+            .build();
+        meter
+            .u64_observable_counter("burrow.sandbox.memory_pressure_usec")
+            .with_description(
+                "Time some of the sandbox's VM threads were stalled on host memory, since the VM started",
+            )
+            .with_callback(observe(|r| r.vm.memory_pressure_some_usec))
+            .build();
+        meter
+            .u64_observable_counter("burrow.sandbox.io_pressure_usec")
+            .with_description(
+                "Time some of the sandbox's VM threads were stalled on host I/O, since the VM started",
+            )
+            .with_callback(observe(|r| r.vm.io_pressure_some_usec))
+            .build();
+        meter
+            .u64_observable_counter("burrow.sandbox.memory_faults")
+            .with_description(
+                "Guest memory faults served from a snapshot on demand, since the VM was restored",
+            )
+            .with_callback(observe(|r| r.vm.memory_faults))
+            .build();
+        meter
+            .u64_observable_counter("burrow.sandbox.memory_fault_usec")
+            .with_description(
+                "Time spent serving guest memory faults from a snapshot, since the VM was restored",
+            )
+            .with_callback(observe(|r| r.vm.memory_fault_usec))
             .build();
         meter
             .u64_observable_gauge("burrow.sandbox.mem_mib")
@@ -366,6 +466,30 @@ mod tests {
                 .drain_started
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
+        );
+    }
+
+    #[test]
+    fn a_vms_counters_ride_its_reading_until_it_has_none() {
+        let metrics = SandboxMetrics::default();
+        let reading = |id: &str| Reading {
+            sandbox_id: id.into(),
+            ..Default::default()
+        };
+        let counters = VmCounters {
+            cpu_throttled_usec: 5,
+            ..Default::default()
+        };
+        metrics.record_vm("sbx_1", Some(counters));
+        metrics.record_vm("sbx_2", Some(counters));
+        metrics.publish(vec![reading("sbx_1")]);
+        assert_eq!(metrics.readings.lock().unwrap()[0].vm, counters);
+        assert!(!metrics.vms.lock().unwrap().contains_key("sbx_2"));
+        metrics.record_vm("sbx_1", None);
+        metrics.publish(vec![reading("sbx_1")]);
+        assert_eq!(
+            metrics.readings.lock().unwrap()[0].vm,
+            VmCounters::default()
         );
     }
 

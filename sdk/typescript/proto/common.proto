@@ -1297,6 +1297,10 @@ enum EventKind {
   // A running sandbox's vCPUs or memory changed; the event carries the new
   // shape, which the usage ledger bills from here on.
   EVENT_KIND_RESIZED = 11;
+  // A create, boot, resume or exec start took longer than the node's
+  // slow-operation threshold; the detail summarises where the time went, and
+  // GetOperationReport has the whole report.
+  EVENT_KIND_SLOW_OPERATION = 12;
 }
 
 // One thing that happened to a sandbox, as the node that did it recorded it.

@@ -24,6 +24,7 @@ mod error;
 mod guest;
 mod http;
 pub mod jail;
+pub mod probe;
 mod process;
 mod snapfile;
 mod spec;
@@ -97,8 +98,17 @@ pub const ACPI_MEMORY_SLOTS: usize = 8;
 /// Where a VM start spent its time, phase by phase, in the order they ran.
 #[derive(Debug, Clone, Default)]
 pub struct Phases {
-    marks: Vec<(&'static str, Duration)>,
+    marks: Vec<Phase>,
     last: Option<std::time::Instant>,
+}
+
+/// One phase: what it took, and whether it ran inside or beside the phases
+/// marked one after another rather than as one of them.
+#[derive(Debug, Clone, Copy)]
+pub struct Phase {
+    pub name: &'static str,
+    pub took: Duration,
+    pub is_nested: bool,
 }
 
 impl Phases {
@@ -118,24 +128,46 @@ impl Phases {
     pub fn mark(&mut self, name: &'static str) {
         let now = std::time::Instant::now();
         let since = self.last.replace(now).unwrap_or(now);
-        self.marks.push((name, now - since));
+        self.marks.push(Phase {
+            name,
+            took: now - since,
+            is_nested: false,
+        });
     }
 
     /// Records a phase that ran alongside the others, without moving the mark.
     pub fn add(&mut self, name: &'static str, took: Duration) {
-        self.marks.push((name, took));
+        self.marks.push(Phase {
+            name,
+            took,
+            is_nested: true,
+        });
     }
 
+    /// Records `other`'s phases as having run inside the last one marked.
     pub fn append(&mut self, other: &Phases) {
-        self.marks.extend_from_slice(&other.marks);
+        self.marks.extend(other.marks.iter().map(|phase| Phase {
+            is_nested: true,
+            ..*phase
+        }));
+    }
+
+    /// Each phase, in the order recorded.
+    pub fn marks(&self) -> &[Phase] {
+        &self.marks
     }
 }
 
 impl std::fmt::Display for Phases {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (index, (name, took)) in self.marks.iter().enumerate() {
+        for (index, phase) in self.marks.iter().enumerate() {
             let sep = if index == 0 { "" } else { " " };
-            write!(f, "{sep}{name}={:.1}", took.as_secs_f64() * 1000.0)?;
+            write!(
+                f,
+                "{sep}{}={:.1}",
+                phase.name,
+                phase.took.as_secs_f64() * 1000.0
+            )?;
         }
         Ok(())
     }
@@ -332,6 +364,20 @@ impl Vm {
     /// cgroup, or for a vz machine whose process could not be found.
     pub fn cpu_usage_usec(&self) -> Option<u64> {
         self.0.cpu_usage_usec()
+    }
+
+    /// Where the host reads this VM's CPU, pressure, vCPU threads and memory
+    /// serving from, apart from the VM.
+    pub fn probe(&self) -> probe::Probe {
+        probe::Probe {
+            cgroup: self
+                .0
+                .process()
+                .and_then(|process| process.cgroup())
+                .map(|cgroup| cgroup.path().to_path_buf()),
+            pid: self.pid(),
+            faults: self.0.fault_stats(),
+        }
     }
 
     /// How the VMM process ended, once it has.

@@ -462,6 +462,11 @@ class BurrowStub:
                 request_serializer=api__pb2.WatchSandboxStatsRequest.SerializeToString,
                 response_deserializer=api__pb2.SandboxStats.FromString,
                 _registered_method=True)
+        self.GetOperationReport = channel.unary_unary(
+                '/burrow.api.v1.Burrow/GetOperationReport',
+                request_serializer=api__pb2.GetOperationReportRequest.SerializeToString,
+                response_deserializer=api__pb2.GetOperationReportResponse.FromString,
+                _registered_method=True)
 
 
 class BurrowServicer:
@@ -1079,6 +1084,16 @@ class BurrowServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetOperationReport(self, request, context):
+        """Where a sandbox's latest create, boot, resume and exec start spent their
+        time, the latest of each that took longer than the node's slow-operation
+        threshold with the host and guest evidence gathered for it, and any still
+        running. With `is_probed`, also the host and guest as they are now.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_BurrowServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -1506,6 +1521,11 @@ def add_BurrowServicer_to_server(servicer, server):
                     servicer.WatchSandboxStats,
                     request_deserializer=api__pb2.WatchSandboxStatsRequest.FromString,
                     response_serializer=api__pb2.SandboxStats.SerializeToString,
+            ),
+            'GetOperationReport': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetOperationReport,
+                    request_deserializer=api__pb2.GetOperationReportRequest.FromString,
+                    response_serializer=api__pb2.GetOperationReportResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -3805,6 +3825,33 @@ class Burrow:
             '/burrow.api.v1.Burrow/WatchSandboxStats',
             api__pb2.WatchSandboxStatsRequest.SerializeToString,
             api__pb2.SandboxStats.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetOperationReport(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/GetOperationReport',
+            api__pb2.GetOperationReportRequest.SerializeToString,
+            api__pb2.GetOperationReportResponse.FromString,
             options,
             channel_credentials,
             insecure,
