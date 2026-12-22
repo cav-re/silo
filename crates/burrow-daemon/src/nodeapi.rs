@@ -1102,7 +1102,7 @@ impl NodeService for NodeApi {
         Ok(Response::new(redact_secrets(sandbox)))
     }
 
-    async fn pause_sandbox(
+    async fn suspend_sandbox(
         &self,
         req: Request<nodepb::NodeSandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
@@ -1110,7 +1110,7 @@ impl NodeService for NodeApi {
         let id = req.into_inner().sandbox_id;
         let sandbox = self
             .sandboxes
-            .detached(move |sandboxes| async move { sandboxes.pause(&id).await })
+            .detached(move |sandboxes| async move { sandboxes.suspend(&id).await })
             .await?;
         Ok(Response::new(redact_secrets(sandbox)))
     }

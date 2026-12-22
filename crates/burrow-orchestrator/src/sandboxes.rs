@@ -1046,7 +1046,7 @@ impl SandboxRegistry {
         };
         let lose = |row: &burrow_store::PlacementRow, last: Option<(i32, String)>| {
             let destroyed = last.as_ref().is_some_and(|(kind, detail)| {
-                *kind == common::EventKind::Destroyed as i32 && detail.is_empty()
+                *kind == common::EventKind::Deleted as i32 && detail.is_empty()
             });
             if destroyed {
                 return None;
@@ -2006,7 +2006,7 @@ mod tests {
                 node_id: "n1".into(),
                 node_seq: 1,
                 sandbox_id: "sbx_a".into(),
-                kind: common::EventKind::Destroyed as i32,
+                kind: common::EventKind::Deleted as i32,
                 ..Default::default()
             })
             .await

@@ -15,7 +15,7 @@ use crate::guestconn;
 use crate::opreport::{OpTrace, Operation};
 
 use super::{
-    BootKernel, DETAIL_UNLISTED, Destroy, ENDED_SUSPENDED, EVENT_DESTROYED, KernelTake,
+    BootKernel, DETAIL_UNLISTED, Destroy, ENDED_SUSPENDED, EVENT_DELETED, KernelTake,
     REASON_MEMORY_DISCARDED, RunningSandbox, STARTED_BOOT, STARTED_RESUME, SandboxManager,
     TEMPLATE_KERNEL, flush_guest, guest_cpu, pin_boot_memory, pin_boot_vcpus, storage,
     take_pending, volume_image,
@@ -87,7 +87,7 @@ impl SandboxManager {
     /// Snapshots every running sandbox so a restart can resume them.
     ///
     /// Called on shutdown. Without it, stopping the daemon destroys every
-    /// sandbox on the node; with it, a restart is a pause and a resume.
+    /// sandbox on the node; with it, a restart is a suspend and a resume.
     pub async fn suspend_all(&self) {
         for standby in self.standbys.drain() {
             self.discard_standby(standby).await;
@@ -120,8 +120,8 @@ impl SandboxManager {
         tracing::info!(suspended, "suspended sandboxes for shutdown");
     }
 
-    /// Snapshots a sandbox to disk and stops its VMM.
-    pub async fn pause(&self, id: &str) -> Result<common::Sandbox, Status> {
+    /// Saves a sandbox's memory and disks and ends its VM.
+    pub async fn suspend(&self, id: &str) -> Result<common::Sandbox, Status> {
         self.require_settled(id)?;
         let sandbox = self.get(id).await?;
         self.require_vmm(&sandbox).await?;
@@ -211,8 +211,8 @@ impl SandboxManager {
             == common::SandboxState::Stopped as i32
         {
             return Err(Status::failed_precondition(format!(
-                "sandbox {id} is stopped, with no memory image to resume; boot it on its disk \
-                 instead (`burrow boot {id}`, StartSandbox)"
+                "sandbox {id} is stopped, with no memory image to resume; start it on its disk \
+                 instead (`burrow start {id}`, StartSandbox)"
             )));
         }
         self.require_vmm(&sandbox).await?;
@@ -354,7 +354,7 @@ impl SandboxManager {
         Ok(sandbox.record())
     }
 
-    /// Shuts a sandbox down, keeping its disks. Unlike a pause, nothing of
+    /// Shuts a sandbox down, keeping its disks. Unlike a suspend, nothing of
     /// the guest's memory survives: a start boots the image's init again.
     ///
     /// A suspended sandbox is resumed first and shut down from there, since
@@ -720,13 +720,13 @@ impl SandboxManager {
         if record.state == common::SandboxState::Suspended as i32 {
             return Err(Status::failed_precondition(format!(
                 "sandbox {id} is suspended, and its memory restores only onto the kernel that \
-                 wrote it; shut it down first, then boot it on kernel {name}"
+                 wrote it; stop it first, then start it on kernel {name}"
             )));
         }
         if record.state != common::SandboxState::Stopped as i32 {
             return Err(Status::failed_precondition(format!(
-                "sandbox {id} is not shut down, and a running guest cannot change kernel; shut \
-                 it down first, then boot it on kernel {name}"
+                "sandbox {id} is not stopped, and a running guest cannot change kernel; stop \
+                 it first, then start it on kernel {name}"
             )));
         }
         if crate::boot::file(sandbox.guest_os()) != crate::boot::KERNEL {
@@ -814,7 +814,7 @@ impl SandboxManager {
         // Closed before the rows go, so the same one function ends every
         // session and the store is never left holding an open one.
         self.close_session(&sandbox, ENDED_DELETED).await;
-        self.emit(&sandbox, EVENT_DESTROYED, detail).await;
+        self.emit(&sandbox, EVENT_DELETED, detail).await;
         let released = self.tear_down(sandbox).await;
         tracing::info!(sandbox = id, "sandbox deleted");
         released

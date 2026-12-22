@@ -41,7 +41,7 @@ service Guest {
   rpc Scroll(stream ScrollEvent) returns (ScrollResponse);
   // Mirrors the public Exec RPC. Deliberately a separate message set from
   // burrow.api.v1 so the guest protocol can version independently of the
-  // public API (guests outlive deploys: a paused sandbox resumes with the
+  // public API (guests outlive deploys: a suspended sandbox resumes with the
   // agent it was snapshotted with).
   rpc Exec(stream ExecInput) returns (stream ExecOutput);
 
@@ -640,7 +640,7 @@ message SshHostKey {
 }
 
 // Deliberately not burrow.common.v1.VolumeMount: the guest protocol versions
-// separately from the public API, and a paused sandbox resumes with the agent
+// separately from the public API, and a suspended sandbox resumes with the agent
 // it was snapshotted with.
 message VolumeMount {
   // Guest device the host attached this volume as, e.g. /dev/vdc.

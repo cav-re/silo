@@ -136,7 +136,7 @@ service NodeService {
   rpc CreateSandbox(NodeCreateRequest) returns (burrow.common.v1.Sandbox);
   rpc GetSandbox(NodeSandboxRef) returns (burrow.common.v1.Sandbox);
   rpc DeleteSandbox(NodeSandboxRef) returns (NodeDeleteResponse);
-  rpc PauseSandbox(NodeSandboxRef) returns (burrow.common.v1.Sandbox);
+  rpc SuspendSandbox(NodeSandboxRef) returns (burrow.common.v1.Sandbox);
   rpc ResumeSandbox(NodeSandboxRef) returns (burrow.common.v1.Sandbox);
   rpc StopSandbox(NodeSandboxRef) returns (burrow.common.v1.Sandbox);
   rpc StartSandbox(NodeStartRequest) returns (burrow.common.v1.Sandbox);
@@ -534,7 +534,7 @@ message HeartbeatRequest {
   string node_id = 1;
   burrow.common.v1.NodeStatus status = 2;
   // Every sandbox this node holds, with its current state. Nodes change state
-  // on their own (an idle sandbox is suspended, an expired one destroyed), and
+  // on their own (an idle sandbox is suspended, an expired one deleted), and
   // without this the orchestrator would keep reporting the state it last
   // caused rather than the one that is true.
   repeated SandboxStateReport sandboxes = 3;

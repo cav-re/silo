@@ -7,12 +7,14 @@ enum SandboxState {
   SANDBOX_STATE_UNSPECIFIED = 0;
   SANDBOX_STATE_CREATING = 1;
   SANDBOX_STATE_RUNNING = 2;
-  // Snapshotted to disk, VMM gone; survives daemon restarts.
+  // Suspended: memory and disks saved, VMM gone; survives daemon restarts.
+  // A resume restores the memory.
   SANDBOX_STATE_SUSPENDED = 4;
-  SANDBOX_STATE_DESTROYED = 6;
+  SANDBOX_STATE_DELETED = 6;
   SANDBOX_STATE_FAILED = 7;
-  // Shut down: VMM gone, writable disk and volumes kept. A start cold-boots
-  // the same disk, unlike a resume, which restores the memory of a suspend.
+  // Stopped: shut down, VMM gone, writable disk and volumes kept. A start
+  // cold-boots the same disk, unlike a resume, which restores the memory of
+  // a suspend.
   SANDBOX_STATE_STOPPED = 8;
 }
 
@@ -710,7 +712,7 @@ message Sandbox {
   // node that wrote them. A fork carries its source's.
   string lessee = 55;
   // A start or move of it waits for a slot under its lessee, and goes ahead
-  // once one frees; `state_reason` says which and why. A remove cancels it,
+  // once one frees; `state_reason` says which and why. A delete cancels it,
   // and so does a stop.
   bool is_placement_pending = 56;
   // The CPU baseline its guest booted under, the CPU it is shown; unset for
@@ -1276,14 +1278,22 @@ message DiskCapacity {
   uint64 provisioned_bytes = 6;
 }
 
-// What happened to a sandbox.
+// What happened to a sandbox. Lifecycle events are named after the
+// transition: a suspend logs SUSPENDED and a resume RESUMED, a stop STOPPED
+// and a start STARTED.
 enum EventKind {
   EVENT_KIND_UNSPECIFIED = 0;
   EVENT_KIND_CREATED = 1;
+  // A VM booted on the sandbox's disk or restored from a fork or a snapshot;
+  // the detail is the session's started_by.
   EVENT_KIND_STARTED = 2;
   EVENT_KIND_AGENT_READY = 3;
+  // The VM ended without its memory being kept: a stop, a guest that shut
+  // itself down, a crash, a failure, or the VM of a sandbox being deleted;
+  // the detail is the session's ended_by. Also a node letting go of a
+  // suspended sandbox for a move ("released").
   EVENT_KIND_STOPPED = 4;
-  EVENT_KIND_DESTROYED = 5;
+  EVENT_KIND_DELETED = 5;
   EVENT_KIND_SNAPSHOT_CREATED = 6;
   // A sandbox a node found on restart.
   EVENT_KIND_RECOVERED = 7;
@@ -1301,6 +1311,10 @@ enum EventKind {
   // slow-operation threshold; the detail summarises where the time went, and
   // GetOperationReport has the whole report.
   EVENT_KIND_SLOW_OPERATION = 12;
+  // The VM ended with its memory saved; the detail is "suspended".
+  EVENT_KIND_SUSPENDED = 13;
+  // A VM restored the sandbox's own saved memory; the detail is "resume".
+  EVENT_KIND_RESUMED = 14;
 }
 
 // One thing that happened to a sandbox, as the node that did it recorded it.

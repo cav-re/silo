@@ -192,11 +192,11 @@ exec)
 	;;
 
 stop)
-	run_burrow shutdown "$1" >/dev/null
+	run_burrow stop "$1" >/dev/null
 	;;
 
 start)
-	run_burrow boot "$1" >/dev/null
+	run_burrow start "$1" >/dev/null
 	;;
 
 status)
@@ -283,7 +283,7 @@ rm)
 	# and the suite composes a fresh set for nearly every check, so the
 	# template goes with the last sandbox that used it.
 	template="$("$burrow" inspect --json "$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["template"])')"
-	run_burrow remove "$1" >/dev/null
+	run_burrow delete "$1" >/dev/null
 	rm -f "$state/$1.selection-policy"
 	sweep_templates
 	;;

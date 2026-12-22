@@ -40,8 +40,8 @@ pub const CLOSED_BY_WRITE_OFF: &str = "write_off";
 pub const CLOSED_BY_VANISHED: &str = "vanished";
 
 /// How long an open interval's sandbox may go unreported by any heartbeat,
-/// and unplaced, before it is taken to be gone without a `destroyed`. A
-/// backstop: a node logs `destroyed` for every sandbox it loses, so this only
+/// and unplaced, before it is taken to be gone without a `deleted`. A
+/// backstop: a node logs `deleted` for every sandbox it loses, so this only
 /// closes what a lost event or a node's lost store left open.
 const VANISHED_AFTER_MS: i64 = 120_000;
 
@@ -80,14 +80,19 @@ fn kind(event: &EventRow) -> EventKind {
 
 fn effect(event: &EventRow) -> Effect {
     match kind(event) {
-        EventKind::Created | EventKind::Started | EventKind::AgentReady => Effect::Enter(RUNNING),
-        // The VM of a sandbox being deleted; `destroyed` follows at once.
+        EventKind::Created | EventKind::Started | EventKind::Resumed | EventKind::AgentReady => {
+            Effect::Enter(RUNNING)
+        }
+        EventKind::Suspended => Effect::Enter(SUSPENDED),
+        // The VM of a sandbox being deleted; `deleted` follows at once.
         EventKind::Stopped if event.detail == "deleted" => Effect::Keep,
+        // A node letting go of a suspended sandbox for a move is `stopped`
+        // in the state it left it in.
         EventKind::Stopped => Effect::Enter(match counted(event.state) {
             Some(SUSPENDED) => SUSPENDED,
             _ => STOPPED,
         }),
-        EventKind::Destroyed => Effect::End,
+        EventKind::Deleted => Effect::End,
         // A node's restart reporting each sandbox it holds, in the state it
         // found it.
         EventKind::Recovered => counted(event.state).map_or(Effect::Keep, Effect::Enter),
@@ -100,7 +105,7 @@ fn effect(event: &EventRow) -> Effect {
 fn places(event: &EventRow) -> bool {
     matches!(
         kind(event),
-        EventKind::Created | EventKind::Started | EventKind::AgentReady
+        EventKind::Created | EventKind::Started | EventKind::Resumed | EventKind::AgentReady
     )
 }
 
@@ -785,13 +790,13 @@ mod tests {
             event(EventKind::Created, Running, 1_000, 0, 0),
             event(EventKind::Started, Running, 1_010, 10, 0),
             event(EventKind::AgentReady, Running, 1_200, 50, 100),
-            event(EventKind::Stopped, Suspended, 60_000, 30_000_000, 5_000),
-            event(EventKind::Started, Running, 120_000, 30_000_000, 5_000),
+            event(EventKind::Suspended, Suspended, 60_000, 30_000_000, 5_000),
+            event(EventKind::Resumed, Running, 120_000, 30_000_000, 5_000),
             EventRow {
                 detail: "deleted".into(),
                 ..event(EventKind::Stopped, Running, 150_000, 40_000_000, 9_000)
             },
-            event(EventKind::Destroyed, Running, 150_005, 40_000_000, 9_000),
+            event(EventKind::Deleted, Running, 150_005, 40_000_000, 9_000),
         ]
     }
 
@@ -817,7 +822,9 @@ mod tests {
         assert_eq!(rows[0].cpu_usage_usec, 30_000_000);
         assert_eq!(rows[1].cpu_usage_usec, 0);
         assert_eq!(rows[2].cpu_usage_usec, 10_000_000);
-        assert_eq!(rows[2].closed_by, "destroyed");
+        assert_eq!(rows[0].closed_by, "suspended");
+        assert_eq!(rows[1].closed_by, "resumed");
+        assert_eq!(rows[2].closed_by, "deleted");
         assert_eq!(rows[0].metadata_json, r#"{"team":"search"}"#);
         assert_eq!(sums(&rows), (40_000_000, 9_000, 4_500, 149_005));
     }
@@ -832,7 +839,7 @@ mod tests {
                 vcpus: 4,
                 ..event(EventKind::Resized, Running, 30_000, 10_000_000, 0)
             },
-            event(EventKind::Destroyed, Running, 60_000, 50_000_000, 0),
+            event(EventKind::Deleted, Running, 60_000, 50_000_000, 0),
         ]);
         assert!(open.is_none());
         let shapes: Vec<_> = rows.iter().map(|row| (row.vcpus, row.state)).collect();
@@ -912,7 +919,7 @@ mod tests {
         let (closed, _) = advance(
             Some(&next),
             &event(
-                EventKind::Destroyed,
+                EventKind::Deleted,
                 SandboxState::Running,
                 12 * HOUR_MS,
                 8_000,
@@ -1355,7 +1362,7 @@ mod tests {
         };
         assert!(put_back(&closed(CLOSED_BY_WRITE_OFF), "n1", &report, 1).is_some());
         for closed_by in [
-            "destroyed",
+            "deleted",
             "stopped",
             CLOSED_BY_VANISHED,
             CLOSED_BY_CHECKPOINT,
@@ -1433,7 +1440,7 @@ mod tests {
             event(EventKind::Stopped, Suspended, 7_000, 400, 30),
             event(EventKind::Started, Running, 30_000, 900, 30),
             event(EventKind::Started, Running, 60_000, 900, 30),
-            event(EventKind::Destroyed, Running, 70_000, 2_900, 90),
+            event(EventKind::Deleted, Running, 70_000, 2_900, 90),
         ];
         let (rows, open) = replay_through(&events, &outages);
         assert!(open.is_none());
@@ -1453,7 +1460,7 @@ mod tests {
             spans,
             [
                 (SUSPENDED, 7_000, 7_000, CLOSED_BY_WRITE_OFF),
-                (RUNNING, 60_000, 70_000, "destroyed"),
+                (RUNNING, 60_000, 70_000, "deleted"),
             ]
         );
         assert_eq!(rows[1].cpu_usage_usec, 2_000);

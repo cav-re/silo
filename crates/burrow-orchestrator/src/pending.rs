@@ -73,7 +73,7 @@ impl ApiService {
         );
         Status::resource_exhausted(format!(
             "{}; the {} waits for a slot and goes ahead once one frees: `burrow inspect` shows \
-             it, and `burrow stop` or `burrow remove` cancels it",
+             it, and `burrow stop` or `burrow delete` cancels it",
             refused.message(),
             kind(&row.source)
         ))

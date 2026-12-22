@@ -50,7 +50,7 @@ pub async fn run(mut client: Client, command: ConfigCommand) -> anyhow::Result<(
             mem_mib,
             disk_mib,
             limits,
-            boot,
+            is_started,
         } => {
             let request = api::UpdateResourcesRequest {
                 sandbox_id: id,
@@ -62,7 +62,7 @@ pub async fn run(mut client: Client, command: ConfigCommand) -> anyhow::Result<(
                 cpu_shares: limits.cpu_shares,
                 cpuset_cpus: limits.cpuset_cpus,
                 blkio_weight: limits.blkio_weight,
-                boot,
+                boot: is_started,
             };
             update_resources(&mut client, request).await?;
         }
@@ -259,7 +259,7 @@ pub enum ConfigCommand {
     #[command(alias = "lifetimes")]
     Lifetime {
         id: String,
-        /// Destroy the sandbox this many seconds after it was created.
+        /// Delete the sandbox this many seconds after it was created.
         #[arg(long, alias = "max-lifetime")]
         max_lifetime_secs: Option<u64>,
         /// Suspend it after this many idle seconds.
@@ -294,21 +294,21 @@ pub enum ConfigCommand {
     /// only, and only on x86_64. Memory moves between what the sandbox
     /// booted with and its max memory (`create --max-mem-mib`); a shrink stops
     /// short when the guest cannot empty enough memory, and says how far it
-    /// got. A shut-down one (`burrow shutdown`) takes everything: vCPUs and
-    /// memory on its next `boot`, and its disk at once, shrunk by a helper VM
-    /// that checks the filesystem first and refuses a size below what it
-    /// needs. A suspended sandbox takes none of it without `--boot`. A macOS
-    /// sandbox's disk grows while it is shut down and shrinks while it runs,
+    /// got. A stopped one (`burrow stop`) takes everything: vCPUs and memory
+    /// on its next `start`, and its disk at once, shrunk by a helper VM that
+    /// checks the filesystem first and refuses a size below what it needs. A
+    /// suspended sandbox takes none of it without `--start`. A macOS
+    /// sandbox's disk grows while it is stopped and shrinks while it runs,
     /// and its guest finishes either on its next boot. The host limits (--cpus,
     /// --cpu-shares, --cpuset-cpus, --blkio-weight) move together: live on a
     /// running sandbox, otherwise when it next runs. Each change is reported
     /// as live, partial, next boot, offline or refused with the reason; any
     /// refusal or partial change exits non-zero.
     ///
-    /// A suspended or shut-down sandbox is resized only if the new shape fits
+    /// A suspended or stopped sandbox is resized only if the new shape fits
     /// its node: a shape that does not is refused with the shortfall and
-    /// nothing changes. `--boot` resizes one that is not running and boots
-    /// it in the same call; a suspended one is resumed and shut down cleanly
+    /// nothing changes. `--start` resizes one that is not running and starts
+    /// it in the same call; a suspended one is resumed and stopped cleanly
     /// first, once the new shape is known to fit.
     Resources {
         id: String,
@@ -322,9 +322,9 @@ pub enum ConfigCommand {
         disk_mib: Option<u32>,
         #[command(flatten)]
         limits: HostLimitFlags,
-        /// Boot the sandbox on its new shape if it is not running.
-        #[arg(long)]
-        boot: bool,
+        /// Start the sandbox on its new shape if it is not running.
+        #[arg(long = "start")]
+        is_started: bool,
     },
     /// Change a sandbox's network bandwidth limits. A flag you leave out is
     /// left as it is, except that a rate without a burst takes the default
@@ -619,7 +619,7 @@ fn describe_update(updated: &api::UpdateResourcesResponse) -> Vec<String> {
                         format!("{name} {from} -> {to}{unit} on its next boot{filesystem}")
                     }
                     api::ResourceChange::Offline if to > from => format!(
-                        "{name} {from} -> {to}{unit} while shut down; the guest fills it on its \
+                        "{name} {from} -> {to}{unit} while stopped; the guest fills it on its \
                          next boot"
                     ),
                     api::ResourceChange::Offline => {

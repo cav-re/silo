@@ -759,7 +759,7 @@ pub async fn require_saved(
         }
         (Some(saved), _) if saved.digest.is_empty() => Err(Status::failed_precondition(
             "the saved memory records no kernel digest, so the kernel it was written by \
-             cannot be told; boot it on its disk instead",
+             cannot be told; start it on its disk instead",
         )),
         (Some(saved), Some(found)) => Err(Status::failed_precondition(format!(
             "the saved memory was written by kernel {} ({}), and this restore would boot {}; \

@@ -75,13 +75,7 @@ pub async fn events(
             match stream.next().await {
                 Some(Ok(event)) => {
                     last = event.seq;
-                    let state = common::SandboxState::try_from(event.state)
-                        .map(|s| {
-                            s.as_str_name()
-                                .trim_start_matches("SANDBOX_STATE_")
-                                .to_lowercase()
-                        })
-                        .unwrap_or_default();
+                    let state = event.state().label();
                     println!(
                         "{:>6} {:<24} {:<24} {:<17} {:<10} {}",
                         event.seq,

@@ -3,7 +3,18 @@ use burrow_proto::common::v1 as common;
 use clap::Args as ClapArgs;
 
 use crate::client::Client;
-use crate::cmd::sandbox::{kit_spec, state_name};
+use crate::cmd::sandbox::kit_spec;
+
+#[derive(ClapArgs)]
+pub struct SuspendArgs {
+    #[arg(required = true)]
+    ids: Vec<String>,
+}
+
+#[derive(ClapArgs)]
+pub struct ResumeArgs {
+    id: String,
+}
 
 #[derive(ClapArgs)]
 pub struct StopArgs {
@@ -14,26 +25,15 @@ pub struct StopArgs {
 #[derive(ClapArgs)]
 pub struct StartArgs {
     id: String,
-}
-
-#[derive(ClapArgs)]
-pub struct ShutdownArgs {
-    #[arg(required = true)]
-    ids: Vec<String>,
-}
-
-#[derive(ClapArgs)]
-pub struct BootArgs {
-    id: String,
     /// Boot the kernel it last ran.
     #[arg(long = "keep-kernel", conflicts_with_all = ["kernel", "is_build_kernel"])]
     is_kernel_kept: bool,
     /// Boot this kernel of its node's instead (`burrow nodes kernels`),
-    /// keeping its disks. Every later boot runs it too, until another
+    /// keeping its disks. Every later start runs it too, until another
     /// `--kernel` or `--build-kernel`.
     #[arg(long, conflicts_with = "is_build_kernel")]
     kernel: Option<String>,
-    /// Boot its template's current kernel, and have later boots run it
+    /// Boot its template's current kernel, and have later starts run it
     /// again in place of the kernel `--kernel` chose.
     #[arg(long = "build-kernel")]
     is_build_kernel: bool,
@@ -63,37 +63,34 @@ pub struct RecreateArgs {
 }
 
 #[derive(ClapArgs)]
-pub struct RemoveArgs {
+pub struct DeleteArgs {
     #[arg(required = true)]
     ids: Vec<String>,
 }
 
-pub async fn stop(mut client: Client, StopArgs { ids }: StopArgs) -> anyhow::Result<()> {
-    transition_each(&mut client, ids, Transition::Pause).await;
+pub async fn suspend(mut client: Client, SuspendArgs { ids }: SuspendArgs) -> anyhow::Result<()> {
+    transition_each(&mut client, ids, Transition::Suspend).await;
     Ok(())
 }
 
-pub async fn start(mut client: Client, StartArgs { id }: StartArgs) -> anyhow::Result<()> {
+pub async fn resume(mut client: Client, ResumeArgs { id }: ResumeArgs) -> anyhow::Result<()> {
     transition_timed(&mut client, id, Transition::Resume).await?;
     Ok(())
 }
 
-pub async fn shutdown(
-    mut client: Client,
-    ShutdownArgs { ids }: ShutdownArgs,
-) -> anyhow::Result<()> {
+pub async fn stop(mut client: Client, StopArgs { ids }: StopArgs) -> anyhow::Result<()> {
     transition_each(&mut client, ids, Transition::Stop).await;
     Ok(())
 }
 
-pub async fn boot(
+pub async fn start(
     mut client: Client,
-    BootArgs {
+    StartArgs {
         id,
         is_kernel_kept,
         kernel,
         is_build_kernel,
-    }: BootArgs,
+    }: StartArgs,
 ) -> anyhow::Result<()> {
     let start = Transition::Start {
         is_kernel_kept,
@@ -127,11 +124,11 @@ pub async fn recreate(
         })
         .await?
         .into_inner();
-    println!("{} {}", sandbox.id, state_name(sandbox.state));
+    println!("{} {}", sandbox.id, sandbox.state().label());
     Ok(())
 }
 
-pub async fn remove(mut client: Client, RemoveArgs { ids }: RemoveArgs) -> anyhow::Result<()> {
+pub async fn delete(mut client: Client, DeleteArgs { ids }: DeleteArgs) -> anyhow::Result<()> {
     let mut failed = false;
     for id in ids {
         match client
@@ -153,10 +150,10 @@ pub async fn remove(mut client: Client, RemoveArgs { ids }: RemoveArgs) -> anyho
     Ok(())
 }
 
-/// The lifecycle moves `stop`, `start`, `shutdown` and `boot` make.
+/// The lifecycle moves `suspend`, `resume`, `stop` and `start` make.
 #[derive(Clone)]
 enum Transition {
-    Pause,
+    Suspend,
     Resume,
     Stop,
     Start {
@@ -173,9 +170,9 @@ impl Transition {
         id: String,
     ) -> Result<common::Sandbox, tonic::Status> {
         let resp = match self {
-            Transition::Pause => {
+            Transition::Suspend => {
                 client
-                    .pause_sandbox(api::SandboxRef { sandbox_id: id })
+                    .suspend_sandbox(api::SandboxRef { sandbox_id: id })
                     .await
             }
             Transition::Resume => {
@@ -212,7 +209,7 @@ async fn transition_each(client: &mut Client, ids: Vec<String>, to: Transition) 
     let mut failed = false;
     for id in ids {
         match to.call(client, id.clone()).await {
-            Ok(sandbox) => println!("{} {}", sandbox.id, state_name(sandbox.state)),
+            Ok(sandbox) => println!("{} {}", sandbox.id, sandbox.state().label()),
             Err(err) => {
                 eprintln!("{id}: {}", err.message());
                 failed = true;
@@ -230,7 +227,7 @@ async fn transition_timed(client: &mut Client, id: String, to: Transition) -> an
     println!(
         "{} {} in {}ms",
         sandbox.id,
-        state_name(sandbox.state),
+        sandbox.state().label(),
         started.elapsed().as_millis()
     );
     Ok(())
@@ -241,13 +238,36 @@ mod tests {
     use crate::Command;
     use crate::tests::parse;
 
+    /// One verb per transition, and none of the old spellings parse.
     #[test]
-    fn start_is_resume_under_a_docker_name() {
-        for spelling in ["start", "resume"] {
+    fn each_transition_has_one_verb() {
+        assert!(matches!(
+            parse(&["burrow", "suspend", "sbx_1"]).command,
+            Command::Suspend(_)
+        ));
+        assert!(matches!(
+            parse(&["burrow", "resume", "sbx_1"]).command,
+            Command::Resume(_)
+        ));
+        assert!(matches!(
+            parse(&["burrow", "stop", "sbx_1"]).command,
+            Command::Stop(_)
+        ));
+        assert!(matches!(
+            parse(&["burrow", "start", "sbx_1"]).command,
+            Command::Start(_)
+        ));
+        for spelling in ["delete", "rm"] {
             assert!(matches!(
                 parse(&["burrow", spelling, "sbx_1"]).command,
-                Command::Start { .. }
+                Command::Delete(_)
             ));
+        }
+        for gone in ["pause", "shutdown", "boot", "remove", "commit"] {
+            assert!(
+                <crate::Args as clap::Parser>::try_parse_from(["burrow", gone, "sbx_1"]).is_err(),
+                "{gone} still parses"
+            );
         }
     }
 }

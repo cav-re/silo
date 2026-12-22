@@ -1023,7 +1023,7 @@ impl SandboxManager {
         if slot.is_none() && !is_stopped {
             return Err(Status::failed_precondition(format!(
                 "sandbox {id} is suspended, and its guest holds its disk's size in memory; \
-                 resume it or shut it down first"
+                 resume it or stop it first"
             )));
         }
         if guest_os.os().is_machine() {
@@ -1078,8 +1078,8 @@ impl SandboxManager {
         let applied = if mib > current {
             if slot.is_some() {
                 return Err(Status::failed_precondition(format!(
-                    "Virtualization.framework cannot resize a running guest's disk; shut {id} \
-                     down (`burrow shutdown {id}`), resize it, and boot it"
+                    "Virtualization.framework cannot resize a running guest's disk; stop {id} \
+                     (`burrow stop {id}`), resize it, and start it"
                 )));
             }
             let _grown = self
@@ -1172,8 +1172,8 @@ impl SandboxManager {
                         .is_live_disk_growth_supported
                     {
                         return Err(Status::failed_precondition(format!(
-                            "{} grows a disk only while its sandbox is shut down; shut {id} \
-                             down, resize it, and boot it",
+                            "{} grows a disk only while its sandbox is stopped; stop {id}, resize it, \
+                             and start it",
                             sandbox.hypervisor
                         )));
                     }
@@ -1202,8 +1202,8 @@ impl SandboxManager {
         } else {
             if slot.is_some() {
                 return Err(Status::failed_precondition(format!(
-                    "sandbox {id} is running, and its filesystem shrinks only unmounted; shut it \
-                     down (`burrow shutdown {id}`), resize it, and boot it"
+                    "sandbox {id} is running, and its filesystem shrinks only unmounted; stop it \
+                     (`burrow stop {id}`), resize it, and start it"
                 )));
             }
             let Some(upgrade) = self.config.upgrade_for(burrow_vmm::GuestOs::Linux) else {
@@ -1289,13 +1289,13 @@ impl SandboxManager {
             value: previous,
             reason: format!(
                 "{WINDOWS_KEEPS} while it runs, so sandbox {id} boots with {want} {what} next \
-                 time (`burrow shutdown {id}` and `burrow boot {id}`)"
+                 time (`burrow stop {id}` and `burrow start {id}`)"
             ),
         };
         let blocked = if slot.is_none() && !is_stopped {
             Some(format!(
                 "sandbox {id} is suspended, and its restore needs the machine its snapshot was \
-                 taken of; resize it with boot to have it shut down cleanly, resized and booted"
+                 taken of; resize it with start to have it stopped cleanly, resized and started"
             ))
         } else {
             None
@@ -1337,7 +1337,7 @@ impl SandboxManager {
                                 refuse(
                                     &format!(
                                         "a {guest_os} guest under {} cannot change its vCPUs \
-                                         while it runs; shut {id} down, update it, and boot it",
+                                         while it runs; stop {id}, update it, and start it",
                                         sandbox.hypervisor
                                     ),
                                     current_vcpus,
@@ -1346,8 +1346,8 @@ impl SandboxManager {
                                 refuse(
                                     &format!(
                                         "sandbox {id} was booted able to go up to {max_vcpus} \
-                                         vCPUs (its max_vcpus); shut it down, update it, and \
-                                         boot it for more"
+                                         vCPUs (its max_vcpus); stop it, update it, and \
+                                         start it for more"
                                     ),
                                     current_vcpus,
                                 )
@@ -1472,7 +1472,7 @@ impl SandboxManager {
                 Ok(true) => {}
                 Ok(false) => {
                     return Err(format!(
-                        "the agent in sandbox {} cannot bring vCPUs online; boot it again to have \
+                        "the agent in sandbox {} cannot bring vCPUs online; start it again to have \
                          it upgraded",
                         sandbox.id()
                     ));
@@ -1557,27 +1557,26 @@ impl SandboxManager {
         let guest_os = sandbox.guest_os();
         if !can_plug_memory(sandbox.hypervisor, guest_os) {
             return Ok(refuse(format!(
-                "{} cannot change a running guest's memory; shut {id} down, update it, and \
-                 boot it",
+                "{} cannot change a running guest's memory; stop {id}, update it, and \
+                 start it",
                 sandbox.hypervisor
             )));
         }
         if region == 0 {
             return Ok(refuse(format!(
                 "sandbox {id} booted with no room to plug memory into: its max_mem_mib is its \
-                 memory; shut it down, update it, and boot it"
+                 memory; stop it, update it, and start it"
             )));
         }
         if want < boot {
             return Ok(refuse(format!(
                 "sandbox {id} booted with {boot} MiB, and a running guest cannot go below the \
-                 memory it booted with; shut it down, update it, and boot it"
+                 memory it booted with; stop it, update it, and start it"
             )));
         }
         if want > max {
             return Ok(refuse(format!(
-                "sandbox {id} can grow to {max} MiB while it runs (its max_mem_mib); shut it \
-                 down, update it, and boot it for more"
+                "sandbox {id} can grow to {max} MiB while it runs (its max_mem_mib); stop it, update it, and start it for more"
             )));
         }
         if want > current

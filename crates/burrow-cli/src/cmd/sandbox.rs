@@ -413,7 +413,7 @@ pub struct CreateFlags {
     bandwidth: BandwidthFlags,
     #[command(flatten)]
     disk_io: DiskIoFlags,
-    /// Destroy the sandbox this many seconds after it is created.
+    /// Delete the sandbox this many seconds after it is created.
     /// 0 (default) lets it live until something deletes it.
     #[arg(long, default_value_t = 0)]
     max_lifetime_secs: u64,
@@ -755,8 +755,8 @@ pub async fn list_sandboxes(
                 &sandbox.name
             },
             match sandbox.is_memory_discarded {
-                true => format!("{}*", display_state(&sandbox)),
-                false => display_state(&sandbox).to_string(),
+                true => format!("{}*", sandbox.display_state()),
+                false => sandbox.display_state().to_string(),
             },
             display_node(&sandbox),
             sandbox.template,
@@ -844,7 +844,7 @@ async fn list_sessions(client: &mut Client, id: String) -> anyhow::Result<()> {
 pub fn print_config(sandbox: &common::Sandbox) {
     let field = |name: &str, value: &str| println!("{name:<16}{value}");
     field("sandbox", &sandbox.id);
-    field("state", display_state(sandbox));
+    field("state", sandbox.display_state());
     if !sandbox.state_reason.is_empty() {
         field("reason", &sandbox.state_reason);
     }
@@ -1154,25 +1154,6 @@ fn shape_value(value: u64, default: u64) -> String {
     }
 }
 
-/// The state to show a reader, which is not always the state on record.
-///
-/// A sandbox whose node has missed its heartbeats still carries whatever state
-/// that node last reported, so it reads as `lost` rather than `running`.
-///
-/// `starting` is the same correction: a warm create returns as soon as the VM
-/// is up, so a sandbox can be `running` with a guest that has not answered yet.
-/// Anything sent to it waits.
-fn display_state(sandbox: &common::Sandbox) -> &'static str {
-    if sandbox.is_unreachable {
-        "lost"
-    } else if sandbox.is_agent_unconfirmed && sandbox.state == common::SandboxState::Running as i32
-    {
-        "starting"
-    } else {
-        state_name(sandbox.state)
-    }
-}
-
 /// Where a sandbox is, in the same terms `snapshot ls` uses: `+store` once
 /// its latest suspend is in the object store, and the store alone for one no
 /// node holds, which the next start places.
@@ -1220,18 +1201,6 @@ fn display_checkpoint(sandbox: &common::Sandbox) -> Option<String> {
     })
 }
 
-pub fn state_name(state: i32) -> &'static str {
-    match common::SandboxState::try_from(state) {
-        Ok(common::SandboxState::Creating) => "creating",
-        Ok(common::SandboxState::Running) => "running",
-        Ok(common::SandboxState::Suspended) => "suspended",
-        Ok(common::SandboxState::Destroyed) => "destroyed",
-        Ok(common::SandboxState::Failed) => "failed",
-        Ok(common::SandboxState::Stopped) => "stopped",
-        _ => "unknown",
-    }
-}
-
 /// One sandbox's record as JSON, for `inspect --json`.
 ///
 /// The same fields the readable form prints, including the zeroes it shows and
@@ -1249,7 +1218,7 @@ pub fn sandbox_json(sandbox: &common::Sandbox) -> String {
     let mut doc = serde_json::json!({
         "id": sandbox.id,
         "name": sandbox.name,
-        "state": display_state(sandbox),
+        "state": sandbox.display_state(),
         "state_reason": sandbox.state_reason,
         "placement_pending": sandbox.is_placement_pending,
         "unreachable": sandbox.is_unreachable,
@@ -1502,7 +1471,7 @@ mod tests {
         }
         for gone in [
             common::SandboxState::Suspended,
-            common::SandboxState::Destroyed,
+            common::SandboxState::Deleted,
             common::SandboxState::Failed,
         ] {
             assert!(!is_running(&sandbox(gone, false)), "{gone:?}");

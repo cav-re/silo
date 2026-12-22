@@ -868,7 +868,7 @@ mod tests {
                 .start(&id, super::super::BootKernel::Default)
                 .await
                 .err(),
-            manager.pause(&id).await.err(),
+            manager.suspend(&id).await.err(),
             manager.resume(&id).await.err(),
             manager.release(&id).await.err(),
         ];

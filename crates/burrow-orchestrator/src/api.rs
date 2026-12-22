@@ -2534,7 +2534,7 @@ impl ApiService {
         {
             return Err(Status::failed_precondition(format!(
                 "sandbox {id} is suspended, and a macOS guest's saved memory restores only on \
-                 the Mac that wrote it; resume it, or shut it down, and move its disk"
+                 the Mac that wrote it; resume it, or stop it, and move its disk"
             ))
             .into());
         }
@@ -2752,7 +2752,7 @@ impl ApiService {
                 err.code(),
                 format!(
                     "{failed}, and handing it back to node {source} failed too: {}; it is \
-                     suspended in the object store, and `burrow start` places it",
+                     suspended in the object store, and `burrow resume` places it",
                     back.message()
                 ),
             ),
@@ -3172,7 +3172,7 @@ impl Burrow for ApiService {
 
     /// Deletes a sandbox, which always succeeds once its row is gone,
     /// whether or not its node can be reached. A reachable node is told at
-    /// once; one that is not destroys the sandbox at its next heartbeat,
+    /// once; one that is not deletes the sandbox at its next heartbeat,
     /// however long that takes, because the store no longer lists it.
     async fn delete_sandbox(
         &self,
@@ -3200,7 +3200,7 @@ impl Burrow for ApiService {
             tracing::info!(
                 sandbox = id,
                 node = sandbox.node_id,
-                "deleted a sandbox whose node is not heard from; it destroys it when it is"
+                "deleted a sandbox whose node is not heard from; it deletes it when it is"
             );
         } else if let Err(err) = delete_on_node(&self.0, &sandbox.node_id, &id).await
             && err.code() != tonic::Code::NotFound
@@ -3209,20 +3209,20 @@ impl Burrow for ApiService {
                 sandbox = id,
                 node = sandbox.node_id,
                 %err,
-                "deleted a sandbox its node could not destroy now; it does at its next heartbeat"
+                "deleted a sandbox its node could not delete now; it does at its next heartbeat"
             );
         }
         Ok(Response::new(api::DeleteSandboxResponse {}))
     }
 
-    async fn pause_sandbox(
+    async fn suspend_sandbox(
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let id = self.resolve(&req.into_inner().sandbox_id).await;
         let (mut client, _admitted) = self.admitted_node_for(&id).await?;
         let sandbox = client
-            .pause_sandbox(nodepb::NodeSandboxRef { sandbox_id: id })
+            .suspend_sandbox(nodepb::NodeSandboxRef { sandbox_id: id })
             .await?
             .into_inner();
         // The registry mirrors node state, so the new state is written back.
@@ -3286,8 +3286,8 @@ impl Burrow for ApiService {
         if let Some(sandbox) = self.unplaced(&id).await {
             if !req.kernel.is_empty() || req.is_build_kernel {
                 return Err(Status::failed_precondition(format!(
-                    "sandbox {id} is on no node, and only a boot without a kernel takes it up; \
-                     boot it, shut it down, then boot it on the kernel it should run"
+                    "sandbox {id} is on no node, and only a start without a kernel takes it up; \
+                     start it, stop it, then start it on the kernel it should run"
                 )));
             }
             return self.take_up(sandbox).await.map(Response::new);

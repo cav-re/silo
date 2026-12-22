@@ -1,30 +1,8 @@
 use burrow_proto::api::v1 as api;
-use clap::{Args as ClapArgs, Subcommand};
+use clap::Subcommand;
 
 use crate::client::Client;
 use crate::format::{rfc3339_from_unix_ms, sanitize, truncate};
-
-#[derive(ClapArgs)]
-pub struct CommitArgs {
-    /// Sandbox to snapshot, by id or name.
-    sandbox: String,
-    /// Seconds from last use before the snapshot is swept. Omitted falls
-    /// back to the sandbox's --snapshot-expiration-secs, and to no expiry
-    /// when that is unset too.
-    #[arg(long, default_value_t = 0)]
-    expiration_secs: u64,
-}
-
-pub async fn commit(
-    mut client: Client,
-    CommitArgs {
-        sandbox,
-        expiration_secs,
-    }: CommitArgs,
-) -> anyhow::Result<()> {
-    create_snapshot(&mut client, sandbox, expiration_secs).await?;
-    Ok(())
-}
 
 pub async fn run(mut client: Client, command: SnapshotCommand) -> anyhow::Result<()> {
     match command {

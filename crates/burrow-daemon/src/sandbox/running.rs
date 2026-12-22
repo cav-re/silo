@@ -1138,7 +1138,7 @@ impl RunningSandbox {
                 ENDED_CRASHED,
                 format!(
                     "its VMM died ({status}) while it was running, so its memory is lost; \
-                     its disk is kept, and `burrow boot` starts it again"
+                     its disk is kept, and `burrow start` starts it again"
                 ),
             ),
             None => (ENDED_FAILED, REASON_VMM_EXITED.to_string()),

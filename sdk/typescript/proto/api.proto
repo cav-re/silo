@@ -44,15 +44,24 @@ service Burrow {
   rpc CreateSandbox(CreateSandboxRequest) returns (burrow.common.v1.Sandbox);
   rpc GetSandbox(SandboxRef) returns (burrow.common.v1.Sandbox);
   rpc ListSandboxes(ListSandboxesRequest) returns (ListSandboxesResponse);
+  // Delete a sandbox in any state, with its disks, saved memory and stored
+  // state. It ends in DELETED.
   rpc DeleteSandbox(SandboxRef) returns (DeleteSandboxResponse);
-  rpc PauseSandbox(SandboxRef) returns (burrow.common.v1.Sandbox);
-  // FAILED_PRECONDITION for a sandbox that was shut down, which has no memory
-  // to resume: StartSandbox boots it.
+  // Save a running sandbox's memory and disks and end its VM. It ends in
+  // SUSPENDED, and ResumeSandbox carries on from the saved instant. Every
+  // guest OS and hypervisor. macOS: the saved memory restores only on the
+  // Mac that wrote it.
+  rpc SuspendSandbox(SandboxRef) returns (burrow.common.v1.Sandbox);
+  // Restore a suspended sandbox's memory, so its processes carry on. It ends
+  // in RUNNING. FAILED_PRECONDITION for a stopped sandbox, which has no
+  // memory to resume: StartSandbox boots it.
   rpc ResumeSandbox(SandboxRef) returns (burrow.common.v1.Sandbox);
-  // Shut the VM down, keeping the writable disk and volumes, and boot it
-  // again. Unlike pause and resume, the guest's processes do not survive and
-  // a Kit's startup hooks run again on the way up.
+  // Shut the VM down, keeping the writable disk and volumes. It ends in
+  // STOPPED. Unlike a suspend, the guest's processes do not survive. A
+  // suspended sandbox is resumed first and shut down from there.
   rpc StopSandbox(SandboxRef) returns (burrow.common.v1.Sandbox);
+  // Cold-boot a stopped sandbox on its kept disk and volumes. It ends in
+  // RUNNING, and a Kit's startup hooks run again on the way up.
   rpc StartSandbox(StartSandboxRequest) returns (burrow.common.v1.Sandbox);
   // Replace a sandbox's root disk, discarding everything written to it but
   // the paths it names to keep, while keeping its id, address, name and
@@ -587,8 +596,8 @@ enum UsageGroup {
   USAGE_GROUP_LESSEE = 6;
 }
 
-// What a sandbox was doing over an interval. Coarser than SandboxState: paused
-// and suspended both hold memory and no cpu, failed and stopped both hold a
+// What a sandbox was doing over an interval. Coarser than SandboxState: a
+// suspended sandbox holds memory and no cpu, failed and stopped both hold a
 // disk and nothing else.
 enum UsageState {
   USAGE_STATE_UNSPECIFIED = 0;
@@ -1416,7 +1425,7 @@ message UpdateLifetimeRequest {
 // vCPUs by ACPI hotplug and gives none back. Anything else is refused. More memory is admitted
 // against the node's like a create. A guest unplugs only memory it can empty,
 // so a shrink can stop short: it is then PARTIAL, `value` is where it stopped
-// and the rest stays plugged. A shut-down sandbox takes all of it: vCPUs and
+// and the rest stays plugged. A stopped sandbox takes all of it: vCPUs and
 // memory on its next boot, and its disk at once, grown on the host or shrunk
 // by a helper VM that checks and shrinks the filesystem first. A suspended
 // sandbox takes none of it, a restore needing the machine its snapshot was
@@ -1425,7 +1434,7 @@ message UpdateLifetimeRequest {
 // A macOS sandbox's disk is resized in two halves, since
 // Virtualization.framework changes a disk only under a stopped machine and
 // APFS resizes the guest's container only from inside: a grow is applied to a
-// shut-down sandbox's image (OFFLINE) and its container takes the space on its
+// stopped sandbox's image (OFFLINE) and its container takes the space on its
 // next boot; a shrink shrinks a running sandbox's container (NEXT_BOOT) and
 // its image is cut on its next boot. The recovery container is kept. Its
 // memory and vCPUs change only while it is shut down: the framework fixes
@@ -1434,12 +1443,12 @@ message UpdateLifetimeRequest {
 //
 // The host limits, `cpus`, `reserved_cpus`, `cpu_shares`, `cpuset_cpus` and
 // `blkio_weight`, are the VMM's cgroup and change together: live on a running
-// sandbox, and on a suspended or shut-down one when it next runs. 0, or an
+// sandbox, and on a suspended or stopped one when it next runs. 0, or an
 // empty cpuset, clears one. A `cpus` above the vcpus the sandbox will have is
 // refused, as is a `reserved_cpus` above its `cpus` or vcpus. A change of what
 // the sandbox is charged is admitted against its node's CPU first.
 //
-// A suspended or shut-down sandbox is resized only if the shape it ends with
+// A suspended or stopped sandbox is resized only if the shape it ends with
 // fits the node: the memory ceiling it would boot with, the CPU it is charged
 // and the disk it grows by are admitted before anything is changed, and a
 // shape that does not fit is RESOURCE_EXHAUSTED naming the shortfall, with the
@@ -1456,7 +1465,7 @@ message UpdateResourcesRequest {
   // Resize a sandbox that is not running and boot it, in one call. Once the
   // new shape is admitted, a suspended sandbox is resumed and shut down
   // cleanly, so its guest writes back what it held, then the changes are
-  // applied as to a shut-down one (NEXT_BOOT, OFFLINE) and it is booted on
+  // applied as to a stopped one (NEXT_BOOT, OFFLINE) and it is booted on
   // them. Nothing is discarded when the shape does not fit. Ignored for a
   // running sandbox.
   bool boot = 9;
@@ -1470,9 +1479,9 @@ enum ResourceChange {
   RESOURCE_CHANGE_UNCHANGED = 1;
   // Applied to the running guest.
   RESOURCE_CHANGE_LIVE = 2;
-  // Recorded on a shut-down sandbox, for its next boot.
+  // Recorded on a stopped sandbox, for its next boot.
   RESOURCE_CHANGE_NEXT_BOOT = 3;
-  // Applied to a shut-down sandbox's disk now.
+  // Applied to a stopped sandbox's disk now.
   RESOURCE_CHANGE_OFFLINE = 4;
   // Not applied; `reason` says why.
   RESOURCE_CHANGE_REFUSED = 5;
@@ -1540,7 +1549,7 @@ message UpdateResourcesResponse {
   ResourceOutcome mem_mib = 3;
   ResourceOutcome disk_mib = 4;
   // The root filesystem's size after a disk change, as the guest reports it.
-  // 0 when no guest has seen the disk yet: a shut-down sandbox grown, whose
+  // 0 when no guest has seen the disk yet: a stopped sandbox grown, whose
   // guest fills it on its next boot.
   uint64 filesystem_bytes = 5;
   // Present when any host limit was asked for.
@@ -1611,7 +1620,7 @@ message MoveSandboxRequest {
 // Takes a sandbox's current state and keeps it as a snapshot object.
 //
 // The sandbox goes on running: the guest is paused only long enough to write
-// its state. Stopping a sandbox is what PauseSandbox is for. A macOS guest's
+// its state. Suspending a sandbox is what SuspendSandbox is for. A macOS guest's
 // snapshot holds its disk alone, since Virtualization.framework's saved
 // memory restores only on the Mac that wrote it; one taken while it runs is
 // a crash-consistent copy after its writes are flushed.

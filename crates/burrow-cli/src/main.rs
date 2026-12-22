@@ -106,8 +106,6 @@ enum Command {
     /// Show sandboxes' live usage, as `docker stats` does: CPU, host
     /// resident memory against the VM's memory, and network and disk rates.
     Stats(cmd::stats::StatsArgs),
-    /// Save a sandbox's state as a snapshot. The sandbox keeps running.
-    Commit(cmd::snapshots::CommitArgs),
     /// Create a sandbox from another's current state.
     Fork(cmd::sandbox::ForkArgs),
     /// Move a sandbox to another node through the object store. A running
@@ -151,20 +149,19 @@ enum Command {
     /// destination of - writes the file to stdout.
     #[command(visible_alias = "cp")]
     Copy(cmd::files::CopyArgs),
-    /// Snapshot sandboxes to disk and stop their VMs.
-    #[command(visible_alias = "pause")]
+    /// Save sandboxes' memory and disks and end their VMs. `resume` carries
+    /// on from the saved instant. A macOS sandbox's saved memory restores
+    /// only on the Mac that wrote it.
+    Suspend(cmd::lifecycle::SuspendArgs),
+    /// Restore a suspended sandbox's memory, so its processes carry on.
+    Resume(cmd::lifecycle::ResumeArgs),
+    /// Shut sandboxes' VMs down, keeping their disks and volumes. Unlike
+    /// `suspend`, nothing in memory survives: `start` boots the image's init
+    /// again on the same writable disk, and a kit's startup hooks run again.
     Stop(cmd::lifecycle::StopArgs),
-    /// Restore a stopped sandbox from its snapshot.
-    #[command(visible_alias = "resume")]
+    /// Cold-boot a stopped sandbox on its kept disks, and on the kernel an
+    /// earlier `start --kernel` chose, else its template's current one.
     Start(cmd::lifecycle::StartArgs),
-    /// Shut a sandbox's VM down, keeping its disks. Unlike `stop`, nothing
-    /// in memory survives: `boot` starts the image's init again on the same
-    /// writable disk, and a kit's startup hooks run again.
-    Shutdown(cmd::lifecycle::ShutdownArgs),
-    /// Cold-boot a shut-down sandbox on its existing disks, and on the
-    /// kernel an earlier `boot --kernel` chose, else its template's current
-    /// one.
-    Boot(cmd::lifecycle::BootArgs),
     /// Replace a sandbox's root disk, discarding everything written to it
     /// but the paths kept, while keeping its id, address, name and volumes.
     /// The old disk is let go only once the new one has booted.
@@ -198,9 +195,10 @@ enum Command {
     /// Tokens for calling a sandbox's node directly, without the orchestrator.
     #[command(subcommand)]
     Token(TokenCommand),
-    /// Destroy sandboxes.
+    /// Delete sandboxes in any state, with their disks, saved memory and
+    /// stored state.
     #[command(visible_alias = "rm")]
-    Remove(cmd::lifecycle::RemoveArgs),
+    Delete(cmd::lifecycle::DeleteArgs),
     /// Read and replace a sandbox's configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -275,7 +273,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Command::Top(args) => cmd::exec::top(client, args).await?,
         Command::Inspect(args) => cmd::sandbox::inspect(client, args).await?,
         Command::Stats(args) => cmd::stats::stats(client, args).await?,
-        Command::Commit(args) => cmd::snapshots::commit(client, args).await?,
         Command::Fork(args) => cmd::sandbox::fork(client, args).await?,
         Command::Move(args) => cmd::sandbox::move_sandbox(client, args).await?,
         Command::Exec(args) => cmd::exec::exec(client, args).await?,
@@ -288,10 +285,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Command::Group(command) => cmd::users::group(client, command).await?,
         Command::Run(args) => cmd::exec::run(client, args).await?,
         Command::Copy(args) => cmd::files::cp(client, args).await?,
+        Command::Suspend(args) => cmd::lifecycle::suspend(client, args).await?,
+        Command::Resume(args) => cmd::lifecycle::resume(client, args).await?,
         Command::Stop(args) => cmd::lifecycle::stop(client, args).await?,
         Command::Start(args) => cmd::lifecycle::start(client, args).await?,
-        Command::Shutdown(args) => cmd::lifecycle::shutdown(client, args).await?,
-        Command::Boot(args) => cmd::lifecycle::boot(client, args).await?,
         Command::Recreate(args) => cmd::lifecycle::recreate(client, args).await?,
         Command::Secret(command) => cmd::secrets::run(client, command).await?,
         Command::Sessions(args) => cmd::sandbox::sessions(client, args).await?,
@@ -301,7 +298,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Command::Input(args) => cmd::display::input(client, args).await?,
         Command::Record(command) => cmd::display::record(client, command).await?,
         Command::Token(command) => cmd::access::token(client, command).await?,
-        Command::Remove(args) => cmd::lifecycle::remove(client, args).await?,
+        Command::Delete(args) => cmd::lifecycle::delete(client, args).await?,
         Command::Config(command) => cmd::config::run(client, command).await?,
         Command::Expose(args) => cmd::ports::expose(client, args).await?,
         Command::Port(args) => cmd::ports::port(client, args).await?,
@@ -347,7 +344,7 @@ mod tests {
     #[test]
     fn every_alias_is_listed_in_help() {
         let help = Args::command().render_long_help().to_string();
-        for alias in ["list", "ls", "resume", "ports", "pause", "rm", "cp"] {
+        for alias in ["list", "ls", "ports", "rm", "cp"] {
             assert!(help.contains(alias), "{alias} is missing from --help");
         }
     }

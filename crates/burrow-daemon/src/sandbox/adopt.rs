@@ -14,7 +14,7 @@ use burrow_proto::common::v1 as common;
 use burrow_vmm::{Hypervisor, HypervisorExt};
 
 use super::{
-    Admitted, BootKernel, DETAIL_LOST, Destroy, EVENT_DESTROYED, EVENT_RECOVERED, EVENT_STARTED,
+    Admitted, BootKernel, DETAIL_LOST, Destroy, EVENT_DELETED, EVENT_RECOVERED, EVENT_STARTED,
     EVENT_STOPPED, FIRST_GENERATION, MAX_MEMORY_CHAIN, Provisioning, REASON_LOST, Recovery,
     RestoreSource, RunningSandbox, STARTED_RESUME, SandboxManager, Teardown, Unruling, Usage,
     build_key, discover_memory_chain, disk_file, settled, storage, volume_image, with_frozen,
@@ -176,11 +176,10 @@ impl SandboxManager {
         if !exists(disk_file(guest_os)).await {
             tracing::warn!(
                 sandbox = row.id,
-                "nothing of the sandbox is left on disk; recording it destroyed"
+                "nothing of the sandbox is left on disk; recording it deleted"
             );
             stored.id = row.id.clone();
-            self.log_recorded(&stored, EVENT_DESTROYED, DETAIL_LOST)
-                .await;
+            self.log_recorded(&stored, EVENT_DELETED, DETAIL_LOST).await;
             // Recovery has not reserved its lease or ruled it yet.
             let _ = self
                 .teardown(Teardown {

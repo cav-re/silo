@@ -81,7 +81,7 @@ pub struct RunArgs {
     #[command(flatten)]
     exec: ExecFlags,
     /// Suspend the sandbox once the command exits.
-    #[arg(long = "stop", conflicts_with = "is_removed_after")]
+    #[arg(long = "suspend", conflicts_with = "is_removed_after")]
     is_suspended_after: bool,
     /// Delete the sandbox once the command exits.
     #[arg(long = "rm")]
@@ -180,13 +180,13 @@ pub async fn kill(
 ) -> anyhow::Result<()> {
     // Docker kills the container; burrow kills a command. Guessing
     // which one a bare id meant would either signal the wrong process
-    // or destroy a sandbox nobody asked to lose.
+    // or delete a sandbox nobody asked to lose.
     let Some(command_id) = command_id else {
         anyhow::bail!(
             "burrow kill signals one command, so it needs a command id: \
              `burrow kill {id} <COMMAND-ID>`. `burrow top {id}` lists them. \
-             To stop the sandbox use `burrow stop {id}`, to destroy it \
-             `burrow rm {id}`"
+             To stop the sandbox use `burrow stop {id}`, to delete it \
+             `burrow delete {id}`"
         );
     };
     client
@@ -263,7 +263,7 @@ async fn run_in_sandbox(
     client: &mut Client,
     create: CreateFlags,
     exec: ExecFlags,
-    stop: bool,
+    suspend: bool,
     rm: bool,
     detach: bool,
     cmd: Vec<String>,
@@ -346,23 +346,23 @@ async fn run_in_sandbox(
         return Ok(0);
     }
 
-    // The sandbox `run` created is this function's to clean up, so --stop and
+    // The sandbox `run` created is this function's to clean up, so --suspend and
     // --rm happen whatever the exec did. An exec that failed is exactly the
     // case where a sandbox left behind holds capacity the caller cannot get
     // back without digging its id out of the error.
     let result = run_exec(&mut node.client, &node.sandbox_id, &exec, cmd).await;
 
-    if stop {
+    if suspend {
         match client
-            .pause_sandbox(api::SandboxRef {
+            .suspend_sandbox(api::SandboxRef {
                 sandbox_id: id.clone(),
             })
             .await
         {
-            Ok(_) => eprintln!("stopped {id}"),
+            Ok(_) => eprintln!("suspended {id}"),
             // Reported, not returned: losing the exec's own outcome to a
             // cleanup error would hide a command that did run.
-            Err(err) => eprintln!("could not stop {id}: {}", err.message()),
+            Err(err) => eprintln!("could not suspend {id}: {}", err.message()),
         }
     } else if rm {
         match client
@@ -750,7 +750,7 @@ mod tests {
             })
         ));
         assert!(Args::try_parse_from(["burrow", "run", "-d", "--rm", "--", "sh"]).is_err());
-        assert!(Args::try_parse_from(["burrow", "run", "-d", "--stop", "--", "sh"]).is_err());
-        assert!(Args::try_parse_from(["burrow", "run", "--rm", "--stop", "--", "sh"]).is_err());
+        assert!(Args::try_parse_from(["burrow", "run", "-d", "--suspend", "--", "sh"]).is_err());
+        assert!(Args::try_parse_from(["burrow", "run", "--rm", "--suspend", "--", "sh"]).is_err());
     }
 }

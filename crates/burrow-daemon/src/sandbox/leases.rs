@@ -260,7 +260,7 @@ impl SandboxManager {
                 && sandbox.idle_secs() >= lifetime.idle_suspend_secs as i64
                 && self.shares.open_connections(&id).await == 0
             {
-                match self.pause(&id).await {
+                match self.suspend(&id).await {
                     Ok(_) => {
                         tracing::info!(
                             sandbox = id,
@@ -439,7 +439,7 @@ impl SandboxManager {
                 let Ok(sandbox) = manager.get(&id).await else {
                     return;
                 };
-                match manager.pause(&id).await {
+                match manager.suspend(&id).await {
                     Ok(_) => sandbox.durable.set_fenced(true),
                     Err(err) if sandbox.is_running() => {
                         tracing::error!(sandbox = id, %err, "could not suspend")
@@ -521,7 +521,7 @@ impl SandboxManager {
         for sandbox in running {
             sandbox.durable.set_fenced(true);
             let id = sandbox.id().to_string();
-            match self.pause(&id).await {
+            match self.suspend(&id).await {
                 Ok(_) => tracing::warn!(sandbox = id, "suspended: not confirmed within the lease"),
                 Err(err) => {
                     tracing::error!(sandbox = id, %err, "could not suspend an unconfirmed sandbox")
@@ -611,7 +611,7 @@ impl SandboxManager {
         if is_machine && sandbox.is_suspended() {
             return Err(Status::failed_precondition(format!(
                 "sandbox {id} is suspended, and a macOS guest's saved memory restores only on \
-                 this Mac; resume it, or shut it down (`burrow shutdown {id}`), and move its disk"
+                 this Mac; resume it, or stop it (`burrow stop {id}`), and move its disk"
             )));
         }
         if !self.storage.is_movable(&sandbox) {
@@ -657,7 +657,7 @@ impl SandboxManager {
                     Err(boot) => Status::new(
                         err.code(),
                         format!(
-                            "{}; sandbox {id} was shut down for the move and did not boot again \
+                            "{}; sandbox {id} was stopped for the move and did not start again \
                              ({}), so it is stopped on its disk",
                             err.message(),
                             boot.message()
@@ -666,7 +666,7 @@ impl SandboxManager {
                 });
             }
         } else if sandbox.is_running() {
-            self.pause(id).await?;
+            self.suspend(id).await?;
         }
         if !is_machine && !self.storage.make_durable(&sandbox).await? {
             return Err(Status::failed_precondition(format!(

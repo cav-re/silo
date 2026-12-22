@@ -177,7 +177,7 @@ struct Args {
     /// threshold, which only means "unreachable right now".
     #[arg(long, default_value_t = 86_400, env = "BURROW_NODE_EXPIRY_SECS")]
     node_expiry_secs: u64,
-    /// Creates and lifecycle calls (start, stop, pause, resume, delete, fork,
+    /// Creates and lifecycle calls (suspend, resume, stop, start, delete, fork,
     /// move, snapshot) this replica sends one node at once. More queue here
     /// instead of piling onto the node.
     #[arg(

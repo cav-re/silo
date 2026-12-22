@@ -677,15 +677,16 @@ const ENDED_GUEST_EXITED: common::SessionEnd = common::SessionEnd::GuestExited;
 const ENDED_CRASHED: common::SessionEnd = common::SessionEnd::Crashed;
 
 /// Event kinds, as the log records them. A sandbox's life reads
-/// created, started, agent_ready, then stopped and started per suspend and
-/// resume, then destroyed; snapshot_created sits wherever a commit happened,
-/// and recovered wherever the node restarted.
+/// created, started, agent_ready, then suspended and resumed per suspend and
+/// resume, stopped and started per stop and start, then deleted;
+/// snapshot_created sits wherever a snapshot was taken, and recovered
+/// wherever the node restarted.
 const EVENT_CREATED: common::EventKind = common::EventKind::Created;
 const EVENT_STARTED: common::EventKind = common::EventKind::Started;
 const EVENT_AGENT_READY: common::EventKind = common::EventKind::AgentReady;
 const EVENT_STOPPED: common::EventKind = common::EventKind::Stopped;
-const EVENT_DESTROYED: common::EventKind = common::EventKind::Destroyed;
-/// Why a sandbox is destroyed here.
+const EVENT_DELETED: common::EventKind = common::EventKind::Deleted;
+/// Why a sandbox is deleted here.
 #[derive(Clone, Copy)]
 enum Destroy {
     /// Deleted, its stored state with it.
@@ -698,7 +699,7 @@ enum Destroy {
 /// The generation of every new sandbox's first placement: a create, a fork
 /// and a restore from a snapshot all make one.
 const FIRST_GENERATION: u64 = 1;
-/// A destroyed event's detail for a copy the store no longer lists here, or
+/// A deleted event's detail for a copy the store no longer lists here, or
 /// lists at a newer generation. Anything but a deliberate delete keeps a
 /// sandbox the object store can bring back.
 const DETAIL_UNLISTED: &str = "unlisted";
@@ -710,11 +711,11 @@ const EVENT_MEMORY_DISCARDED: common::EventKind = common::EventKind::MemoryDisca
 /// looked: its figures are the last the node recorded, not a reading.
 const DETAIL_LOST: &str = "lost";
 const REASON_LOST: &str = "the node stopped without suspending its VM, so its memory is lost; \
-                           its disk is kept, and `burrow boot` starts it again";
+                           its disk is kept, and `burrow start` starts it again";
 const REASON_VMM_EXITED: &str = "its VMM exited while it was running, so its memory is lost; \
-                                 its disk is kept, and `burrow boot` starts it again";
+                                 its disk is kept, and `burrow start` starts it again";
 const REASON_GUEST_EXITED: &str = "its guest shut down or reset itself, so its memory is lost; \
-                                   its disk is kept, and `burrow boot` starts it again";
+                                   its disk is kept, and `burrow start` starts it again";
 const REASON_MEMORY_DISCARDED: &str = "stopped while suspended, and the guest could not be resumed \
                                        to shut down cleanly, so its memory was discarded and what \
                                        it had not written to its disk is lost";
@@ -1017,8 +1018,8 @@ fn plan_reshape(
         {
             return Err(Status::failed_precondition(format!(
                 "{what} restores a Windows guest at {field} {current}, and {WINDOWS_KEEPS} \
-                 while it runs; ask for at least {current} instead of {want}, or shut it \
-                 down and boot it smaller"
+                 while it runs; ask for at least {current} instead of {want}, or stop it \
+                 and start it smaller"
             )));
         }
     }
@@ -3157,7 +3158,7 @@ impl SandboxManager {
                 return;
             }
             manager
-                .append_event(&record, shape, EVENT_STARTED, started_by.label())
+                .append_event(&record, shape, started_by.event_kind(), started_by.label())
                 .await;
             // Applied as a session lands, which is the one moment the count grows.
             if let Err(err) = manager
@@ -3187,7 +3188,8 @@ impl SandboxManager {
                 }
             })
             .await;
-        self.emit(sandbox, EVENT_STOPPED, ended_by.label()).await;
+        self.emit(sandbox, ended_by.event_kind(), ended_by.label())
+            .await;
     }
 
     /// Every VM a sandbox has run, newest first.
@@ -3393,8 +3395,7 @@ impl SandboxManager {
     /// Removes a sandbox recovery left out of service.
     async fn remove_held(&self, held: Held, detail: &str) {
         let id = held.record.id.clone();
-        self.log_recorded(&held.record, EVENT_DESTROYED, detail)
-            .await;
+        self.log_recorded(&held.record, EVENT_DELETED, detail).await;
         // Held before its tap was made or it was ruled.
         let _ = self
             .teardown(Teardown {
@@ -4198,7 +4199,7 @@ async fn no_virtio_mem(workdir: &Path) -> Option<String> {
     (!inspected.detected.capabilities.is_virtio_mem_built_in).then(|| {
         format!(
             "the guest's kernel ({} {}) has no virtio-mem built in, so it cannot take memory \
-             while it runs; shut it down, update it, and boot it, or rebuild its template with \
+             while it runs; stop it, update it, and start it, or rebuild its template with \
              a kernel that has CONFIG_VIRTIO_MEM",
             inspected.detected.version,
             crate::kernels::short(&inspected.digest)

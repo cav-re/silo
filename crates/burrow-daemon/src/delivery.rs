@@ -344,7 +344,7 @@ mod tests {
             .unwrap();
         assert!(delivery.is_reachable());
 
-        let seq = append(&store, burrow_proto::common::v1::EventKind::Destroyed).await;
+        let seq = append(&store, burrow_proto::common::v1::EventKind::Deleted).await;
         tokio::time::timeout(Duration::from_secs(5), delivery.wait(seq))
             .await
             .unwrap();

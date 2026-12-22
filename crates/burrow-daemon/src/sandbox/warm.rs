@@ -831,7 +831,7 @@ impl SandboxManager {
         }
         sandbox.base_record.lock().unwrap().state_reason = format!(
             "its guest agent never came up after it was created, so it was stopped on its disk; \
-             `burrow boot` starts it again: {err}"
+             `burrow start` starts it again: {err}"
         );
         self.resync_public(&sandbox).await;
         self.storage.volumes.release_all(id);

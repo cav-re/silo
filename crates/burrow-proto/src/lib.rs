@@ -47,16 +47,51 @@ impl std::fmt::Debug for guest::v1::SshHostKey {
     }
 }
 
+impl common::v1::SandboxState {
+    /// The name the CLI, the event log and the SDKs show.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::Creating => "creating",
+            Self::Running => "running",
+            Self::Suspended => "suspended",
+            Self::Deleted => "deleted",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+impl common::v1::Sandbox {
+    /// The state to show a reader, which is not always the state on record.
+    ///
+    /// A sandbox whose node has missed its heartbeats still carries whatever
+    /// state that node last reported, so it reads as `lost` rather than
+    /// `running`. `starting` is the same correction: a warm create returns as
+    /// soon as the VM is up, so a sandbox can be `running` with a guest that
+    /// has not answered yet. Anything sent to it waits.
+    pub fn display_state(&self) -> &'static str {
+        let state = self.state();
+        if self.is_unreachable {
+            "lost"
+        } else if self.is_agent_unconfirmed && state == common::v1::SandboxState::Running {
+            "starting"
+        } else {
+            state.label()
+        }
+    }
+}
+
 impl common::v1::EventKind {
     /// The name the event log and the CLI show.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Unspecified => "",
+            Self::Unspecified => "unspecified",
             Self::Created => "created",
             Self::Started => "started",
             Self::AgentReady => "agent_ready",
             Self::Stopped => "stopped",
-            Self::Destroyed => "destroyed",
+            Self::Deleted => "deleted",
             Self::SnapshotCreated => "snapshot_created",
             Self::Recovered => "recovered",
             Self::IpAttached => "ip_attached",
@@ -64,6 +99,8 @@ impl common::v1::EventKind {
             Self::MemoryDiscarded => "memory_discarded",
             Self::Resized => "resized",
             Self::SlowOperation => "slow_operation",
+            Self::Suspended => "suspended",
+            Self::Resumed => "resumed",
         }
     }
 }
@@ -71,10 +108,19 @@ impl common::v1::EventKind {
 impl common::v1::SessionStart {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Unspecified => "",
+            Self::Unspecified => "unspecified",
             Self::Boot => "boot",
             Self::Restore => "restore",
             Self::Resume => "resume",
+        }
+    }
+
+    /// The event a session started this way logs: a resume of the sandbox's
+    /// own memory is `resumed`, anything else `started`.
+    pub fn event_kind(self) -> common::v1::EventKind {
+        match self {
+            Self::Resume => common::v1::EventKind::Resumed,
+            _ => common::v1::EventKind::Started,
         }
     }
 }
@@ -82,7 +128,7 @@ impl common::v1::SessionStart {
 impl common::v1::SessionEnd {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Unspecified => "",
+            Self::Unspecified => "unspecified",
             Self::Suspended => "suspended",
             Self::Deleted => "deleted",
             Self::Failed => "failed",
@@ -92,12 +138,21 @@ impl common::v1::SessionEnd {
             Self::Crashed => "crashed",
         }
     }
+
+    /// The event a session ended this way logs: a suspend keeps the memory
+    /// and is `suspended`, anything else `stopped`.
+    pub fn event_kind(self) -> common::v1::EventKind {
+        match self {
+            Self::Suspended => common::v1::EventKind::Suspended,
+            _ => common::v1::EventKind::Stopped,
+        }
+    }
 }
 
 impl api::v1::UsageState {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Unspecified => "",
+            Self::Unspecified => "unspecified",
             Self::Running => "running",
             Self::Suspended => "suspended",
             Self::Stopped => "stopped",
@@ -108,7 +163,7 @@ impl api::v1::UsageState {
 impl api::v1::CommandState {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Unspecified => "unknown",
+            Self::Unspecified => "unspecified",
             Self::Running => "running",
             Self::Exited => "exited",
         }

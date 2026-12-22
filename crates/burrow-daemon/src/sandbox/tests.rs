@@ -1441,7 +1441,7 @@ async fn a_sandbox_whose_lease_cannot_be_reserved_is_held() {
     assert!(manager.list().await.is_empty());
     assert!(!workdir.exists());
     let last = events_of(&manager, id).await.pop().unwrap();
-    assert_eq!(last.kind, EVENT_DESTROYED as i32);
+    assert_eq!(last.kind, EVENT_DELETED as i32);
     tokio::fs::remove_dir_all(&data_dir).await.ok();
 }
 
@@ -1490,7 +1490,7 @@ async fn a_copy_the_store_does_not_list_is_destroyed_only_at_the_generation_repo
     let last = events_of(&manager, id).await.pop().unwrap();
     assert_eq!(
         (last.kind, last.detail.as_str()),
-        (EVENT_DESTROYED as i32, DETAIL_UNLISTED)
+        (EVENT_DELETED as i32, DETAIL_UNLISTED)
     );
     tokio::fs::remove_dir_all(&data_dir).await.ok();
 }
@@ -1647,7 +1647,7 @@ async fn a_sandbox_with_nothing_on_disk_is_recorded_destroyed() {
     let last = events_of(&manager, id).await.pop().unwrap();
     assert_eq!(
         (last.kind, last.detail.as_str()),
-        (EVENT_DESTROYED as i32, DETAIL_LOST)
+        (EVENT_DELETED as i32, DETAIL_LOST)
     );
     assert_eq!((last.cpu_usage_usec, last.rx_bytes), (9_000, 40));
     tokio::fs::remove_dir_all(&data_dir).await.ok();
@@ -2784,19 +2784,19 @@ pub(super) async fn under_fake_vmm(
     (sandbox, workdir)
 }
 
-/// A pause whose caller gave up mid-snapshot used to drop the VM it had
+/// A suspend whose caller gave up mid-snapshot used to drop the VM it had
 /// taken out of its slot, leaving a sandbox marked running with no VMM
-/// that every later pause called already suspended. The suspend now runs
+/// that every later suspend called already suspended. The suspend now runs
 /// to its end without the caller, and the sandbox lands suspended.
 #[tokio::test]
-async fn a_pause_whose_caller_gives_up_mid_snapshot_still_lands() {
+async fn a_suspend_whose_caller_gives_up_mid_snapshot_still_lands() {
     let manager = manager().await;
     let (sandbox, workdir) = under_fake_vmm(&manager, 300).await;
 
     let id = sandbox.id().to_string();
-    let paused = manager.detached(move |manager| async move { manager.pause(&id).await });
+    let suspended = manager.detached(move |manager| async move { manager.suspend(&id).await });
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), paused)
+        tokio::time::timeout(std::time::Duration::from_millis(100), suspended)
             .await
             .is_err(),
         "the caller must give up while the snapshot is still being written"
@@ -2816,9 +2816,9 @@ async fn a_pause_whose_caller_gives_up_mid_snapshot_still_lands() {
 }
 
 /// A sandbox whose VMM went away under it is not "already suspended": it
-/// is stopped on its disk with the reason, and the pause says so.
+/// is stopped on its disk with the reason, and the suspend says so.
 #[tokio::test]
-async fn a_pause_of_a_sandbox_that_lost_its_vmm_stops_it_with_the_reason() {
+async fn a_suspend_of_a_sandbox_that_lost_its_vmm_stops_it_with_the_reason() {
     let manager = manager().await;
     let sandbox = running("sbx_vmm_gone");
     manager
@@ -2827,7 +2827,7 @@ async fn a_pause_of_a_sandbox_that_lost_its_vmm_stops_it_with_the_reason() {
         .await
         .insert(sandbox.id().to_string(), Arc::clone(&sandbox));
 
-    let err = manager.pause("sbx_vmm_gone").await.unwrap_err();
+    let err = manager.suspend("sbx_vmm_gone").await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
     assert!(
         err.message().contains(REASON_VMM_EXITED),
@@ -3642,10 +3642,10 @@ fn bytes_reaching_a_parked_sandbox_are_not_counted() {
 }
 
 /// The work of restoring a VM used to land in the suspended interval its
-/// `started` event ended. That event now carries the totals from before
+/// `resumed` event ended. That event now carries the totals from before
 /// the restore, so the running interval it starts has it.
 #[tokio::test]
-async fn a_started_event_is_bounded_by_the_totals_before_the_vm() {
+async fn a_resumed_event_is_bounded_by_the_totals_before_the_vm() {
     let manager = manager().await;
     let sandbox = running("sbx_resumed");
     sandbox.base_record.lock().unwrap().id = "sbx_resumed".into();
@@ -3656,7 +3656,7 @@ async fn a_started_event_is_bounded_by_the_totals_before_the_vm() {
         .open_session(&sandbox, STARTED_RESUME, Some(before))
         .await;
     let started = events_of(&manager, "sbx_resumed").await.pop().unwrap();
-    assert_eq!(started.kind, EVENT_STARTED as i32);
+    assert_eq!(started.kind, common::EventKind::Resumed as i32);
     assert_eq!(started.cpu_usage_usec, 1_000);
     assert_eq!(sandbox.record().cpu_usage_usec, 5_301_000);
 }
