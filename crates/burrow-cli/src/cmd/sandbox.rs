@@ -14,10 +14,11 @@ use crate::cmd::network::{
 };
 use crate::cmd::ports::publish_ports;
 use crate::cmd::stats::usage_line;
+use crate::cmd::volumes::parse_mounts;
 use crate::exit::exit_status;
 use crate::format::{age, bytes, format_tags, pairs_json, rfc3339_from_unix_ms, truncate};
 use crate::parse::{parse_pairs, parse_resolution, parse_size_mib, parse_wait};
-use crate::{parse_mounts, timing};
+use crate::timing;
 
 #[derive(ClapArgs)]
 pub struct CreateArgs {

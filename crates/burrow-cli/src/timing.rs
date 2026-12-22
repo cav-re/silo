@@ -50,7 +50,7 @@ fn section(out: &mut String, title: &str, report: &api::OperationReport) {
         report.operation,
         report.node_id,
         report.hypervisor,
-        crate::rfc3339_from_unix_ms(report.started_at_unix_ms),
+        crate::format::rfc3339_from_unix_ms(report.started_at_unix_ms),
         secs_ms(report.took_ms),
     );
     if !report.error.is_empty() {
@@ -207,7 +207,7 @@ fn guest_text(out: &mut String, guest: &api::GuestEvidence) {
             out,
             "                {}ms late at {}",
             late.late_ms,
-            crate::rfc3339_from_unix_ms(late.at_unix_ms)
+            crate::format::rfc3339_from_unix_ms(late.at_unix_ms)
         );
     }
     if guest.sample_ms > 0 && !guest.cpus.is_empty() {
@@ -324,7 +324,7 @@ fn report_json(report: &api::OperationReport) -> serde_json::Value {
         "node_id": report.node_id,
         "operation": report.operation,
         "hypervisor": report.hypervisor,
-        "started_at": crate::rfc3339_from_unix_ms(report.started_at_unix_ms),
+        "started_at": crate::format::rfc3339_from_unix_ms(report.started_at_unix_ms),
         "took_ms": report.took_ms,
         "threshold_ms": report.threshold_ms,
         "slow": report.is_slow,
@@ -401,7 +401,7 @@ fn guest_json(guest: &api::GuestEvidence) -> serde_json::Value {
         })
     };
     serde_json::json!({
-        "collected_at": crate::rfc3339_from_unix_ms(guest.collected_at_unix_ms),
+        "collected_at": crate::format::rfc3339_from_unix_ms(guest.collected_at_unix_ms),
         "error": guest.error,
         "timer_period_ms": guest.timer_period_ms,
         "timer_wakeups": guest.timer_wakeups,
@@ -409,7 +409,7 @@ fn guest_json(guest: &api::GuestEvidence) -> serde_json::Value {
         "timer_max_late_ms": guest.timer_max_late_ms,
         "timer_p99_late_ms": guest.timer_p99_late_ms,
         "timer_recent_late": guest.timer_recent_late.iter().map(|late| serde_json::json!({
-            "at": crate::rfc3339_from_unix_ms(late.at_unix_ms),
+            "at": crate::format::rfc3339_from_unix_ms(late.at_unix_ms),
             "late_ms": late.late_ms,
         })).collect::<Vec<_>>(),
         "sample_ms": guest.sample_ms,
