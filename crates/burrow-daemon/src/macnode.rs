@@ -940,6 +940,10 @@ pub async fn clear_fill(workdir: &Path) {
 /// Where the agent is installed, as TCC names it.
 #[cfg(target_os = "macos")]
 const AGENT_PATH: &str = "/usr/local/libexec/burrow-guest";
+/// The code signing identifier the agent is signed with, which its privacy
+/// grants require. Its code hash changes with every upgrade; this does not.
+#[cfg(target_os = "macos")]
+const AGENT_IDENTIFIER: &str = "burrow-guest";
 /// trustd's admin trust settings, as `security trust-settings-export -d`
 /// writes them.
 #[cfg(target_os = "macos")]
@@ -1069,20 +1073,37 @@ fn trust_entry(der: &[u8]) -> anyhow::Result<(String, String)> {
 }
 
 /// Gives the agent Full Disk Access and leave to post input events by its
-/// path, which only root can write, so both survive the agent being
-/// upgraded.
+/// path, which only root can write, and its signing identifier, so both
+/// survive the agent being upgraded. A grant with no requirement would be
+/// pinned to the first binary that used it.
 #[cfg(target_os = "macos")]
 async fn grant_agent(db: &Path) -> anyhow::Result<()> {
     let db = db.to_string_lossy();
+    let requirement = hex::encode(agent_requirement());
     let grant = |service: &str| {
         format!(
             "insert or replace into access (service, client, client_type, auth_value, \
              auth_reason, auth_version, csreq, flags) values \
-             ('{service}', '{AGENT_PATH}', 1, 2, 4, 1, NULL, 0);"
+             ('{service}', '{AGENT_PATH}', 1, 2, 4, 1, X'{requirement}', 0);"
         )
     };
     let grants = grant("kTCCServiceSystemPolicyAllFiles") + &grant("kTCCServicePostEvent");
     run("/usr/bin/sqlite3", &[&db, &grants]).await
+}
+
+/// `identifier "burrow-guest"` as a compiled code requirement, the form
+/// `csreq -b` writes.
+#[cfg(target_os = "macos")]
+fn agent_requirement() -> Vec<u8> {
+    let identifier = AGENT_IDENTIFIER.as_bytes();
+    let length = 20 + identifier.len().next_multiple_of(4);
+    let mut blob = Vec::with_capacity(length);
+    for word in [0xfade_0c00, length as u32, 1, 2, identifier.len() as u32] {
+        blob.extend_from_slice(&word.to_be_bytes());
+    }
+    blob.extend_from_slice(identifier);
+    blob.resize(length, 0);
+    blob
 }
 
 #[cfg(target_os = "macos")]
@@ -1403,6 +1424,14 @@ mod tests {
     /// `BURROW_MAC_ROOT` (a PEM file; unset trusts none). Boot it after to
     /// check: `security verify-cert` and a URLSession fetch through the
     /// inspection proxy, and `burrow user delete`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_agent_requirement_is_its_identifier_compiled() {
+        let mut expected = hex::decode("fade0c000000002000000001000000020000000c").unwrap();
+        expected.extend_from_slice(b"burrow-guest");
+        assert_eq!(agent_requirement(), expected);
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     #[ignore = "writes a stopped macOS machine's disk"]

@@ -303,7 +303,8 @@ jobs:
           set -eu
           out=target/release
           codesign --force --sign - --entitlements deploy/macos/vz.entitlements "$out/burrowd"
-          codesign --force --sign - "$out/burrow-guest"
+          # The guest's privacy grants require this identifier.
+          codesign --force --sign - --identifier burrow-guest "$out/burrow-guest"
           codesign -d --entitlements - "$out/burrowd" 2>/dev/null | grep -q com.apple.security.virtualization
           mkdir -p release
           for bin in burrowd burrow-guest burrow; do
