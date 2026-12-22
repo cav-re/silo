@@ -1179,6 +1179,21 @@ fn warn_if_firecracker_lacks_huge_pages(hypervisors: &[burrow_vmm::Hypervisor]) 
     }
 }
 
+/// Warns when Firecracker is offered with `--firecracker-huge-pages false`.
+/// A resume over diff snapshots, sealed memory and, under `--jailer`, a
+/// create from a warm snapshot are served by the page-fault handler whatever
+/// `--lazy-memory` says, and filled a 4 KiB page per fault a large working
+/// set comes back a fault at a time: four million of them for 16 GiB.
+fn warn_if_huge_page_fill_is_off(hypervisors: &[burrow_vmm::Hypervisor], is_on: bool) {
+    if !is_on && hypervisors.contains(&burrow_vmm::Hypervisor::Firecracker) {
+        tracing::warn!(
+            "--firecracker-huge-pages is off, so restored Firecracker guests are served a 4 KiB \
+             page per fault and run on 4 KiB host mappings: a sandbox with a large working set \
+             resumes many times slower. Leave it on unless memory density matters more"
+        );
+    }
+}
+
 /// Warns when systemd-networkd or udev runs here without the files from
 /// `deploy/host` that leave sandbox taps alone, and when networkd-dispatcher
 /// runs at all: each tap otherwise costs a burst of host work as it appears.
@@ -2557,6 +2572,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     node_info.is_lease_required =
         args.is_lease_required || hypervisors.contains(&burrow_vmm::Hypervisor::Vz);
     warn_if_firecracker_lacks_huge_pages(&hypervisors);
+    warn_if_huge_page_fill_is_off(&hypervisors, args.is_firecracker_huge_page_fill_enabled);
     warn_unless_encrypted_at_rest(&args.data_dir);
     warn_if_taps_are_managed(std::path::Path::new("/"));
     node_info.is_nested_virt_supported = hypervisors
