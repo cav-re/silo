@@ -20,7 +20,10 @@ export {
   type BuildOptions,
   type BuildResult,
   type BuildStep,
+  type DiskSourceOptions,
+  type ImageSourceOptions,
   type TemplateInfo,
+  type WindowsSourceOptions,
 } from "./template.js";
 export {
   ChildProcess,

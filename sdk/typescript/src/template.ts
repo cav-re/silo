@@ -13,49 +13,68 @@ export interface BuildStep {
 
 export interface BuildOptions extends CallOptions {
   /**
-   * vCPUs given to the build sandbox. Defaults to 1 for Linux and the restore
-   * image's minimum for macOS.
+   * vCPUs of the build machine. They size the build only, never a sandbox of
+   * the template: each create names its own shape. Zero is 1 for steps, 4 for
+   * a Windows install and the restore image's minimum for a macOS install.
    */
-  vcpus?: number;
+  buildVcpus?: number;
   /**
-   * Memory given to the build sandbox, in MiB. Defaults to 1024 for Linux,
-   * 6144 for a Windows install and the restore image's minimum for macOS.
+   * Memory of the build machine, in MiB. It sizes the build only, never a
+   * sandbox of the template. Zero is 1024 for steps, 6144 for a Windows
+   * install and the restore image's minimum for a macOS install.
    */
-  memoryMib?: number;
+  buildMemoryMib?: number;
+  /**
+   * The template's disk in MiB, which every sandbox's root disk starts from.
+   * Zero is the base's plus 1024 for steps, 65536 for a macOS install, which
+   * needs 28672, and 32768 for a Windows install, which needs as much.
+   */
+  diskMib?: number;
   /**
    * Hypervisor every sandbox from the template runs under: `"firecracker"`,
-   * `"cloud-hypervisor"` or `"vz"`. Defaults to the base template's.
+   * `"cloud-hypervisor"` or `"vz"`. Empty is the base template's, else the
+   * first hypervisor offering the template's boot method.
    */
   hypervisor?: string;
   /**
    * Guest kernel the template's sandboxes boot, by the node's name for it
-   * ({@link NodeInfo.kernels}). Defaults to the base template's, else the
-   * node's default for the hypervisor: the Firecracker CI kernel for
-   * Firecracker, Cloud Hypervisor's own for Cloud Hypervisor.
+   * ({@link NodeInfo.kernels}). Empty is the base template's, else the node's
+   * default for the hypervisor.
    */
   kernel?: string;
   /**
-   * The build's root disk in MiB, which is the size of the image it makes:
-   * the base image plus 1024 by default. For {@link TemplateBuilder.fromIpsw},
-   * the installed macOS disk: 65536 by default, and macOS needs 28672. For
-   * {@link TemplateBuilder.fromWindows}, the disk Windows is installed on:
-   * 32768 by default and at least.
+   * Gives each sandbox a display of this resolution, with a keyboard and a
+   * tablet. A Linux template then needs a kernel with virtio-gpu and
+   * virtio-input, which the node picks when `kernel` is empty. Omitted builds
+   * a headless template, or keeps the display of a template source.
    */
-  diskMib?: number;
+  display?: DisplayResolution;
   /**
-   * Domains the build may reach. Omitted means unrestricted, because a build
-   * that installs packages needs the network by definition.
+   * Gives each sandbox a TPM 2.0 of its own, as Windows 11 expects. Taken
+   * with {@link TemplateBuilder.fromDisk} and {@link TemplateBuilder.fromWindows}.
    */
-  allowDomains?: string[];
+  tpm?: boolean;
   /**
    * Boot the image's own systemd under the agent instead of the agent alone.
-   * Everything created from the template keeps the mode. The image has to
-   * ship systemd.
+   * Everything created from the template keeps the mode. Taken with
+   * {@link TemplateBuilder.fromImage} and {@link TemplateBuilder.fromTemplate};
+   * the image has to ship systemd.
    */
   systemd?: boolean;
   /**
+   * Shows the template's sandboxes their node's own CPU rather than the
+   * pool's CPU baseline, so their saved memory restores only on a node with
+   * the same CPU. Everything built on the template keeps it.
+   */
+  hostCpu?: boolean;
+  /**
+   * Domains the build machine may reach while steps run. Omitted means
+   * unrestricted, because a build that installs packages needs the network.
+   */
+  allowDomains?: string[];
+  /**
    * The lessee the build runs for: its VM holds a slot on a node leased to
-   * this lessee while it runs. A macOS build needs one.
+   * this lessee while it runs. A macOS build requires one.
    */
   lessee?: string;
   /**
@@ -64,12 +83,6 @@ export interface BuildOptions extends CallOptions {
    * created from it is placed by its own labels.
    */
   nodeLabels?: Record<string, string>;
-  /**
-   * Secrets holding registry credentials, one per registry, for the build's
-   * image pulls, alongside the one given to {@link TemplateBuilder.fromImage}.
-   * Each must be stored for the build's `lessee`.
-   */
-  registrySecrets?: string[];
   /** Called for every build log line. */
   onBuildLogs?: (log: BuildLogEvent) => void;
 }
@@ -145,25 +158,105 @@ export function defaultBuildLogger(
   };
 }
 
-/** A Windows install, as {@link TemplateBuilder.fromWindows} describes it. */
-interface WindowsBuild {
-  edition: string;
-  isoUrl: string;
-  isoSha256: string;
-  isoFile: string;
-  image: string;
-  productKey: string;
-  adminPassword: string;
-  isRdpEnabled: boolean;
-  isAutologon: boolean;
+/** Options of {@link TemplateBuilder.fromImage}. */
+export interface ImageSourceOptions {
+  /**
+   * Secrets holding registry credentials, one per registry host, stored with
+   * {@link Burrow.setRegistrySecret} for the build's lessee.
+   */
+  registrySecrets?: string[];
+}
+
+/** Options of {@link TemplateBuilder.fromDisk}. */
+export interface DiskSourceOptions {
+  /** The OS on the disk. Required. */
+  guestOs: "linux" | "windows";
+  /** The node holding a disk file in its imports directory. Required with a file, refused with a URL. */
+  node?: string;
+  /** The disk's SHA-256, as hex, which the disk is checked against. */
+  sha256?: string;
+  /** How the template boots: `"kernel"`, the default for Linux, or `"firmware"`. */
+  boot?: "kernel" | "firmware";
+  /** The disk already runs the agent as a service, so the node changes nothing on it. */
+  agentInstalled?: boolean;
+}
+
+/** Options of {@link TemplateBuilder.fromWindows}. */
+export interface WindowsSourceOptions {
+  /** Another installer ISO of the edition: an `https://` URL, or a file name in the imports directory of `node`. */
+  iso?: string;
+  /** The installer's SHA-256, as hex, which a download is verified against and kept by. */
+  sha256?: string;
+  /** The node holding an ISO file in its imports directory. Required with a file, refused otherwise. */
+  node?: string;
+  /** The image in the installer's install.wim to install: its exact name, or the first whose name contains this. */
+  installImage?: string;
+  /** A product key for Setup, as XXXXX-XXXXX-XXXXX-XXXXX-XXXXX. */
+  productKey?: string;
+  /** The built-in Administrator's password. Empty has the node generate one and print it once. */
+  adminPassword?: string;
+  /** Turns Remote Desktop on and opens its firewall rule. */
+  rdp?: boolean;
+  /** Logs Administrator on at every boot. */
+  autologon?: boolean;
+}
+
+type Source =
+  | { image: { refs: string[]; registrySecrets: string[] } }
+  | {
+      disk: {
+        file: string;
+        url: string;
+        sha256: string;
+        guestOs: string;
+        boot: string;
+        isAgentInstalled: boolean;
+      };
+    }
+  | { template: { name: string } }
+  | { ipsw: { path: string; isLatest: boolean } }
+  | {
+      windows: {
+        edition: string;
+        isoUrl: string;
+        isoFile: string;
+        isoSha256: string;
+        installImage: string;
+        productKey: string;
+        adminPassword: string;
+        isRdp: boolean;
+        isAutologon: boolean;
+      };
+    };
+
+/**
+ * Splits `location` into an HTTPS URL or a file name in the imports directory
+ * of `node`, which a file requires.
+ */
+function splitLocation(location: string, node: string, what: string): { url: string; file: string } {
+  if (location.startsWith("https://")) {
+    if (node) throw invalid(`${what} at a URL takes no node`);
+    return { url: location, file: "" };
+  }
+  if (location.includes("://")) throw invalid(`${what} URL must use https`);
+  if (location && !node) {
+    throw invalid(`${what} file needs node: the node holding it in its imports directory`);
+  }
+  if (node && !location) throw invalid(`node is taken only with ${what} file`);
+  return { url: "", file: location };
+}
+
+function invalid(message: string): BurrowError {
+  return new BurrowError(message, "invalid_argument");
 }
 
 /**
- * Describes a guest image as a base plus a list of steps.
+ * Describes a template as one source, set by a `from*` method, plus the steps
+ * run on it.
  *
- * Steps run in a real sandbox and the resulting filesystem becomes the image,
- * so anything a command can do is fair game: there is no separate build
- * language to learn.
+ * Steps run in a build machine and its resulting filesystem becomes the
+ * template, so anything a command can do is available: there is no separate
+ * build language to learn. Each `from*` call replaces the source before it.
  *
  * ```ts
  * const template = Template()
@@ -177,74 +270,80 @@ interface WindowsBuild {
  * ```
  */
 export class TemplateBuilder {
-  private base = "";
-  private image = "";
-  private ipsw = "";
-  private disk = "";
-  private diskNode = "";
-  private diskOs = "";
-  private installAgent = false;
-  private boot = "";
-  private windows: WindowsBuild | undefined;
-  private tpm = false;
-  private display: DisplayResolution | undefined;
+  private source: Source | undefined;
+  private node = "";
   private readonly steps: BuildStep[] = [];
-  private registrySecrets: string[] = [];
 
   /**
-   * Sets the burrow template to start from. A build needs a base: this,
-   * {@link fromImage}, {@link fromIpsw}, {@link fromDisk} or
-   * {@link fromWindows}.
+   * Builds from OCI images, as an `image` template. One reference, such as
+   * `"python:3.12-slim"` or `"ghcr.io/org/tool@sha256:..."`, is an image;
+   * several are a Docker Sandbox Kit set, whose layers are overlaid in
+   * dependency order and whose lifecycle each create runs.
+   *
+   * The image's layers become the root filesystem and the agent is installed
+   * as init, so the image's environment and working directory carry over but
+   * nothing belonging to a container runtime (entrypoint, user, signal
+   * handling) does.
    */
-  fromTemplate(name: string): this {
-    this.base = name;
-    this.image = "";
-    this.ipsw = "";
-    this.disk = "";
-    this.windows = undefined;
-    this.registrySecrets = [];
-    return this;
+  fromImage(refOrRefs: string | string[], options: ImageSourceOptions = {}): this {
+    const refs = Array.isArray(refOrRefs) ? [...refOrRefs] : [refOrRefs];
+    return this.setSource({ image: { refs, registrySecrets: options.registrySecrets ?? [] } });
   }
 
   /**
-   * Imports an installed operating system's disk as a `disk` template: `disk`
-   * is the file name of a raw GPT disk image in the imports directory under
-   * `node`'s data directory, and `guestOs` is `"linux"` or `"windows"`.
-   * `installAgent` installs the node's agent as a systemd service in a Linux
-   * disk's root filesystem; without it the image must already run the agent.
-   * `boot` is how the template boots, the same under every hypervisor:
-   * `"kernel"`, the default for Linux, boots the node's kernel (the build's
-   * `kernel`) on the disk's root partition with the image's own init;
-   * `"firmware"` boots UEFI firmware, which starts the disk's own bootloader
-   * and kernel, needs Cloud Hypervisor, and is the only boot method for
-   * Windows. `tpm` gives each sandbox a TPM 2.0 of its own, as Windows 11
-   * expects. `display` gives each sandbox a display of that resolution, with
-   * a keyboard and a tablet. The template takes no steps, and its build is
-   * distributed to other nodes like any other.
+   * Keeps an installed operating system's disk, raw or qcow2, as a `disk`
+   * template.
+   *
+   * `source` is an `https://` URL the node downloads the disk from, or the
+   * disk's file name in the imports directory under `node`'s data directory,
+   * which then requires `node`. `boot` is how the template boots, the same
+   * under every hypervisor: `"kernel"`, the default for Linux, boots the
+   * node's kernel (the build's `kernel`) on the disk's root partition with
+   * the image's own init; `"firmware"` boots UEFI firmware, which starts the
+   * disk's own bootloader and kernel, needs Cloud Hypervisor, and is the only
+   * boot method for Windows.
+   *
+   * Unless `agentInstalled` states that the disk already runs the agent, the
+   * node installs its agent into a Linux disk's root filesystem. A Windows
+   * disk has to run the agent already. The template takes no steps.
    */
-  fromDisk(
-    disk: string,
-    node: string,
-    options: {
-      guestOs: "linux" | "windows";
-      installAgent?: boolean;
-      boot?: "kernel" | "firmware";
-      tpm?: boolean;
-      display?: DisplayResolution;
-    },
-  ): this {
-    this.disk = disk;
-    this.diskNode = node;
-    this.diskOs = options.guestOs;
-    this.installAgent = options.installAgent ?? false;
-    this.boot = options.boot ?? "";
-    this.tpm = options.tpm ?? false;
-    this.display = options.display;
-    this.image = "";
-    this.ipsw = "";
-    this.windows = undefined;
-    this.registrySecrets = [];
-    return this;
+  fromDisk(source: string, options: DiskSourceOptions): this {
+    const node = options.node ?? "";
+    const { url, file } = splitLocation(source, node, "a disk");
+    return this.setSource(
+      {
+        disk: {
+          file,
+          url,
+          sha256: options.sha256 ?? "",
+          guestOs: options.guestOs,
+          boot: options.boot ?? "",
+          isAgentInstalled: options.agentInstalled ?? false,
+        },
+      },
+      node,
+    );
+  }
+
+  /**
+   * Builds on another template: `name`, `name:tag`, `name@sha256:<hex>` or
+   * `sha256:<hex>`. Its kind, OS, boot method, hypervisor, kernel and display
+   * carry over unless the build names others.
+   */
+  fromTemplate(name: string): this {
+    return this.setSource({ template: { name } });
+  }
+
+  /**
+   * Installs macOS from a restore image on a Mac node, as a `vz` template:
+   * the restore image's absolute path on that node, or `"latest"`, which the
+   * node downloads from Apple and keeps. The template takes no steps; build
+   * on it with {@link fromTemplate} to add some.
+   */
+  fromIpsw(source: string): this {
+    return this.setSource({
+      ipsw: source === "latest" ? { path: "", isLatest: true } : { path: source, isLatest: false },
+    });
   }
 
   /**
@@ -252,99 +351,37 @@ export class TemplateBuilder {
    * installed disk as a Cloud Hypervisor `disk` template. `edition` is one of
    * `"server-2022"`, `"server-2025"`, `"win11-enterprise"`, `"win11-ltsc"`,
    * `"win11-iot-ltsc"` and `"win11-iot-ltsc-arm64"`; the node downloads
-   * Microsoft's evaluation media for it. `isoUrl` downloads another installer
-   * of the edition over HTTPS instead, and `isoFile` takes one from the
-   * imports directory of `node`; `isoSha256` checks either, and lets the node
-   * reuse a download. `image` picks the image in the installer by name,
-   * `productKey` is passed to Setup, and `adminPassword` is the
-   * Administrator's, which the node generates and prints once when it is
-   * empty. `rdp` turns Remote Desktop on, `autologon` logs Administrator on at
-   * every boot, `tpm` gives each sandbox a TPM 2.0 and `display` a display of
-   * that resolution. The template takes no steps.
+   * Microsoft's evaluation media for it unless `iso` names another installer
+   * of the edition. The template takes no steps.
    */
-  fromWindows(
-    edition: string,
-    options: {
-      isoUrl?: string;
-      isoSha256?: string;
-      isoFile?: string;
-      node?: string;
-      image?: string;
-      productKey?: string;
-      adminPassword?: string;
-      rdp?: boolean;
-      autologon?: boolean;
-      tpm?: boolean;
-      display?: DisplayResolution;
-    } = {},
-  ): this {
-    this.windows = {
-      edition,
-      isoUrl: options.isoUrl ?? "",
-      isoSha256: options.isoSha256 ?? "",
-      isoFile: options.isoFile ?? "",
-      image: options.image ?? "",
-      productKey: options.productKey ?? "",
-      adminPassword: options.adminPassword ?? "",
-      isRdpEnabled: options.rdp ?? false,
-      isAutologon: options.autologon ?? false,
-    };
-    this.diskNode = options.node ?? "";
-    this.tpm = options.tpm ?? false;
-    this.display = options.display;
-    this.image = "";
-    this.ipsw = "";
-    this.disk = "";
-    this.registrySecrets = [];
-    return this;
+  fromWindows(edition: string, options: WindowsSourceOptions = {}): this {
+    const node = options.node ?? "";
+    const { url, file } = splitLocation(options.iso ?? "", node, "an installer ISO");
+    return this.setSource(
+      {
+        windows: {
+          edition,
+          isoUrl: url,
+          isoFile: file,
+          isoSha256: options.sha256 ?? "",
+          installImage: options.installImage ?? "",
+          productKey: options.productKey ?? "",
+          adminPassword: options.adminPassword ?? "",
+          isRdp: options.rdp ?? false,
+          isAutologon: options.autologon ?? false,
+        },
+      },
+      node,
+    );
   }
 
-  /**
-   * Installs macOS from a restore image on a Mac node: a path on that node,
-   * or `"latest"`, which the node downloads from Apple and keeps. The
-   * template runs under `vz` and takes no steps; build on it with
-   * {@link fromTemplate} to add some.
-   */
-  fromIpsw(source: string): this {
-    this.ipsw = source;
-    this.image = "";
-    this.windows = undefined;
-    this.registrySecrets = [];
-    return this;
-  }
-
-  /**
-   * Starts from an OCI image, e.g. `"python:3.12-slim"` or
-   * `"ghcr.io/org/tool@sha256:..."`.
-   *
-   * Its layers become the root filesystem and burrow's agent is installed as
-   * init, so the image's environment and working directory carry over but
-   * nothing belonging to a container runtime (entrypoint, user, signal
-   * handling) does.
-   *
-   * `registrySecret` names a secret holding credentials for the image's
-   * registry, stored with {@link Burrow.setRegistrySecret} for the build's
-   * lessee.
-   */
-  fromImage(reference: string, options: { registrySecret?: string } = {}): this {
-    this.image = reference;
-    this.ipsw = "";
-    this.windows = undefined;
-    this.registrySecrets = options.registrySecret ? [options.registrySecret] : [];
+  private setSource(source: Source, node = ""): this {
+    this.source = source;
+    this.node = node;
     return this;
   }
 
   /** Runs a shell command. */
-  /**
-   * Gives each sandbox a display of that resolution, with a keyboard and a
-   * tablet. A Linux template needs a kernel with virtio-gpu and virtio-input
-   * built in, which the node picks when none is named. A build on a template with a display keeps it.
-   */
-  withDisplay(display: DisplayResolution): this {
-    this.display = display;
-    return this;
-  }
-
   runCmd(...commands: string[]): this {
     for (const command of commands) {
       if (command.trim()) this.steps.push({ run: command });
@@ -400,40 +437,28 @@ export class TemplateBuilder {
 
   /** @internal The `BuildTemplateRequest` this builder describes. */
   toRequest(name: string, options: BuildOptions) {
-    if (!this.base && !this.image && !this.ipsw && !this.disk && !this.windows) {
-      throw new BurrowError(
-        "a template build needs a base: call fromTemplate, fromImage, fromIpsw, fromDisk or " +
-          "fromWindows",
-        "invalid_argument",
+    if (!this.source) {
+      throw invalid(
+        "a template build needs a base: call fromImage, fromDisk, fromTemplate, fromIpsw or fromWindows",
       );
     }
     return {
       name,
-      // An OCI base takes the place of a template base; sending both would
-      // leave the node to guess which was meant.
-      from: this.image || this.ipsw || this.disk || this.windows ? "" : this.base,
-      fromImage: this.image,
-      fromIpsw: this.ipsw,
-      fromDisk: this.disk,
-      nodeId: this.diskNode,
-      windows: this.windows,
-      guestOs: this.diskOs,
-      isAgentInstalled: this.installAgent,
-      boot: this.boot,
-      isTpm: this.tpm,
-      display: this.display,
+      ...this.source,
       steps: this.steps,
-      // Zero is the node's default for the guest being built.
-      vcpus: options.vcpus ?? 0,
-      memMib: options.memoryMib ?? 0,
       allowDomains: options.allowDomains ?? [],
-      isSystemd: options.systemd ?? false,
+      buildVcpus: options.buildVcpus ?? 0,
+      buildMemMib: options.buildMemoryMib ?? 0,
+      diskMib: options.diskMib ?? 0,
       hypervisor: options.hypervisor ?? "",
       kernel: options.kernel ?? "",
-      diskMib: options.diskMib ?? 0,
+      display: options.display,
+      isTpm: options.tpm ?? false,
+      isSystemd: options.systemd ?? false,
+      isHostCpu: options.hostCpu ?? false,
       lessee: options.lessee ?? "",
       nodeLabels: options.nodeLabels ?? {},
-      registrySecrets: [...new Set([...this.registrySecrets, ...(options.registrySecrets ?? [])])],
+      nodeId: this.node,
     };
   }
 }

@@ -15,7 +15,7 @@ from burrow import Sandbox
 sandbox = Sandbox.get_or_create(
     name=f"quickstart-py-{os.environ.get('USER', 'local').lower()}",
     # A create must name a template; burrow ships none of its own. Import this
-    # one with: burrow pull python:3.12 --name python
+    # one with: burrow templates build python --from image:python:3.12
     template="python",
     network_policy={
         "mode": "allowlist",

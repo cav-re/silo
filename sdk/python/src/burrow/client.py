@@ -361,41 +361,61 @@ class Templates:
         template: TemplateBuilder,
         name: str,
         *,
-        vcpus: int = 0,
-        memory_mib: int = 0,
+        build_vcpus: int = 0,
+        build_memory_mib: int = 0,
         disk_mib: int = 0,
         hypervisor: str = "",
         kernel: str = "",
-        allow_domains: Optional[List[str]] = None,
+        display: Optional[Tuple[int, int]] = None,
+        tpm: bool = False,
         systemd: bool = False,
+        host_cpu: bool = False,
+        allow_domains: Optional[List[str]] = None,
         lessee: str = "",
         node_labels: Optional[Dict[str, str]] = None,
-        registry_secrets: Optional[List[str]] = None,
         on_build_logs: Optional[Callable[[BuildLogEvent], Any]] = None,
         timeout: float = 30 * 60.0,
     ) -> BuiltTemplate:
-        """Builds a template and publishes it under `name`. `lessee` runs the
-        build on a node leased to that lessee, which a macOS build needs, and
-        `node_labels` on a node carrying every one of those labels. The
-        template is not bound to the build's labels.
+        """Builds a template and publishes it under `name`.
 
-        `registry_secrets` names secrets holding registry credentials, one per
-        registry, which the build's image pulls use. Each must be stored for
-        the build's `lessee`."""
+        `build_vcpus` and `build_memory_mib` size the build machine only, never
+        a sandbox of the template: each create names its own shape. Zero is
+        1 vCPU and 1024 MiB for steps, 4 vCPUs and 6144 MiB for a Windows
+        install, and the restore image's minimum for a macOS install.
+        `disk_mib` is the template's disk, which every sandbox's root disk
+        starts from: zero is the base's plus 1024 for steps, 65536 for a macOS
+        install and 32768 for a Windows install.
+
+        `hypervisor` is `"firecracker"`, `"cloud-hypervisor"` or `"vz"`, and
+        `kernel` names the node's guest kernel; empty is the base template's,
+        else the default for the boot method. `display` gives each sandbox a
+        display of that (width, height), with a keyboard and a tablet. `tpm`
+        gives each sandbox a TPM 2.0 of its own, with a disk or Windows
+        source. `systemd` boots the image's own systemd under the agent, with
+        an image or template source. `host_cpu` shows sandboxes their node's
+        own CPU rather than the pool's CPU baseline.
+
+        `allow_domains` limits what the build machine may reach while steps
+        run; empty is unrestricted. `lessee` runs the build on a node leased
+        to that lessee, which a macOS build requires, and `node_labels` on a
+        node carrying every one of those labels. The template is not bound to
+        the build's labels. `timeout` is the build's deadline."""
         return build_template(
             self._transport,
             template,
             name,
-            vcpus=vcpus,
-            memory_mib=memory_mib,
+            build_vcpus=build_vcpus,
+            build_memory_mib=build_memory_mib,
             disk_mib=disk_mib,
             hypervisor=hypervisor,
             kernel=kernel,
-            allow_domains=allow_domains,
+            display=display,
+            tpm=tpm,
             systemd=systemd,
+            host_cpu=host_cpu,
+            allow_domains=allow_domains,
             lessee=lessee,
             node_labels=node_labels,
-            registry_secrets=registry_secrets,
             on_build_logs=on_build_logs,
             timeout=timeout,
         )
@@ -738,8 +758,8 @@ class Burrow:
         create a sandbox it is scoped to can read it there.
 
         `registry_credential` marks credentials for one container registry,
-        which only builds of `lessee` may name in `registry_secrets`. The
-        value is a Docker config with one `auths` entry, or
+        which only builds of `lessee` may name in the `registry_secrets` of
+        `from_image`. The value is a Docker config with one `auths` entry, or
         `{"registry": ..., "username": ..., "password": ...}`; see
         `set_registry_secret`."""
         self._transport.unary(

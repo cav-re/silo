@@ -710,7 +710,8 @@ export class Burrow {
 
   /**
    * Stores a registry's username and password or token as a registry
-   * credential, for builds of `lessee` to name in `registrySecrets`.
+   * credential, for builds of `lessee` to name in the `registrySecrets` of
+   * {@link TemplateBuilder.fromImage}.
    * `registry` is the host, e.g. `ghcr.io`. Omitted, `lessee` admits only
    * builds with none.
    */

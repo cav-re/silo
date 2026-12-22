@@ -1,6 +1,8 @@
 """Builds: the digest a build reports, and the tag and build a listing names."""
 
-from burrow import TemplateBuilder
+import pytest
+
+from burrow import BurrowError, TemplateBuilder
 from burrow._pb import api_pb2, common_pb2
 from burrow.sandbox import _to_sandbox_info
 from burrow.template import build_template, to_template_info
@@ -28,108 +30,163 @@ class Recorder:
         yield api_pb2.BuildLog(done=api_pb2.BuildDone(template="win11", digest=DIGEST))
 
 
-def test_a_disk_import_names_the_disk_its_node_its_os_and_the_tpm():
+def built(builder, name="t", **options):
     recorder = Recorder()
-    built = build_template(
-        recorder,
-        TemplateBuilder().from_disk("win.raw", "node_a", guest_os="windows", tpm=True),
-        "win11",
-    )
-    request = recorder.requests[0]
-    assert built.digest == DIGEST
-    assert (request.from_disk, request.node_id, request.is_tpm) == ("win.raw", "node_a", True)
-    assert (request.guest_os, request.is_agent_installed) == ("windows", False)
-    assert getattr(request, "from") == ""
+    build_template(recorder, builder, name, **options)
+    return recorder.requests[0]
 
 
-def test_a_linux_disk_import_can_install_the_agent():
-    recorder = Recorder()
-    build_template(
-        recorder,
-        TemplateBuilder().from_disk("noble.raw", "node_a", guest_os="linux", install_agent=True),
-        "noble",
+def test_one_image_reference_is_an_image_and_several_a_kit_set():
+    request = built(TemplateBuilder().from_image("alpine:3.20"))
+    assert request.WhichOneof("source") == "image"
+    assert list(request.image.refs) == ["alpine:3.20"]
+    kits = built(
+        TemplateBuilder().from_image(["kit/a:1", "kit/b:1"], registry_secrets=["ghcr", "quay"]),
+        lessee="acme",
     )
-    request = recorder.requests[0]
-    assert (request.guest_os, request.is_agent_installed, request.boot) == ("linux", True, "")
-    info = to_template_info(
-        api_pb2.TemplateInfo(name="noble", guest_os="linux", kind="disk", boot="kernel")
-    )
-    assert (info.guest_os, info.kind, info.boot) == ("linux", "disk", "kernel")
+    assert list(kits.image.refs) == ["kit/a:1", "kit/b:1"]
+    assert list(kits.image.registry_secrets) == ["ghcr", "quay"]
+    assert kits.lessee == "acme"
 
 
-def test_a_linux_disk_import_names_its_boot_method():
-    recorder = Recorder()
-    build_template(
-        recorder,
-        TemplateBuilder().from_disk("noble.raw", "node_a", guest_os="linux", boot="firmware"),
-        "noble",
-        hypervisor="cloud-hypervisor",
+def test_a_disk_file_names_its_node_and_a_disk_url_none():
+    request = built(
+        TemplateBuilder().from_disk("win.raw", node="node_a", guest_os="windows", sha256="ab" * 32),
+        tpm=True,
     )
-    request = recorder.requests[0]
-    assert (request.boot, request.hypervisor) == ("firmware", "cloud-hypervisor")
+    assert request.WhichOneof("source") == "disk"
+    assert (request.disk.file, request.disk.url, request.node_id) == ("win.raw", "", "node_a")
+    assert (request.disk.guest_os, request.disk.sha256, request.is_tpm) == ("windows", "ab" * 32, True)
+    assert request.disk.is_agent_installed is False
+    url = built(
+        TemplateBuilder().from_disk(
+            "https://example.com/noble.qcow2", guest_os="linux", boot="firmware", agent_installed=True
+        )
+    )
+    assert (url.disk.url, url.disk.file, url.node_id) == ("https://example.com/noble.qcow2", "", "")
+    assert (url.disk.boot, url.disk.is_agent_installed) == ("firmware", True)
 
 
-def test_a_disk_import_asks_for_a_display_and_a_sandbox_reports_it():
-    recorder = Recorder()
-    build_template(
-        recorder,
-        TemplateBuilder().from_disk("win.raw", "node_a", guest_os="windows", display=(1280, 800)),
-        "win22",
-    )
-    request = recorder.requests[0]
-    assert (request.display.width, request.display.height) == (1280, 800)
-    headless = Recorder()
-    build_template(
-        headless, TemplateBuilder().from_disk("win.raw", "node_a", guest_os="windows"), "win22"
-    )
-    assert not headless.requests[0].HasField("display")
-    raw = common_pb2.Sandbox(id="s", display=common_pb2.Display(width=1920, height=1080))
-    assert _to_sandbox_info(raw).display == (1920, 1080)
-    assert _to_sandbox_info(common_pb2.Sandbox(id="s")).display is None
+@pytest.mark.parametrize(
+    "source,node",
+    [
+        ("noble.raw", ""),
+        ("https://example.com/noble.raw", "node_a"),
+        ("http://example.com/noble.raw", ""),
+    ],
+)
+def test_a_disk_without_the_node_its_file_needs_is_refused(source, node):
+    with pytest.raises(BurrowError) as err:
+        TemplateBuilder().from_disk(source, node=node, guest_os="linux")
+    assert err.value.code == "invalid_argument"
+
+
+def test_a_template_source_names_the_template():
+    request = built(TemplateBuilder().from_template("python:3.12").run_cmd("true"))
+    assert request.WhichOneof("source") == "template"
+    assert request.template.name == "python:3.12"
+    assert [step.run for step in request.steps] == ["true"]
+
+
+def test_a_restore_image_is_a_path_or_the_latest():
+    latest = built(TemplateBuilder().from_ipsw("latest"))
+    assert latest.WhichOneof("source") == "ipsw"
+    assert (latest.ipsw.is_latest, latest.ipsw.path) == (True, "")
+    path = built(TemplateBuilder().from_ipsw("/Users/build/macos.ipsw"))
+    assert (path.ipsw.is_latest, path.ipsw.path) == (False, "/Users/build/macos.ipsw")
 
 
 def test_a_windows_build_names_the_edition_and_its_options():
-    recorder = Recorder()
-    build_template(
-        recorder,
-        TemplateBuilder()
-        .from_template("base")
-        .from_windows(
+    request = built(
+        TemplateBuilder().from_windows(
             "win11-iot-ltsc",
-            iso_url="https://example.com/win11.iso",
-            iso_sha256="ab" * 32,
+            iso="https://example.com/win11.iso",
+            sha256="ab" * 32,
+            install_image="IoT Enterprise LTSC",
             product_key="AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
+            admin_password="pw",
             rdp=True,
             autologon=True,
-            tpm=True,
-            display=(1920, 1080),
         ),
-        "win11",
         disk_mib=65536,
     )
-    request = recorder.requests[0]
-    assert request.windows.edition == "win11-iot-ltsc"
-    assert request.windows.iso_url == "https://example.com/win11.iso"
-    assert request.windows.product_key == "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE"
-    assert (request.windows.is_rdp_enabled, request.windows.is_autologon) == (True, True)
-    assert (request.is_tpm, request.disk_mib) == (True, 65536)
-    assert (request.display.width, request.display.height) == (1920, 1080)
-    assert getattr(request, "from") == ""
-    assert request.node_id == ""
-
-    from_file = Recorder()
-    build_template(
-        from_file,
-        TemplateBuilder().from_windows("server-2022", iso_file="server.iso", node="node_a"),
-        "win2022",
+    assert request.WhichOneof("source") == "windows"
+    windows = request.windows
+    assert (windows.edition, windows.iso_url, windows.iso_file) == (
+        "win11-iot-ltsc",
+        "https://example.com/win11.iso",
+        "",
     )
-    assert (from_file.requests[0].windows.iso_file, from_file.requests[0].node_id) == (
+    assert (windows.iso_sha256, windows.install_image) == ("ab" * 32, "IoT Enterprise LTSC")
+    assert (windows.product_key, windows.admin_password) == ("AAAAA-BBBBB-CCCCC-DDDDD-EEEEE", "pw")
+    assert (windows.is_rdp, windows.is_autologon) == (True, True)
+    assert (request.disk_mib, request.node_id) == (65536, "")
+    from_file = built(TemplateBuilder().from_windows("server-2022", iso="server.iso", node="node_a"))
+    assert (from_file.windows.iso_file, from_file.windows.iso_url, from_file.node_id) == (
         "server.iso",
+        "",
         "node_a",
     )
-    plain = Recorder()
-    build_template(plain, TemplateBuilder().from_windows("server-2022").from_image("alpine"), "t")
-    assert not plain.requests[0].HasField("windows")
+    for options in ({"iso": "server.iso"}, {"node": "node_a"}):
+        with pytest.raises(BurrowError) as err:
+            TemplateBuilder().from_windows("server-2022", **options)
+        assert err.value.code == "invalid_argument"
+
+
+def test_the_last_source_wins():
+    request = built(
+        TemplateBuilder()
+        .from_windows("server-2022", iso="server.iso", node="node_a")
+        .from_image("alpine", registry_secrets=["ghcr"])
+        .from_template("base")
+    )
+    assert request.WhichOneof("source") == "template"
+    assert not request.HasField("windows") and not request.HasField("image")
+    assert request.node_id == ""
+
+
+def test_build_options_size_the_build_machine_and_shape_the_template():
+    request = built(
+        TemplateBuilder().from_image("debian:12"),
+        build_vcpus=4,
+        build_memory_mib=8192,
+        disk_mib=20480,
+        hypervisor="cloud-hypervisor",
+        kernel="ch-linux",
+        display=(1024, 768),
+        tpm=True,
+        systemd=True,
+        host_cpu=True,
+        allow_domains=["deb.debian.org"],
+    )
+    assert (request.build_vcpus, request.build_mem_mib, request.disk_mib) == (4, 8192, 20480)
+    assert (request.hypervisor, request.kernel) == ("cloud-hypervisor", "ch-linux")
+    assert (request.display.width, request.display.height) == (1024, 768)
+    assert (request.is_tpm, request.is_systemd, request.is_host_cpu) == (True, True, True)
+    assert list(request.allow_domains) == ["deb.debian.org"]
+    plain = built(TemplateBuilder().from_image("debian:12"))
+    assert not plain.HasField("display")
+    assert (plain.build_vcpus, plain.build_mem_mib, plain.is_host_cpu) == (0, 0, False)
+
+
+def test_a_listing_names_the_kind_os_boot_and_hypervisor():
+    info = to_template_info(
+        api_pb2.TemplateInfo(
+            name="noble", guest_os="linux", kind="disk", boot="kernel", hypervisor="firecracker"
+        )
+    )
+    assert (info.guest_os, info.kind, info.boot, info.hypervisor) == (
+        "linux",
+        "disk",
+        "kernel",
+        "firecracker",
+    )
+
+
+def test_a_sandbox_reports_its_display():
+    raw = common_pb2.Sandbox(id="s", display=common_pb2.Display(width=1920, height=1080))
+    assert _to_sandbox_info(raw).display == (1920, 1080)
+    assert _to_sandbox_info(common_pb2.Sandbox(id="s")).display is None
 
 
 def test_a_listing_names_the_tag_and_the_build_it_resolves_to():
@@ -138,40 +195,12 @@ def test_a_listing_names_the_tag_and_the_build_it_resolves_to():
     assert _to_sandbox_info(common_pb2.Sandbox(id="s", build_digest=DIGEST)).build_digest == DIGEST
 
 
-def test_an_image_build_asks_for_a_display():
-    recorder = Recorder()
-    build_template(
-        recorder, TemplateBuilder().from_image("debian:12").with_display(1024, 768), "desk"
-    )
-    request = recorder.requests[0]
-    assert request.from_image == "debian:12"
-    assert (request.display.width, request.display.height) == (1024, 768)
-
-
 def test_a_build_asks_for_the_labels_its_node_must_carry():
-    recorder = Recorder()
-    build_template(
-        recorder,
-        TemplateBuilder().from_template("node").run_cmd("npm ci"),
-        "app",
-        node_labels={"role": "build"},
+    request = built(
+        TemplateBuilder().from_template("node").run_cmd("npm ci"), node_labels={"role": "build"}
     )
-    assert dict(recorder.requests[0].node_labels) == {"role": "build"}
-    unlabelled = Recorder()
-    build_template(unlabelled, TemplateBuilder().from_template("node"), "app")
-    assert dict(unlabelled.requests[0].node_labels) == {}
-
-
-def test_a_build_names_its_registry_secrets_once_each():
-    recorder = Recorder()
-    builder = TemplateBuilder().from_image("ghcr.io/acme/app:1", registry_secret="ghcr")
-    build_template(recorder, builder, "app", lessee="acme", registry_secrets=["ghcr", "quay"])
-    request = recorder.requests[0]
-    assert list(request.registry_secrets) == ["ghcr", "quay"]
-    assert request.lessee == "acme"
-    rebased = Recorder()
-    build_template(rebased, builder.from_template("base"), "app")
-    assert list(rebased.requests[0].registry_secrets) == []
+    assert dict(request.node_labels) == {"role": "build"}
+    assert dict(built(TemplateBuilder().from_template("node")).node_labels) == {}
 
 
 class Unary:

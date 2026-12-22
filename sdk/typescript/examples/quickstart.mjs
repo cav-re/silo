@@ -15,7 +15,7 @@ import { Sandbox } from "../dist/index.js";
 const sandbox = await Sandbox.getOrCreate({
   name: `quickstart-${(process.env.USER ?? "local").toLowerCase()}`,
   // A create must name a template; burrow ships none of its own. Import this
-  // one with: burrow pull python:3.12 --name python
+  // one with: burrow templates build python --from image:python:3.12
   template: "python",
   networkPolicy: {
     mode: "allowlist",
