@@ -23,14 +23,16 @@ also needs `--disk-gib N`. The spike ran with `--cpus 4 --memory-mib 8192
 ## Build and sign
 
 ```sh
-scripts/macos/sign.sh        # builds the example and signs a copy at target/vz-signed/vz
+cargo build -p burrow-vmm --example vz
+mkdir -p target/vz-signed && cp target/debug/examples/vz target/vz-signed/vz
+codesign --force --sign - --entitlements deploy/macos/vz.entitlements target/vz-signed/vz
 ```
 
 Virtualization.framework refuses to create a machine in a process without the
 `com.apple.security.virtualization` entitlement. An ad-hoc signature
 (`codesign -s -`) carrying it is enough; no developer account is needed. Any
-cargo build that relinks the example drops its signature, which is why the
-script signs a copy outside `target/debug`.
+cargo build that relinks the example drops its signature, which is why a copy
+outside `target/debug` is signed.
 
 ## Build a template
 
@@ -175,11 +177,36 @@ DESIGN.md.
 
 ## burrowd as a macOS node
 
-`scripts/macos/node.sh` builds burrowd for the Mac, signs it with the
-entitlement and runs `burrowd serve --hypervisors vz` against the colima
-harness orchestrator (127.0.0.1:7070 from the Mac; the orchestrator dials the
-node back at `host.lima.internal:7171`). The node advertises `vz` with the
-host's macOS version.
+CONTRIBUTING.md has the commands that build burrowd and the macOS agent,
+sign them and run `burrowd serve --hypervisors vz` against the colima harness
+orchestrator (127.0.0.1:7070 from the Mac; the orchestrator dials the node
+back at `host.lima.internal:7171`). Releases ship both, signed, for a Mac
+node in a real cluster. The node advertises `vz` with the host's macOS
+version.
+
+With those signed copies in `target/vz-signed`, the harness node is:
+
+```sh
+AWS_ACCESS_KEY_ID=burrow AWS_SECRET_ACCESS_KEY=dev-objstore-secret \
+target/vz-signed/burrowd serve \
+  --orchestrator http://127.0.0.1:7070 --node-token dev-node-token \
+  --listen 127.0.0.1:7171 --advertise host.lima.internal:7171 \
+  --access-listen 127.0.0.1:7173 --access-advertise http://host.lima.internal:7173 \
+  --node-id node_mac --label os=macos \
+  --guest-binary target/vz-signed/burrow-guest \
+  --mesh-endpoint host.lima.internal:51820 --mesh-listen-address 127.0.0.1 \
+  --data-dir ~/.burrow --hypervisors vz \
+  --object-store s3://burrow/dev --object-store-endpoint http://127.0.0.1:9000 \
+  --object-store-key-file deploy/dev/objstore/store.key \
+  --dns-listen 127.0.0.1:5354 --proxy-listen 127.0.0.1:3129 --no-tailcat
+```
+
+The orchestrator is published on the Mac's loopback and reaches this node
+from inside colima as `host.lima.internal`, which lands on the Mac's loopback
+too, as do the harness nodes' WireGuard packets. Published ports listen on
+`--listen`'s address, since the advertised name does not resolve on the Mac.
+The data directory is short because each sandbox's vsock bridge binds a Unix
+socket in it, and macOS caps those paths at 104 bytes.
 
 Templates are built on the node, through the orchestrator like any build,
 not pulled:
@@ -219,7 +246,7 @@ gives the guest its lease, DNS goes through burrow's resolver, allowlist mode
 goes through the egress proxy, policy updates apply to the next flow, and
 `burrow expose` publishes through the stack on one address: `--publish-address`,
 by default the advertised address when it is one of the Mac's, otherwise
-`--listen`'s (127.0.0.1 under `node.sh`, where colima's `host.lima.internal`
+`--listen`'s (127.0.0.1 on the harness, where colima's `host.lima.internal`
 lands). There is no warm pool (a restore is slower than a cold boot), and a macOS sandbox
 cannot be stored, moved or snapshotted by name (its memory lives in a
 host-bound save file).
@@ -235,7 +262,7 @@ end of the disk each time, so recoveryOS stays.
 Private networks work as on Linux. The node claims an address slice at
 registration (index 2, `10.64.32.0/20`, on the harness), its guests' stacks are
 joined by an in-process router, and a userspace WireGuard endpoint in burrowd
-carries the slice to the Linux nodes' `burrow-wg`. `node.sh` binds it to
+carries the slice to the Linux nodes' `burrow-wg`. The harness node binds it to
 `127.0.0.1:51820` and advertises `host.lima.internal:51820`, which the colima
 nodes reach over UDP; their own endpoints (`node:51820`) do not resolve on the
 Mac, so it answers them where their keepalives come from. With two macOS
@@ -250,7 +277,7 @@ burrow exec mac-b -- dig @169.254.0.1 api.team.internal          # NXDOMAIN off 
 DNS needs a mode with egress (`--net allowlist`), as on Linux, where `none`
 mode cannot reach the resolver.
 
-The agent `node.sh` hands out is an ad hoc signed copy,
+The agent the harness node hands out is an ad hoc signed copy,
 `target/vz-signed/burrow-guest`, and the same file is what a template build
 installs, so a new template needs no upgrade. A guest whose agent differs
 is upgraded at handshake, under a bound of its own (two minutes) on top of the

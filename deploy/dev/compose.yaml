@@ -90,8 +90,8 @@ services:
       ROOT_ACCESS_KEY_ID: burrow
       ROOT_SECRET_ACCESS_KEY: dev-objstore-secret
     ports:
-      # Loopback only, for a macOS node on this machine
-      # (scripts/macos/node.sh); the committed keys open it.
+      # Loopback only, for a macOS node on this machine (CONTRIBUTING.md);
+      # the committed keys open it.
       - "127.0.0.1:9000:9000"
     volumes:
       - burrow-objstore-data:/data

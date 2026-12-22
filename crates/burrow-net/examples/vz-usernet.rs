@@ -11,7 +11,7 @@
 //! ```sh
 //! cargo build -p burrow-net --features usernet --example vz-usernet
 //! cp target/debug/examples/vz-usernet target/vz-signed/vz-usernet
-//! codesign --force --sign - --entitlements scripts/macos/vz.entitlements target/vz-signed/vz-usernet
+//! codesign --force --sign - --entitlements deploy/macos/vz.entitlements target/vz-signed/vz-usernet
 //! ```
 //!
 //! The guest gets 10.99.0.6/32 behind gateway 169.254.0.1, which resolves

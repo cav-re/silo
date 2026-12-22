@@ -39,6 +39,16 @@ colima start burrow --vm-type vz --nested-virtualization --cpu 4 --memory 8 --di
 docker --context colima-burrow compose -f deploy/dev/compose.yaml up -d --build
 ```
 
+To run a Mac node (`--hypervisors vz`) from your checkout, build `burrowd` and the macOS guest agent, then sign copies of them. Virtualization.framework refuses a process without the `com.apple.security.virtualization` entitlement, and an ad-hoc signature carrying it is enough:
+
+```sh
+cargo build --release -p burrow-daemon -p burrow-guest
+mkdir -p target/vz-signed && cp target/release/burrowd target/release/burrow-guest target/vz-signed/
+codesign -f -s - --entitlements deploy/macos/vz.entitlements target/vz-signed/burrowd && codesign -f -s - target/vz-signed/burrow-guest
+```
+
+Sign the copies, not the files in `target/release`: the next build that relinks them drops the signature. `scripts/macos/README.md` has the `burrowd serve` flags for the Colima stack.
+
 CI runs these, so run them first:
 
 ```sh
