@@ -1,4 +1,5 @@
 pub mod cluster;
+pub mod display;
 pub mod exec;
 pub mod files;
 pub mod leases;
