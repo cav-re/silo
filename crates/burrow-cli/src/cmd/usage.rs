@@ -2,7 +2,7 @@ use burrow_proto::api::v1 as api;
 use clap::Args as ClapArgs;
 
 use crate::client::Client;
-use crate::format::{bytes, duration_ms, rfc3339_from_unix_ms, sanitize, truncate};
+use crate::format::{bytes, duration_ms, rfc3339_from_unix_ms, sanitize};
 use crate::parse::unix_ms_from_utc;
 
 #[derive(ClapArgs)]
@@ -126,13 +126,13 @@ pub async fn usage(
         }
         (UsageFormat::Table, true) => {
             println!(
-                "{:<24} {:<10} {:>5} {:>12} {:>9} {:>9} {:>10} {:>10} {:>10}",
+                "{:<36} {:<10} {:>5} {:>12} {:>9} {:>9} {:>10} {:>10} {:>10}",
                 "GROUP", "STATE", "ROWS", "DURATION", "VCPU-H", "GIB-H", "CPU", "RX", "TX"
             );
             for sum in &resp.sums {
                 println!(
-                    "{:<24} {:<10} {:>5} {:>12} {:>9.3} {:>9.3} {:>10} {:>10} {:>10}",
-                    truncate(&sanitize(&sum.group), 24),
+                    "{:<36} {:<10} {:>5} {:>12} {:>9.3} {:>9.3} {:>10} {:>10} {:>10}",
+                    sanitize(&sum.group),
                     usage_state(sum.state),
                     sum.intervals,
                     duration_ms(sum.duration_ms),
@@ -146,18 +146,18 @@ pub async fn usage(
         }
         (UsageFormat::Table, false) => {
             println!(
-                "{:>6} {:<24} {:<10} {:>4} {:>6} {:<20} {:>12} {:>10} {:>10} {:>10} CLOSED",
+                "{:>6} {:<36} {:<10} {:>4} {:>6} {:<20} {:>12} {:>10} {:>10} {:>10} CLOSED",
                 "ID", "SANDBOX", "STATE", "VCPU", "MEM", "STARTED", "DURATION", "CPU", "RX", "TX"
             );
             for interval in &resp.intervals {
                 println!(
-                    "{:>6} {:<24} {:<10} {:>4} {:>6} {:<20} {:>12} {:>10} {:>10} {:>10} {}",
+                    "{:>6} {:<36} {:<10} {:>4} {:>6} {:<20} {:>12} {:>10} {:>10} {:>10} {}",
                     if interval.is_open {
                         "open".to_string()
                     } else {
                         interval.id.to_string()
                     },
-                    truncate(&sanitize(&interval.sandbox_id), 24),
+                    sanitize(&interval.sandbox_id),
                     usage_state(interval.state),
                     interval.vcpus,
                     interval.mem_mib,

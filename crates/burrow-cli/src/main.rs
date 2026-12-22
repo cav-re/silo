@@ -29,7 +29,15 @@ mod timing;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser)]
-#[command(name = "burrow", about = "Cav Silo sandbox CLI")]
+#[command(
+    name = "burrow",
+    about = "Cav Silo sandbox CLI",
+    after_help = "A sandbox is named by its id, a short id (sbx_ and at least 8 hex digits) or \
+                  its name; a snapshot by its id or a short id (snap_ and at least 8 hex \
+                  digits); a template by name, name:tag, name@sha256:<hex> or sha256:<hex>, \
+                  where the hex may be shortened to at least 12 digits. A short form that \
+                  more than one object starts with is refused with the candidates."
+)]
 struct Args {
     /// Orchestrator gRPC endpoint.
     #[arg(

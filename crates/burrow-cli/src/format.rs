@@ -28,6 +28,15 @@ pub fn short_digest(digest: &str) -> String {
     }
 }
 
+/// A template reference with any whole digest in it at its short form,
+/// which resolves wherever the whole one does while it is unique.
+pub fn short_reference(reference: &str) -> String {
+    match reference.split_once('@') {
+        Some((name, digest)) => format!("{name}@{}", short_digest(digest)),
+        None => short_digest(reference),
+    }
+}
+
 /// Tags as `k=v,k=v`, ordered so two listings of the same sandbox agree.
 pub fn format_tags(tags: &std::collections::HashMap<String, String>) -> String {
     let mut pairs: Vec<_> = tags.iter().collect();
@@ -153,6 +162,13 @@ mod tests {
     fn truncation_counts_characters_not_bytes() {
         let truncate = super::truncate;
         assert_eq!(truncate("short", 10), "short");
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        assert_eq!(super::short_reference(&digest), "sha256:abababababab");
+        assert_eq!(
+            super::short_reference(&format!("py@{digest}")),
+            "py@sha256:abababababab"
+        );
+        assert_eq!(super::short_reference("py:3.12"), "py:3.12");
         assert_eq!(truncate("exactly-10", 10), "exactly-10");
         assert_eq!(truncate("abcdefghijk", 10), "abcdefghi…");
         assert_eq!(truncate("ααααααααααα", 10), "ααααααααα…");

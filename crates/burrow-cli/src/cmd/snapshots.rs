@@ -2,7 +2,7 @@ use burrow_proto::api::v1 as api;
 use clap::Subcommand;
 
 use crate::client::Client;
-use crate::format::{rfc3339_from_unix_ms, sanitize, truncate};
+use crate::format::{or_dash, rfc3339_from_unix_ms, sanitize, short_reference, truncate};
 
 pub async fn run(mut client: Client, command: SnapshotCommand) -> anyhow::Result<()> {
     match command {
@@ -22,7 +22,7 @@ pub async fn run(mut client: Client, command: SnapshotCommand) -> anyhow::Result
                 println!("no snapshots");
             } else {
                 println!(
-                    "{:<38} {:<24} {:<16} {:>8}  {:<21} {:<21} {:<16} EXPIRES",
+                    "{:<38} {:<37} {:<24} {:>8}  {:<21} {:<21} {:<16} EXPIRES",
                     "SNAPSHOT", "SANDBOX", "TEMPLATE", "SIZE", "CREATED", "WHERE", "LESSEE"
                 );
                 for snapshot in resp.snapshots {
@@ -32,10 +32,10 @@ pub async fn run(mut client: Client, command: SnapshotCommand) -> anyhow::Result
                         (true, _) => "object store".to_string(),
                     };
                     println!(
-                        "{:<38} {:<24} {:<16} {:>7}M  {:<21} {:<21} {:<16} {}",
+                        "{:<38} {:<37} {:<24} {:>7}M  {:<21} {:<21} {:<16} {}",
                         snapshot.id,
-                        truncate(&snapshot.sandbox_id, 24),
-                        truncate(&snapshot.template, 16),
+                        or_dash(&snapshot.sandbox_id),
+                        truncate(&short_reference(&snapshot.template), 24),
                         snapshot.size_bytes / (1024 * 1024),
                         rfc3339_from_unix_ms(snapshot.created_at_unix_ms),
                         truncate(&location, 21),
@@ -77,7 +77,7 @@ pub async fn run(mut client: Client, command: SnapshotCommand) -> anyhow::Result
 pub enum SnapshotCommand {
     /// Save a sandbox's state as a snapshot. The sandbox keeps running.
     Create {
-        /// Sandbox to snapshot, by id or name.
+        /// Sandbox to snapshot, by id, short id or name.
         sandbox: String,
         /// Seconds from last use before the snapshot is swept. Omitted falls
         /// back to the sandbox's --snapshot-expiration-secs, and to no expiry

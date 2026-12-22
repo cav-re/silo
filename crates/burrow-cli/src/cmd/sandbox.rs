@@ -16,7 +16,10 @@ use crate::cmd::ports::publish_ports;
 use crate::cmd::stats::usage_line;
 use crate::cmd::volumes::parse_mounts;
 use crate::exit::exit_status;
-use crate::format::{age, bytes, format_tags, pairs_json, rfc3339_from_unix_ms, truncate};
+use crate::format::{
+    age, bytes, format_tags, pairs_json, rfc3339_from_unix_ms, short_digest, short_reference,
+    truncate,
+};
 use crate::parse::{parse_pairs, parse_resolution, parse_size_mib, parse_wait};
 use crate::timing;
 
@@ -759,7 +762,7 @@ pub async fn list_sandboxes(
                 false => sandbox.display_state().to_string(),
             },
             display_node(&sandbox),
-            sandbox.template,
+            short_reference(&sandbox.template),
             truncate(&format_tags(&sandbox.tags), 24),
             rfc3339_from_unix_ms(sandbox.created_at_unix_ms),
         );
@@ -877,7 +880,7 @@ pub fn print_config(sandbox: &common::Sandbox) {
                 "{} {} ({})",
                 kernel.name,
                 kernel.version,
-                &kernel.digest[..kernel.digest.len().min(12)]
+                short_digest(&kernel.digest)
             ),
         );
     }

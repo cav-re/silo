@@ -47,7 +47,7 @@ pub async fn events(
     }: EventsArgs,
 ) -> anyhow::Result<()> {
     println!(
-        "{:>6} {:<24} {:<24} {:<17} {:<10} DETAIL",
+        "{:>6} {:<24} {:<36} {:<17} {:<10} DETAIL",
         "SEQ", "AT", "SANDBOX", "EVENT", "STATE"
     );
     // The log is resumable by position, so a follow whose connection
@@ -77,10 +77,10 @@ pub async fn events(
                     last = event.seq;
                     let state = event.state().label();
                     println!(
-                        "{:>6} {:<24} {:<24} {:<17} {:<10} {}",
+                        "{:>6} {:<24} {:<36} {:<17} {:<10} {}",
                         event.seq,
                         rfc3339_from_unix_ms(event.at_unix_ms),
-                        truncate(&sanitize(&event.sandbox_id), 24),
+                        sanitize(&event.sandbox_id),
                         common::EventKind::try_from(event.kind)
                             .unwrap_or_default()
                             .label(),
@@ -129,15 +129,15 @@ pub async fn audit(
         .await?
         .into_inner();
     println!(
-        "{:<21} {:<24} {:<7} {:<28} REASON",
+        "{:<21} {:<36} {:<7} {:<28} REASON",
         "AT", "SANDBOX", "ALLOWED", "HOST",
     );
     while let Some(event) = stream.next().await {
         let event = event?;
         println!(
-            "{:<21} {:<24} {:<7} {:<28} {}",
+            "{:<21} {:<36} {:<7} {:<28} {}",
             rfc3339_from_unix_ms(event.at_unix_ms),
-            truncate(&sanitize(&event.sandbox_id), 24),
+            sanitize(&event.sandbox_id),
             if event.is_allowed { "yes" } else { "no" },
             truncate(
                 &sanitize(if event.host.is_empty() {

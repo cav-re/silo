@@ -3,7 +3,9 @@ use burrow_proto::common::v1 as common;
 use clap::Subcommand;
 
 use crate::client::Client;
-use crate::format::{cpus_text, format_tags, pairs_json, rfc3339_from_unix_ms, truncate};
+use crate::format::{
+    cpus_text, format_tags, pairs_json, rfc3339_from_unix_ms, short_digest, truncate,
+};
 
 pub async fn run(mut client: Client, command: NodesCommand) -> anyhow::Result<()> {
     match command {
@@ -210,7 +212,7 @@ fn kernel_table(nodes: &[api::Node]) -> String {
                 hypervisors.join(","),
                 names.join(","),
                 kernel.detected_from,
-                &kernel.digest[..kernel.digest.len().min(12)],
+                short_digest(&kernel.digest),
             );
         }
     }
