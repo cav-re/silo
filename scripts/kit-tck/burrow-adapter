@@ -118,7 +118,7 @@ sweep_templates() {
 # the set's, and the suite expects it from create.
 pull_set() {
 	local template
-	template="$(run_burrow pull "$@" | sed -n 's/.* as template \([^ ]*\) .*/\1/p' | tail -1)"
+	template="$(run_burrow templates build $(printf -- '--from image:%s ' "$@") | sed -n 's/^built template \([^ ]*\) .*/\1/p' | tail -1)"
 	[ -z "$template" ] || printf '%s\n' "$template" >>"$state/templates"
 	printf '%s\n' "$template"
 }

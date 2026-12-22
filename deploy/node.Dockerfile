@@ -100,7 +100,7 @@ ARG CH_EDK2_SHA256_X86_64=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217a
 ARG CH_EDK2_SHA256_AARCH64=13cf4eddc44f3fac4e223b54bcf958de99539297fee8b61cca2605ab5b5009fb
 
 # Guest kernels. An OCI image carries no kernel, so a template takes one of
-# these when it is built (`burrow pull --kernel`): burrow-linux, built in the
+# these when it is built (`burrow templates build --kernel`): burrow-linux, built in the
 # kernel stage, by default under both hypervisors, and the Firecracker CI
 # kernel, which templates built before burrow-linux name. burrowd finds them
 # by these names under /usr/local/share/burrow/kernels. Firecracker CI

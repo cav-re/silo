@@ -16,6 +16,7 @@ mod registry;
 mod sandboxes;
 mod secrets;
 mod snapshots;
+mod source;
 mod status;
 mod volumes;
 

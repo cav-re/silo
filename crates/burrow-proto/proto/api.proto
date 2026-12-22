@@ -660,134 +660,168 @@ message BuildStep {
 
 message BuildTemplateRequest {
   // Template the finished build is tagged under: `name` (`name:latest`) or
-  // `name:tag`. The tag moves to the build only once it is ready.
+  // `name:tag`. The tag moves to the build only once it is ready. Required,
+  // except for an image source of several Kits, whose set is named after
+  // its digests when this is empty.
   string name = 1;
-  // Template to start from: `name`, `name:tag`, `name@sha256:<hex>` or
-  // `sha256:<hex>`, resolved to one build before the build starts. Required unless
-  // `from_image`, `kits`, `from_ipsw`, `from_disk` or `windows` takes its place: burrow has no
-  // built-in image to fall back on, and choosing one would boot something the
-  // caller did not ask for.
-  string from = 2;
+  // What the template is made from, and so its kind, OS and boot method.
+  // Required: burrow has no built-in image to fall back on, and choosing one
+  // would boot something the caller did not ask for.
+  oneof source {
+    ImageSource image = 26;
+    DiskSource disk = 27;
+    TemplateSource template = 28;
+    IpswSource ipsw = 29;
+    WindowsSource windows = 30;
+  }
+  // Shell commands run in order in a build machine on an `image` or
+  // `template` source. Every other source refuses them.
   repeated BuildStep steps = 3;
-  // The machine the build runs in. Zero is 1 vCPU and 1024 MiB for a Linux
-  // build, and the restore image's minimum for a macOS one.
-  uint32 vcpus = 4;
-  uint32 mem_mib = 5;
-  // Domains the build sandbox may reach. Empty means unrestricted, since a
-  // build that installs packages needs the network by definition.
+  // Domains the build machine may reach while `steps` run. Empty means
+  // unrestricted, since a build that installs packages needs the network by
+  // definition. Taken only with `steps`.
   repeated string allow_domains = 6;
-  // OCI image to base the template on, e.g. "python:3.12-slim" or
-  // "ghcr.io/org/img@sha256:...". Takes the place of `from`, which names a
-  // template that already exists on the node.
-  string from_image = 7;
-  // Kit images to import as `name`: their layers are overlaid in dependency
-  // order and their descriptors recorded with the template. Takes the place
-  // of `from` and `from_image`; `steps` must be empty. An empty `name` is
-  // derived from the set's digests.
-  repeated string kits = 8;
-  // Boot the template's own systemd under the agent instead of the agent
-  // alone. Recorded with the template, so everything built on it or restored
-  // from it keeps the mode. The image has to ship systemd.
-  bool is_systemd = 9;
+  // The machine the build runs in, which sizes nothing a sandbox of the
+  // template gets: each create names its own shape. Zero is 1 vCPU and
+  // 1024 MiB for steps, 4 vCPUs and 6144 MiB for a `windows` install, and
+  // the restore image's minimum for an `ipsw` install. A `disk` source runs
+  // no machine and refuses them.
+  uint32 build_vcpus = 4;
+  uint32 build_mem_mib = 5;
+  // The template's disk in MiB, which every sandbox's root disk starts from.
+  // Zero is the base's plus 1 GiB for steps, 65536 for an `ipsw` install,
+  // which needs 28672 to install macOS, and 32768 for a `windows` install,
+  // which needs as much. A `disk` source keeps its disk's size, and a build
+  // on a vz template its base's; both refuse it.
+  uint32 disk_mib = 12;
   // "firecracker", "cloud-hypervisor" or "vz": chosen here, once, for every
   // sandbox the template makes, and refused where it does not offer the
-  // template's boot method. Empty is the base template's, else the first
-  // hypervisor offering the boot method: Firecracker for a kernel, Cloud
-  // Hypervisor for firmware. "vz" is macOS on a Mac node, built from
-  // `from_ipsw` or on another vz template named by `from`.
+  // template's boot method. Empty is a `template` source's own, else the
+  // first hypervisor offering the boot method: Firecracker for a kernel,
+  // Cloud Hypervisor for firmware and vz for a macOS install.
   string hypervisor = 10;
-  // macOS restore image to install as a vz template: a path on the Mac node,
-  // or "latest", which the node resolves from Apple's catalogue, downloads
-  // into its data directory and keeps for the next build. Takes the place of
-  // `from`, `from_image` and `kits`; `steps` must be empty.
-  string from_ipsw = 11;
-  // The build's root disk, which is the size of the image it makes. Zero is
-  // the base's plus 1 GiB for a Linux build, and 64 GiB for a `from_ipsw`
-  // build, which needs about 28 GiB to install macOS. On a Mac node only a
-  // `from_ipsw` build takes it.
-  uint32 disk_mib = 12;
-  // The guest kernel, by the node's name for it (NodeInfo.kernels). Empty is
-  // the base template's, else the node's default for the hypervisor: the
-  // Firecracker CI kernel for Firecracker, Cloud Hypervisor's own for Cloud
-  // Hypervisor. Recorded with the template, by name and digest; every
-  // sandbox and warm snapshot of it boots this kernel.
+  // The guest kernel, by the node's name for it (NodeInfo.kernels), for a
+  // template booted on a kernel. Empty is a `template` source's own, else the
+  // node's default for the hypervisor. Recorded with the template, by name
+  // and digest; every sandbox and warm snapshot of it boots this kernel.
+  // Refused for a template booted by firmware or vz.
   string kernel = 13;
-  // An installed operating system's disk to import as a `disk` template: the
-  // name of a raw GPT disk image in the `imports` directory under `node_id`'s
-  // data directory. Takes the place of `from`, `from_image`, `kits` and
-  // `from_ipsw`; `steps` must be empty, `guest_os` names its OS and `boot`
-  // how it boots.
-  string from_disk = 14;
-  // The node holding `from_disk` or `windows.iso_file`, which builds it.
-  // Required with either, and only taken with them.
-  string node_id = 15;
-  // Each sandbox of a `from_disk` or `windows` build gets a TPM 2.0 of its own, as
-  // Windows 11 expects. Recorded with the build.
-  bool is_tpm = 16;
-  // Each sandbox of the build gets a display of this resolution, with a
-  // keyboard and a tablet: a Windows build or `from_disk` import, a Linux build,
-  // whose kernel then needs virtio-gpu and virtio-input, or a macOS build.
-  // Unset builds a headless template, or one with its base's display.
-  // Recorded with the build.
+  // Each sandbox of the template gets a display of this resolution, with a
+  // keyboard and a tablet. A Linux template's kernel then needs virtio-gpu
+  // and virtio-input, which the node picks when `kernel` is empty. Unset
+  // builds a headless template, or one with a `template` source's display.
+  // A Kit has none. Recorded with the build.
   burrow.common.v1.Display display = 17;
+  // Each sandbox of the template gets a TPM 2.0 of its own, as Windows 11
+  // expects. Taken with a `disk` or `windows` source. Recorded with the build.
+  bool is_tpm = 16;
+  // Boot the template's own systemd under the agent instead of the agent
+  // alone. Taken with an `image` or `template` source, whose image has to
+  // ship systemd. Recorded with the template, so everything built on it or
+  // restored from it keeps the mode.
+  bool is_systemd = 9;
+  // Sandboxes of the build are shown their node's own CPU rather than the
+  // pool's CPU baseline, so their saved memory restores only under the
+  // rule for a node's own CPU (see `CpuFingerprint`). Recorded with the
+  // build, so everything built on it keeps it.
+  bool is_host_cpu = 20;
   // The lessee the build runs for. Its VM holds a slot on a node leased to
   // this lessee for as long as it runs; empty runs it on an unleased node. A
   // macOS build requires one, since every Mac node is leased.
   string lessee = 18;
   // Labels the node running the build must carry, all of them, matched
   // exactly, as CreateSandboxRequest.node_labels; no such node is
-  // FAILED_PRECONDITION. A `from_disk` import runs on `node_id`, and is
-  // refused when that node does not carry them. They place the build only:
-  // the template it makes is not bound to them, and every sandbox created
-  // from it is placed by its own labels.
+  // FAILED_PRECONDITION. They place the build only: the template it makes is
+  // not bound to them, and every sandbox created from it is placed by its
+  // own labels.
   map<string, string> node_labels = 19;
-  // Sandboxes of the build are shown their node's own CPU rather than the
-  // pool's CPU baseline, so their saved memory restores only under the
-  // rule for a node's own CPU (see `CpuFingerprint`). Recorded with the
-  // build, so everything built on it keeps it.
-  bool is_host_cpu = 20;
-  // Secrets holding registry credentials, by name, for the build's image
-  // pulls: `from_image` and every Kit in `kits`. Each must be stored with
-  // `is_registry_credential` and the build's `lessee`, and applies to the
-  // one registry host its value names; a pull from any other host uses the
-  // node's own registry auth. The values reach the build's node for this
-  // build only and are kept in no build record, manifest, event or log.
-  repeated string registry_secrets = 21;
-  // The OS on `from_disk`: "linux" or "windows". Required with `from_disk`,
-  // and only taken with it. A Linux disk runs the agent as a systemd
-  // service, installed in the image or by `is_agent_installed`.
-  string guest_os = 22;
-  // Install the node's agent and its systemd unit into a Linux `from_disk`
-  // image's root filesystem, the largest ext4 partition on the disk, before
-  // it is published. The image's cloud-init is disabled, and a restore hook
-  // gives each sandbox SSH host keys of its own.
-  bool is_agent_installed = 23;
-  // How a `from_disk` import boots, the same under every hypervisor:
-  // "kernel" boots the node's kernel named by `kernel` (empty is the node's
-  // default) on the disk's root partition, the largest ext4 partition, with
-  // the image's own init; "firmware" boots UEFI firmware, which starts the
-  // disk's own bootloader and kernel and needs Cloud Hypervisor. Empty is
-  // "kernel" for a Linux disk and "firmware" for a Windows one, which boots
-  // only from firmware. Only taken with `from_disk`.
-  string boot = 25;
-  // Installs Windows on the node from Microsoft's installer and imports the
-  // installed disk as a Cloud Hypervisor `disk` template, as `from_disk`
-  // does. Takes the place of `from`, `from_image`, `kits`, `from_ipsw` and
-  // `from_disk`; `steps` must be empty. `vcpus`, `mem_mib` and `disk_mib`
-  // shape the install, `is_tpm` and `display` are recorded with the build as
-  // for a disk import, and `node_id` is taken only with `iso_file`.
-  WindowsBuild windows = 24;
+  // The node holding a source file in its `imports` directory, which builds
+  // from it: `disk.file` or `windows.iso_file`. Required with either, refused
+  // without one, and refused when the node lacks `node_labels`.
+  string node_id = 15;
+
+  reserved 2, 7, 8, 11, 14, 21, 22, 23, 24, 25;
+  reserved "from", "from_image", "kits", "from_ipsw", "from_disk",
+    "registry_secrets", "guest_os", "is_agent_installed", "boot", "vcpus",
+    "mem_mib";
 }
 
-// A Windows install. The node downloads the installer, builds an unattended
-// install disk from it with the virtio drivers and the agent, installs
-// Windows in a build VM, and shuts it down once the agent answers.
-message WindowsBuild {
+// An OCI image converted into an `image` template: a Linux root filesystem
+// booted on the node's kernel with the agent as init.
+message ImageSource {
+  // Image references, `[registry/]repository[:tag|@sha256:<hex>]`. One is an
+  // image, converted as it is; several are a Docker Sandbox Kit set, whose
+  // layers are overlaid in dependency order and whose descriptors are
+  // recorded with the template so a create runs its lifecycle.
+  repeated string refs = 1;
+  // Secrets holding registry credentials, by name, for the pulls. Each must
+  // be stored with `is_registry_credential` and the build's `lessee`, and
+  // applies to the one registry host its value names; a pull from any other
+  // host uses the node's own registry auth. The values reach the build's
+  // node for this build only and are kept in no build record, manifest,
+  // event or log.
+  repeated string registry_secrets = 2;
+}
+
+// An installed operating system's disk kept as a `disk` template: a GPT
+// disk, raw or qcow2, whose agent runs as a service. The node converts it to
+// a raw image, and the build is distributed to other nodes as any other is.
+message DiskSource {
+  // The disk's file name in the `imports` directory under `node_id`'s data
+  // directory. One of `file` and `url`.
+  string file = 1;
+  // An HTTPS URL the node downloads the disk from, resuming an interrupted
+  // download. One of `file` and `url`.
+  string url = 2;
+  // The SHA-256 of the file or the download, as hex. The disk is checked
+  // against it, and a download is kept by it for later builds naming it.
+  string sha256 = 3;
+  // The OS on the disk: "linux" or "windows". Required.
+  string guest_os = 4;
+  // How the template boots, the same under every hypervisor: "kernel" boots
+  // the node's kernel named by `kernel` on the disk's root partition, the
+  // largest ext4 partition, with the image's own init; "firmware" boots
+  // UEFI firmware, which starts the disk's own bootloader and kernel and
+  // needs Cloud Hypervisor. Empty is "kernel" for Linux and "firmware" for
+  // Windows, which boots only from firmware.
+  string boot = 5;
+  // The disk already runs the agent as a service, so the node changes
+  // nothing on it. Otherwise the node installs its agent and the agent's
+  // systemd unit into a Linux disk's root filesystem, disables the image's
+  // cloud-init, and gives each sandbox SSH host keys of its own. A Windows
+  // disk has to run the agent already, installed as a `windows` source
+  // installs it, and is taken as it is.
+  bool is_agent_installed = 6;
+}
+
+// Another template, which `steps` run on.
+message TemplateSource {
+  // `name`, `name:tag`, `name@sha256:<hex>` or `sha256:<hex>`, resolved to
+  // one build before the build starts. The template's kind, OS, boot
+  // method, hypervisor, kernel and display carry over unless the request
+  // names others. Steps run on an `image` template or a vz one.
+  string name = 1;
+}
+
+// macOS installed from a restore image on a Mac node, as a vz template.
+message IpswSource {
+  // The restore image's absolute path on the Mac node. One of `path` and
+  // `is_latest`.
+  string path = 1;
+  // The newest restore image in Apple's catalogue, which the node downloads
+  // into its data directory and keeps for the next build.
+  bool is_latest = 2;
+}
+
+// Windows installed on the node from Microsoft's installer and kept as a
+// Cloud Hypervisor `disk` template. The node downloads the installer, builds
+// an unattended install disk from it with the virtio drivers and the agent,
+// installs Windows in a build VM, and shuts it down once the agent answers.
+message WindowsSource {
   // The edition to install, from the node's table of Microsoft's evaluation
   // media: "server-2022", "server-2025", "win11-enterprise", "win11-ltsc",
   // "win11-iot-ltsc" or "win11-iot-ltsc-arm64". It also decides the
-  // architecture, the drivers and how the image is applied, so it is
-  // required when the installer comes from `iso_url` or `iso_file`.
+  // architecture, the drivers and how the image is applied. Required.
   string edition = 1;
   // An installer ISO to download over HTTPS in place of the edition's
   // evaluation media.
@@ -799,7 +833,7 @@ message WindowsBuild {
   string iso_file = 4;
   // The image in the installer's install.wim to install: its exact name, or
   // the first whose name contains this. Empty is the edition's.
-  string image = 5;
+  string install_image = 5;
   // A product key for the installer, as XXXXX-XXXXX-XXXXX-XXXXX-XXXXX.
   // Evaluation media takes none.
   string product_key = 6;
@@ -808,7 +842,7 @@ message WindowsBuild {
   // in the build's output.
   string admin_password = 7;
   // Turn Remote Desktop on and open its firewall rule in the image.
-  bool is_rdp_enabled = 8;
+  bool is_rdp = 8;
   // Log Administrator on at every boot, with the password kept as an LSA
   // secret. Warm snapshots of the template are then taken at the desktop.
   bool is_autologon = 9;

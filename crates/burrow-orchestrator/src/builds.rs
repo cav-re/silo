@@ -57,8 +57,7 @@ pub async fn resolve(store: &Store, text: &str) -> Result<String, Status> {
             .map_err(store_error)?
             .ok_or_else(|| {
                 Status::not_found(format!(
-                    "no ready build of template {reference}; import one with `burrow pull` or \
-                     build one"
+                    "no ready build of template {reference}; make one with `burrow templates build`"
                 ))
             }),
         TemplateRef::Build { name, digest } => {

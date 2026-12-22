@@ -14,6 +14,7 @@ use burrow_common::datakey::Kind;
 use burrow_common::hypervisor::Hypervisor;
 use burrow_common::nodecall;
 use burrow_proto::api::v1 as api;
+use burrow_proto::api::v1::build_template_request::Source;
 use burrow_proto::api::v1::burrow_server::Burrow;
 use burrow_proto::common::v1 as common;
 use burrow_proto::node::v1 as nodepb;
@@ -616,11 +617,11 @@ impl ApiService {
 
         // No implicit template: burrow has no image of its own to fall back
         // on, and picking one for the caller would boot something they did not
-        // ask for. Templates come from `burrow pull`.
+        // ask for. Templates come from `burrow templates build`.
         if req.template.is_empty() {
             return Err(Status::invalid_argument(
-                "a template is required: import one with `burrow pull <image>`, \
-                 or create from a snapshot with --snapshot",
+                "a template is required: build one with `burrow templates build NAME --from \
+                 image:IMAGE`, or create from a snapshot with --snapshot",
             ));
         }
         let template = req.template;
@@ -4507,61 +4508,43 @@ impl Burrow for ApiService {
     ) -> Result<Response<Self::BuildTemplateStream>, Status> {
         let mut req = req.into_inner();
         leases::validate_lessee(&req.lessee)?;
+        crate::source::validate(&req)?;
+        let registry_secrets = match crate::source::of(&req)? {
+            Source::Image(image) => image.registry_secrets.clone(),
+            Source::Disk(_) | Source::Template(_) | Source::Ipsw(_) | Source::Windows(_) => {
+                Vec::new()
+            }
+        };
         let registry_credentials = self
-            .registry_credentials_for(&req.registry_secrets, &req.lessee)
+            .registry_credentials_for(&registry_secrets, &req.lessee)
             .await?;
         let store = Arc::clone(crate::builds::store(&self.0)?);
-        let (name, tag) = match req.name.is_empty() && !req.kits.is_empty() {
-            true => (String::new(), burrow_common::build::DEFAULT_TAG.to_string()),
-            false => crate::builds::target(&req.name)?,
+        let (name, tag) = match (req.name.is_empty(), crate::source::of(&req)?) {
+            (true, Source::Image(image)) if image.refs.len() > 1 => {
+                (String::new(), burrow_common::build::DEFAULT_TAG.to_string())
+            }
+            _ => crate::builds::target(&req.name)?,
         };
         req.name = name.clone();
-        require_disk_boot(&req)?;
-        let is_on_base = req.from_image.is_empty()
-            && req.kits.is_empty()
-            && req.from_ipsw.is_empty()
-            && req.from_disk.is_empty()
-            && req.windows.is_none();
-        if let Some(windows) = &req.windows
-            && burrow_common::windows::edition(&windows.edition).is_none()
-        {
-            return Err(Status::invalid_argument(format!(
-                "{:?} is not a Windows edition; the editions are {}",
-                windows.edition,
-                burrow_common::windows::names()
-            )));
-        }
-        if is_on_base {
-            let from = match req.from.is_empty() {
-                true => "default",
-                false => req.from.as_str(),
-            };
-            req.from = crate::builds::resolve(&store, from).await?;
-        }
-        let runs_under = match build_placement(&req).hypervisor {
-            hypervisor if hypervisor.is_empty() && is_on_base => {
-                crate::builds::runs_under(&store, &req.from).await?
+        // A template source is resolved to one build here, so the node builds
+        // on exactly what the caller was shown.
+        let base = match &mut req.source {
+            Some(Source::Template(template)) => {
+                template.name = crate::builds::resolve(&store, &template.name).await?;
+                Some(template.name.clone())
             }
-            hypervisor => hypervisor,
+            _ => None,
+        };
+        let runs_under = match (build_placement(&req).hypervisor, &base) {
+            (hypervisor, Some(base)) if hypervisor.is_empty() => {
+                crate::builds::runs_under(&store, base).await?
+            }
+            (hypervisor, _) => hypervisor,
         };
         self.require_lessee_for(&runs_under, &req.lessee)?;
-        let iso_file = req
-            .windows
-            .as_ref()
-            .map_or("", |windows| windows.iso_file.as_str());
-        let held = match (req.from_disk.as_str(), iso_file) {
-            ("", "") => None,
-            (disk, "") => Some(("from_disk", disk)),
-            ("", iso) => Some(("windows.iso_file", iso)),
-            _ => {
-                return Err(Status::invalid_argument(
-                    "from_disk and windows.iso_file are two builds; give one",
-                ));
-            }
-        };
-        let node_id = match (held, req.node_id.is_empty()) {
+        let node_id = match crate::source::held_file(crate::source::of(&req)?) {
             // The file is on one node, which builds from it.
-            (Some((_, file)), false) if burrow_common::build::validate_name(file).is_ok() => {
+            Some(_) => {
                 let labels = self.0.nodes.labels(&req.node_id);
                 if let Some((key, value)) = req
                     .node_labels
@@ -4575,30 +4558,7 @@ impl Burrow for ApiService {
                 }
                 req.node_id.clone()
             }
-            (Some((field, file)), false) => {
-                return Err(Status::invalid_argument(format!(
-                    "{field} {file:?} names a file in the node's imports directory, not a path"
-                )));
-            }
-            (Some((field, _)), true) => {
-                return Err(Status::invalid_argument(format!(
-                    "a build from {field} names the node holding the file in node_id"
-                )));
-            }
-            (None, false) => {
-                return Err(Status::invalid_argument(
-                    "node_id is taken only with from_disk or windows.iso_file; other builds \
-                     are placed",
-                ));
-            }
-            (None, true)
-                if !req.guest_os.is_empty() || req.is_agent_installed || !req.boot.is_empty() =>
-            {
-                return Err(Status::invalid_argument(
-                    "guest_os, boot and is_agent_installed are taken only with from_disk",
-                ));
-            }
-            (None, true) => self
+            None => self
                 .0
                 .nodes
                 .place_for(&build_placement(&req))
@@ -4612,10 +4572,7 @@ impl Burrow for ApiService {
             name,
             tag,
             node_id,
-            match is_on_base {
-                true => req.from.clone(),
-                false => String::new(),
-            },
+            base.unwrap_or_default(),
             self.0.object_store.clone(),
         )
         .await?;
@@ -5260,42 +5217,45 @@ impl Burrow for ApiService {
 /// offering the hypervisor it asks for. A restore image is installed only
 /// on a Mac, which is a node offering vz.
 fn build_placement(req: &api::BuildTemplateRequest) -> crate::registry::Placement {
-    let hypervisor = match (req.hypervisor.as_str(), req.from_ipsw.is_empty()) {
-        ("", false) => Hypervisor::Vz.as_str(),
-        ("", true) if req.windows.is_some() => Hypervisor::CloudHypervisor.as_str(),
-        ("", true) if !req.from_disk.is_empty() => {
-            disk_guest(req).map_or("", |guest| guest.default_hypervisor().as_str())
-        }
-        (hypervisor, _) => hypervisor,
+    let Some(source) = req.source.as_ref() else {
+        return Default::default();
     };
-    let is_on_base = req.from_image.is_empty() && req.kits.is_empty() && req.from_ipsw.is_empty();
-    let placement = crate::registry::Placement {
-        template: match is_on_base {
-            true => req.from.clone(),
-            false => String::new(),
-        },
-        hypervisor: hypervisor.to_string(),
+    let hypervisor = match req.hypervisor.as_str() {
+        "" => crate::source::default_hypervisor(source),
+        hypervisor => hypervisor,
+    };
+    let named_kernel = (!req.kernel.is_empty()).then(|| req.kernel.clone());
+    let (template, kernel) = match source {
+        // An image is converted on the node's kernel, the one named or its
+        // default.
+        Source::Image(_) => (String::new(), Some(req.kernel.clone())),
         // A build on a base keeps the base's kernel unless it names one.
-        kernel: (req.from_ipsw.is_empty() && (!is_on_base || !req.kernel.is_empty()))
-            .then(|| req.kernel.clone()),
+        Source::Template(template) => (template.name.clone(), named_kernel),
+        Source::Disk(_) | Source::Windows(_) => (String::new(), named_kernel),
+        Source::Ipsw(_) => (String::new(), None),
+    };
+    let placement = crate::registry::Placement {
+        template,
+        hypervisor: hypervisor.to_string(),
+        kernel,
         lessee: req.lessee.clone(),
         node_labels: req.node_labels.clone(),
         ..Default::default()
     };
     // A Windows install runs on a node of its edition's architecture, as a
     // VM of the shape it asks for, on a disk it fills.
-    match req
-        .windows
-        .as_ref()
-        .and_then(|windows| burrow_common::windows::edition(&windows.edition))
-    {
+    let edition = match source {
+        Source::Windows(windows) => burrow_common::windows::edition(&windows.edition),
+        Source::Image(_) | Source::Template(_) | Source::Disk(_) | Source::Ipsw(_) => None,
+    };
+    match edition {
         Some(edition) => {
             use burrow_common::windows::{DEFAULT_DISK_MIB, DEFAULT_MEM_MIB, DEFAULT_VCPUS};
             let or = |value: u32, default: u32| if value == 0 { default } else { value };
             crate::registry::Placement {
                 arch: edition.arch.node_arch().to_string(),
-                vcpus: or(req.vcpus, DEFAULT_VCPUS),
-                mem_mib: u64::from(or(req.mem_mib, DEFAULT_MEM_MIB)),
+                vcpus: or(req.build_vcpus, DEFAULT_VCPUS),
+                mem_mib: u64::from(or(req.build_mem_mib, DEFAULT_MEM_MIB)),
                 disk_bytes: u64::from(or(req.disk_mib, DEFAULT_DISK_MIB))
                     * burrow_common::disk::MIB,
                 ..placement
@@ -5303,43 +5263,6 @@ fn build_placement(req: &api::BuildTemplateRequest) -> crate::registry::Placemen
         }
         None => placement,
     }
-}
-
-/// The guest a `from_disk` import makes, if its OS and boot method name one.
-fn disk_guest(req: &api::BuildTemplateRequest) -> Option<burrow_common::hypervisor::Guest> {
-    burrow_common::hypervisor::Guest::from_record(
-        &req.guest_os,
-        burrow_common::hypervisor::TemplateKind::Disk.as_str(),
-        &req.boot,
-    )
-}
-
-/// Refuses a `from_disk` import whose boot method its hypervisor does not
-/// offer, before a node is asked: a template boots one way everywhere.
-fn require_disk_boot(req: &api::BuildTemplateRequest) -> Result<(), Status> {
-    if req.from_disk.is_empty() {
-        return Ok(());
-    }
-    let guest = disk_guest(req).ok_or_else(|| {
-        Status::invalid_argument(format!(
-            "a {:?} disk does not boot by {:?}; a Linux disk boots by \"kernel\" or \
-             \"firmware\", and a Windows disk by \"firmware\"",
-            req.guest_os, req.boot
-        ))
-    })?;
-    let hypervisor = match req.hypervisor.as_str() {
-        "" => guest.default_hypervisor(),
-        name => name.parse().map_err(Status::invalid_argument)?,
-    };
-    if !hypervisor.boots().contains(&guest.boot()) {
-        return Err(Status::failed_precondition(format!(
-            "{hypervisor} does not offer the {} boot method; a disk booted by {} needs {}",
-            guest.boot(),
-            guest.boot(),
-            guest.default_hypervisor()
-        )));
-    }
-    Ok(())
 }
 
 fn names_of(networks: &[common::NetworkMembership]) -> std::collections::BTreeSet<String> {
@@ -5956,20 +5879,31 @@ pub(crate) mod tests {
     async fn a_build_is_placed_where_it_can_run() {
         let ipsw = api::BuildTemplateRequest {
             name: "macos-27".into(),
-            from_ipsw: "latest".into(),
+            source: Some(api::build_template_request::Source::Ipsw(api::IpswSource {
+                is_latest: true,
+                ..Default::default()
+            })),
             lessee: "acme".into(),
             ..Default::default()
         };
         let on_mac = api::BuildTemplateRequest {
             name: "macos-dev".into(),
-            from: "macos-27".into(),
+            source: Some(api::build_template_request::Source::Template(
+                api::TemplateSource {
+                    name: "macos-27".into(),
+                },
+            )),
             hypervisor: "vz".into(),
             lessee: "acme".into(),
             ..Default::default()
         };
         let linux = api::BuildTemplateRequest {
             name: "tools".into(),
-            from: "alpine".into(),
+            source: Some(api::build_template_request::Source::Template(
+                api::TemplateSource {
+                    name: "alpine".into(),
+                },
+            )),
             hypervisor: "firecracker".into(),
             ..Default::default()
         };
@@ -6005,10 +5939,12 @@ pub(crate) mod tests {
     async fn a_windows_build_is_placed_on_its_architecture_under_cloud_hypervisor() {
         let windows = |edition: &str| api::BuildTemplateRequest {
             name: "win".into(),
-            windows: Some(api::WindowsBuild {
-                edition: edition.into(),
-                ..Default::default()
-            }),
+            source: Some(api::build_template_request::Source::Windows(
+                api::WindowsSource {
+                    edition: edition.into(),
+                    ..Default::default()
+                },
+            )),
             ..Default::default()
         };
         let want = build_placement(&windows("server-2022"));
@@ -7306,9 +7242,13 @@ pub(crate) mod tests {
             let names: Vec<String> = names.into_iter().map(String::from).collect();
             let build = api::BuildTemplateRequest {
                 name: "private".into(),
-                from_image: "ghcr.io/acme/app:1".into(),
+                source: Some(api::build_template_request::Source::Image(
+                    api::ImageSource {
+                        refs: vec!["ghcr.io/acme/app:1".into()],
+                        registry_secrets: names.clone(),
+                    },
+                )),
                 lessee: lessee.into(),
-                registry_secrets: names.clone(),
                 ..Default::default()
             };
             let err = match api.build_template(Request::new(build)).await {

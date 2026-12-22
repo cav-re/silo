@@ -15,6 +15,7 @@
 use std::path::Path;
 
 use burrow_proto::api::v1 as api;
+use burrow_proto::api::v1::build_template_request::Source;
 use burrow_proto::common::v1 as common;
 use burrow_vmm::{Guest, MachineSpec};
 use tonic::Status;
@@ -194,15 +195,15 @@ pub async fn plan(
     data_dir: &Path,
     request: &api::BuildTemplateRequest,
 ) -> Result<Option<MacBuild>, Status> {
-    let base = match request.from.as_str() {
-        "" => None,
-        from => {
-            let key = crate::template::key_of(from)?;
+    let base = match &request.source {
+        Some(Source::Template(template)) => {
+            let key = crate::template::key_of(&template.name)?;
             match crate::template::read_manifest(data_dir, &key).await {
                 Some(_) => Some(crate::oci::image_environment(data_dir, &key).await),
                 None => None,
             }
         }
+        _ => None,
     };
     let mut plan = plan_with(request, base.as_ref().map(|base| base.hypervisor.as_str()))?;
     // A build on a template keeps its display unless it asks for another.
@@ -212,8 +213,8 @@ pub async fn plan(
     Ok(plan)
 }
 
-/// [`plan`], given the hypervisor the template `from` names records, or
-/// `None` when there is no such template.
+/// [`plan`], given the hypervisor the template source records, or `None`
+/// when there is no such template.
 #[allow(clippy::result_large_err)]
 pub fn plan_with(
     request: &api::BuildTemplateRequest,
@@ -226,85 +227,76 @@ pub fn plan_with(
         .as_ref()
         .map(crate::oci::Display::from_proto)
         .transpose()?;
-    if !request.from_ipsw.is_empty() {
-        if !request.from.is_empty() || !request.from_image.is_empty() || !request.kits.is_empty() {
-            return invalid(
-                "from_ipsw installs macOS from a restore image, so it takes no from, from_image \
-                 or kits"
-                    .into(),
-            );
-        }
-        if !matches!(request.hypervisor.as_str(), "" | VZ) {
-            return invalid(format!(
-                "from_ipsw makes a vz template; {} cannot run macOS",
-                request.hypervisor
-            ));
-        }
-        if !request.steps.is_empty() {
-            return invalid(
-                "a from_ipsw build installs macOS and the agent and takes no steps; run them in \
-                 a build from it"
-                    .into(),
-            );
-        }
-        if !request.allow_domains.is_empty() {
-            return invalid(
-                "a from_ipsw build runs on the framework's NAT, which allow_domains cannot \
-                 restrict"
-                    .into(),
-            );
-        }
-        if request.is_systemd {
-            return invalid("a macOS template has no systemd mode".into());
-        }
-        let disk_mib = match request.disk_mib {
-            0 => DEFAULT_DISK_MIB,
-            disk_mib => disk_mib,
-        };
-        if disk_mib < MIN_DISK_MIB {
-            return invalid(format!(
-                "disk_mib {disk_mib} is too small: macOS needs {MIN_DISK_MIB} MiB to install"
-            ));
-        }
-        let ipsw = match request.from_ipsw.as_str() {
-            "latest" => Ipsw::Latest,
-            path if Path::new(path).is_absolute() => Ipsw::Path(path.into()),
-            other => {
+    let from = match &request.source {
+        Some(Source::Ipsw(ipsw)) => {
+            if !matches!(request.hypervisor.as_str(), "" | VZ) {
                 return invalid(format!(
-                    "from_ipsw is \"latest\" or an absolute path on the node, not {other:?}"
+                    "an ipsw source makes a vz template; {} cannot run macOS",
+                    request.hypervisor
                 ));
             }
-        };
-        burrow_common::build::validate_name(&request.name).map_err(Status::invalid_argument)?;
-        return Ok(Some(MacBuild {
-            name: request.name.clone(),
-            source: MacSource::Install { ipsw, disk_mib },
-            vcpus: machine(request.vcpus),
-            mem_mib: machine(request.mem_mib),
-            display,
-        }));
-    }
-
-    let is_vz = request.hypervisor == VZ
-        || (base_hypervisor == Some(VZ)
-            && request.from_image.is_empty()
-            && request.kits.is_empty());
-    if !is_vz {
-        if request.disk_mib != 0 {
+            if !request.steps.is_empty() {
+                return invalid(
+                    "an ipsw source installs macOS and the agent and takes no steps; run them \
+                     in a build on the template it makes"
+                        .into(),
+                );
+            }
+            if !request.allow_domains.is_empty() {
+                return invalid(
+                    "an ipsw build runs on the framework's NAT, which allow_domains cannot \
+                     restrict"
+                        .into(),
+                );
+            }
+            if request.is_systemd {
+                return invalid("a macOS template has no systemd mode".into());
+            }
+            let disk_mib = match request.disk_mib {
+                0 => DEFAULT_DISK_MIB,
+                disk_mib => disk_mib,
+            };
+            if disk_mib < MIN_DISK_MIB {
+                return invalid(format!(
+                    "disk_mib {disk_mib} is too small: macOS needs {MIN_DISK_MIB} MiB to install"
+                ));
+            }
+            let ipsw = match (ipsw.path.as_str(), ipsw.is_latest) {
+                ("", true) => Ipsw::Latest,
+                (path, false) if Path::new(path).is_absolute() => Ipsw::Path(path.into()),
+                (path, false) => {
+                    return invalid(format!(
+                        "ipsw.path {path:?} is not an absolute path on the node"
+                    ));
+                }
+                (_, true) => {
+                    return invalid("ipsw.path and ipsw.is_latest are two images; give one".into());
+                }
+            };
+            burrow_common::build::validate_name(&request.name).map_err(Status::invalid_argument)?;
+            return Ok(Some(MacBuild {
+                name: request.name.clone(),
+                source: MacSource::Install { ipsw, disk_mib },
+                vcpus: machine(request.build_vcpus),
+                mem_mib: machine(request.build_mem_mib),
+                display,
+            }));
+        }
+        Some(Source::Template(template)) => {
+            if request.hypervisor != VZ && base_hypervisor != Some(VZ) {
+                return Ok(None);
+            }
+            &template.name
+        }
+        Some(Source::Image(_)) if request.hypervisor == VZ => {
             return invalid(
-                "disk_mib sizes a macOS install; only a from_ipsw build takes it".into(),
+                "a vz template is installed from an ipsw source or built on another vz \
+                 template"
+                    .into(),
             );
         }
-        return Ok(None);
-    }
-    if request.from.is_empty() || !request.from_image.is_empty() || !request.kits.is_empty() {
-        return invalid(
-            "a vz template is installed from a restore image (from_ipsw) or built on another vz \
-             template (from)"
-                .into(),
-        );
-    }
-    let from = &request.from;
+        Some(Source::Image(_) | Source::Disk(_) | Source::Windows(_)) | None => return Ok(None),
+    };
     if !matches!(request.hypervisor.as_str(), "" | VZ) {
         return invalid(format!(
             "{from} is a vz template, so a build on it is too; {} cannot run macOS",
@@ -318,7 +310,7 @@ pub fn plan_with(
     }
     if request.disk_mib != 0 {
         return invalid(format!(
-            "a build on {from} keeps its disk; disk_mib is for a from_ipsw build"
+            "a build on {from} keeps its disk; disk_mib is for an ipsw source"
         ));
     }
     if request.is_systemd {
@@ -337,8 +329,8 @@ pub fn plan_with(
                 .collect(),
             allow_domains: request.allow_domains.clone(),
         },
-        vcpus: machine(request.vcpus),
-        mem_mib: machine(request.mem_mib),
+        vcpus: machine(request.build_vcpus),
+        mem_mib: machine(request.build_mem_mib),
         display,
     }))
 }
@@ -1452,17 +1444,35 @@ mod tests {
         }
     }
 
+    fn latest() -> Option<Source> {
+        Some(Source::Ipsw(api::IpswSource {
+            is_latest: true,
+            ..Default::default()
+        }))
+    }
+
+    fn on(from: &str) -> Option<Source> {
+        Some(Source::Template(api::TemplateSource { name: from.into() }))
+    }
+
+    fn image(reference: &str) -> Option<Source> {
+        Some(Source::Image(api::ImageSource {
+            refs: vec![reference.into()],
+            ..Default::default()
+        }))
+    }
+
     fn refusal(request: &api::BuildTemplateRequest, base: Option<&str>) -> tonic::Code {
         plan_with(request, base).err().unwrap().code()
     }
 
     #[test]
-    fn a_from_ipsw_build_installs_with_the_default_disk() {
+    fn an_ipsw_build_installs_with_the_default_disk() {
         let install = api::BuildTemplateRequest {
-            from_ipsw: "latest".into(),
+            source: latest(),
             hypervisor: "vz".into(),
-            vcpus: 4,
-            mem_mib: 8192,
+            build_vcpus: 4,
+            build_mem_mib: 8192,
             ..request("macos-27")
         };
         assert_eq!(
@@ -1480,7 +1490,10 @@ mod tests {
         );
         // No hypervisor means vz; no machine means the image's minimum.
         let path = api::BuildTemplateRequest {
-            from_ipsw: "/Users/me/restore.ipsw".into(),
+            source: Some(Source::Ipsw(api::IpswSource {
+                path: "/Users/me/restore.ipsw".into(),
+                ..Default::default()
+            })),
             disk_mib: MIN_DISK_MIB,
             ..request("macos-27")
         };
@@ -1500,24 +1513,12 @@ mod tests {
     }
 
     #[test]
-    fn from_ipsw_is_the_only_source_and_only_for_vz() {
+    fn an_ipsw_source_is_only_for_vz() {
         let install = || api::BuildTemplateRequest {
-            from_ipsw: "latest".into(),
+            source: latest(),
             ..request("macos-27")
         };
         for other in [
-            api::BuildTemplateRequest {
-                from: "macos-26".into(),
-                ..install()
-            },
-            api::BuildTemplateRequest {
-                from_image: "python:3.12".into(),
-                ..install()
-            },
-            api::BuildTemplateRequest {
-                kits: vec!["docker/sandbox-kit".into()],
-                ..install()
-            },
             api::BuildTemplateRequest {
                 hypervisor: "firecracker".into(),
                 ..install()
@@ -1531,7 +1532,17 @@ mod tests {
                 ..install()
             },
             api::BuildTemplateRequest {
-                from_ipsw: "restore.ipsw".into(),
+                source: Some(Source::Ipsw(api::IpswSource {
+                    path: "restore.ipsw".into(),
+                    ..Default::default()
+                })),
+                ..install()
+            },
+            api::BuildTemplateRequest {
+                source: Some(Source::Ipsw(api::IpswSource {
+                    path: "/restore.ipsw".into(),
+                    is_latest: true,
+                })),
                 ..install()
             },
             api::BuildTemplateRequest {
@@ -1550,31 +1561,31 @@ mod tests {
     #[test]
     fn a_disk_macos_cannot_install_on_is_refused() {
         let small = api::BuildTemplateRequest {
-            from_ipsw: "latest".into(),
+            source: latest(),
             disk_mib: MIN_DISK_MIB - 1,
             ..request("macos-27")
         };
         assert_eq!(refusal(&small, None), tonic::Code::InvalidArgument);
-        // Only an install has a disk to size.
-        let linux = api::BuildTemplateRequest {
-            from: "alpine".into(),
-            disk_mib: DEFAULT_DISK_MIB,
-            ..request("tools")
-        };
-        assert_eq!(refusal(&linux, Some("")), tonic::Code::InvalidArgument);
+        // A build on a vz template keeps its disk; a Linux build sizes its own.
         let derived = api::BuildTemplateRequest {
-            from: "macos-27".into(),
+            source: on("macos-27"),
             disk_mib: DEFAULT_DISK_MIB,
             ..request("macos-dev")
         };
         assert_eq!(refusal(&derived, Some("vz")), tonic::Code::InvalidArgument);
+        let linux = api::BuildTemplateRequest {
+            source: on("alpine"),
+            disk_mib: 4096,
+            ..request("tools")
+        };
+        assert_eq!(plan_with(&linux, Some("")).unwrap(), None);
     }
 
     #[test]
     fn a_build_on_a_vz_template_runs_its_steps_in_a_clone() {
         let base = "a".repeat(64);
         let derived = api::BuildTemplateRequest {
-            from: format!("sha256:{base}"),
+            source: on(&format!("sha256:{base}")),
             steps: vec![
                 api::BuildStep {
                     run: " brew install git ".into(),
@@ -1643,28 +1654,26 @@ mod tests {
 
     #[test]
     fn vz_needs_a_vz_base() {
-        let vz = |from: &str| api::BuildTemplateRequest {
-            from: from.into(),
+        let vz = |source: Option<Source>| api::BuildTemplateRequest {
+            source,
             hypervisor: "vz".into(),
             ..request("macos-dev")
         };
-        assert_eq!(refusal(&vz("macos-27"), None), tonic::Code::NotFound);
+        assert_eq!(refusal(&vz(on("macos-27")), None), tonic::Code::NotFound);
         assert_eq!(
-            refusal(&vz("alpine"), Some("firecracker")),
+            refusal(&vz(on("alpine")), Some("firecracker")),
             tonic::Code::InvalidArgument
         );
-        assert_eq!(refusal(&vz(""), None), tonic::Code::InvalidArgument);
-        let image = api::BuildTemplateRequest {
-            from_image: "python:3.12".into(),
-            ..vz("")
-        };
-        assert_eq!(refusal(&image, None), tonic::Code::InvalidArgument);
+        assert_eq!(
+            refusal(&vz(image("python:3.12")), None),
+            tonic::Code::InvalidArgument
+        );
     }
 
     #[test]
     fn linux_builds_are_left_to_the_rootfs_path() {
         let linux = api::BuildTemplateRequest {
-            from: "alpine".into(),
+            source: on("alpine"),
             steps: vec![api::BuildStep {
                 run: "apk add git".into(),
             }],
@@ -1672,9 +1681,8 @@ mod tests {
         };
         assert_eq!(plan_with(&linux, Some("")).unwrap(), None);
         assert_eq!(plan_with(&linux, None).unwrap(), None);
-        // An OCI base takes the place of `from`, whatever `from` names.
         let image = api::BuildTemplateRequest {
-            from_image: "python:3.12".into(),
+            source: image("python:3.12"),
             ..linux
         };
         assert_eq!(plan_with(&image, Some("vz")).unwrap(), None);

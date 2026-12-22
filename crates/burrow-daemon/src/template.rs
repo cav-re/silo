@@ -27,6 +27,7 @@ use burrow_proto::common::v1 as common;
 use burrow_vmm::HypervisorExt as _;
 
 use crate::sandbox::SandboxManager;
+use api::build_template_request::Source;
 
 /// Slack added to the measured content size when sizing the new image, so the
 /// filesystem has room for metadata and for whatever the sandbox writes later.
@@ -301,8 +302,8 @@ pub async fn refuse_legacy(data_dir: &Path) -> Result<(), String> {
     names.sort();
     Err(format!(
         "{} holds templates in the layout before builds ({}), which this build does not \
-         support: pull or build them again, then remove the directory; move a Windows \
-         template's {} into {} first and import it with `burrow templates import-disk`",
+         support: build them again, then remove the directory; move a Windows \
+         template's {} into {} first and build from it with `burrow templates build --from disk:FILE`",
         legacy.display(),
         names.join(", "),
         crate::rootdisk::IMAGE,
@@ -604,58 +605,97 @@ impl Built {
     }
 }
 
-/// Importing an installed operating system's disk as a `disk` build.
+/// An installed operating system's disk as a `disk` build.
 ///
 /// A Windows disk is one installed as [`crate::winbuild`] installs it: a GPT
 /// disk with the system partition last and the agent installed as a service,
 /// booted by firmware. A Linux disk is a GPT image, such as a distribution's
 /// cloud image, whose agent runs as a systemd service, installed by the
-/// import where asked. It boots the node's kernel on its root partition, the
-/// largest ext4 partition, whose PARTUUID the import records, or by firmware
-/// its own bootloader and kernel. The node takes the disk from its `imports`
-/// directory, never from an arbitrary path, clones it as the build's image (a
-/// reflink where the filesystem has them) and records the image config every
-/// sandbox of the build boots with. The disk is left where it was.
+/// build unless the disk already runs it. It boots the node's kernel on its
+/// root partition, the largest ext4 partition, whose PARTUUID the build
+/// records, or by firmware its own bootloader and kernel. The node takes the
+/// disk from its `imports` directory, never from an arbitrary path, or
+/// downloads it over HTTPS, keeping a download by its checksum. A qcow2 disk
+/// is converted to a raw image; a raw one is cloned (a reflink where the
+/// filesystem has them). The source is left where it was.
 pub mod from_disk {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use tonic::Status;
 
-    use super::{Built, LogTx, event};
+    use super::{Built, LogTx, Source, event};
     use burrow_proto::api::v1 as api;
     use burrow_vmm::HypervisorExt as _;
 
     /// Where a node takes disks to import from, under its data directory.
     pub const IMPORTS_DIR: &str = "imports";
+    /// Where a node keeps disks it downloaded, by checksum.
+    const DOWNLOADS_DIR: &str = "downloads";
 
-    /// Checks a disk import's request and builds the image config it
+    /// The request's disk source.
+    fn source(request: &api::BuildTemplateRequest) -> Result<&api::DiskSource, Status> {
+        match &request.source {
+            Some(Source::Disk(disk)) => Ok(disk),
+            _ => Err(Status::invalid_argument("not a disk source")),
+        }
+    }
+
+    /// The guest `disk` makes, and the agent is installed in it by the build.
+    fn installs_agent(guest_os: burrow_vmm::Guest, disk: &api::DiskSource) -> bool {
+        match guest_os.os() {
+            burrow_vmm::GuestOs::Linux => !disk.is_agent_installed,
+            burrow_vmm::GuestOs::Windows | burrow_vmm::GuestOs::MacOs => false,
+        }
+    }
+
+    /// Checks a disk build's request and builds the image config it
     /// records, before anything is read.
     pub(crate) fn plan(
         request: &api::BuildTemplateRequest,
         hypervisor: &str,
     ) -> Result<crate::oci::ImageEnvironment, Status> {
-        if !request.steps.is_empty()
-            || !request.from.is_empty()
-            || !request.from_image.is_empty()
-            || !request.kits.is_empty()
-            || !request.from_ipsw.is_empty()
-        {
+        let disk = source(request)?;
+        if !request.steps.is_empty() {
             return Err(Status::invalid_argument(
-                "a disk import takes no steps and no base; the disk is the whole image",
+                "a disk source takes no steps; the disk is the whole image",
             ));
         }
-        if super::validate_name(&request.from_disk).is_err() {
+        match (disk.file.as_str(), disk.url.as_str()) {
+            ("", "") => {
+                return Err(Status::invalid_argument(
+                    "a disk source names a file or a url",
+                ));
+            }
+            (file, "") if super::validate_name(file).is_err() => {
+                return Err(Status::invalid_argument(format!(
+                    "disk.file {file:?} names a file in the node's {IMPORTS_DIR} directory, not \
+                     a path"
+                )));
+            }
+            ("", url) if !url.starts_with("https://") || url.chars().any(char::is_whitespace) => {
+                return Err(Status::invalid_argument(format!(
+                    "disk.url {url:?} is not an https URL"
+                )));
+            }
+            (_, "") | ("", _) => {}
+            _ => {
+                return Err(Status::invalid_argument(
+                    "disk.file and disk.url are two disks; give one",
+                ));
+            }
+        }
+        if !disk.sha256.is_empty() && !burrow_common::windows::is_sha256(&disk.sha256) {
             return Err(Status::invalid_argument(format!(
-                "from_disk {:?} names a file in the node's {IMPORTS_DIR} directory, not a path",
-                request.from_disk
+                "disk.sha256 {:?} is not a SHA-256 in hex",
+                disk.sha256
             )));
         }
-        let (os, cmd) = match request.guest_os.as_str() {
+        let (os, cmd) = match disk.guest_os.as_str() {
             "linux" => (burrow_vmm::GuestOs::Linux, "/bin/sh"),
             "windows" => (burrow_vmm::GuestOs::Windows, "cmd.exe"),
             os => {
                 return Err(Status::invalid_argument(format!(
-                    "a disk import names the OS on the disk as guest_os \"linux\" or \
+                    "a disk source names the OS on the disk as guest_os \"linux\" or \
                      \"windows\", not {os:?}"
                 )));
             }
@@ -663,13 +703,13 @@ pub mod from_disk {
         let guest_os = burrow_vmm::Guest::from_record(
             os.as_str(),
             burrow_vmm::TemplateKind::Disk.as_str(),
-            &request.boot,
+            &disk.boot,
         )
         .ok_or_else(|| {
             Status::invalid_argument(format!(
                 "a {os} disk does not boot by {:?}; a Linux disk boots by \"kernel\" or \
                  \"firmware\", and a Windows disk by \"firmware\"",
-                request.boot
+                disk.boot
             ))
         })?;
         let takes_kernel = match guest_os.boot() {
@@ -680,15 +720,6 @@ pub mod from_disk {
             return Err(Status::invalid_argument(
                 "a disk booted by firmware boots its own kernel; kernel is taken only with \
                  the kernel boot method",
-            ));
-        }
-        let installs_agent = match guest_os.os() {
-            burrow_vmm::GuestOs::Linux => true,
-            burrow_vmm::GuestOs::Windows | burrow_vmm::GuestOs::MacOs => false,
-        };
-        if request.is_agent_installed && !installs_agent {
-            return Err(Status::invalid_argument(
-                "only a Linux disk import installs the agent; a Windows disk has it installed",
             ));
         }
         environment(guest_os, cmd, request, hypervisor)
@@ -734,8 +765,8 @@ pub mod from_disk {
         Ok(environment)
     }
 
-    /// Imports `request.from_disk` and publishes it as a build, with the
-    /// Linux agent at `agent` installed in it where the request asks.
+    /// Builds the disk `request` names and publishes it, with the Linux
+    /// agent at `agent` installed in it unless the disk runs one already.
     pub(crate) async fn import(
         manager: &crate::sandbox::SandboxManager,
         data_dir: &Path,
@@ -756,13 +787,118 @@ pub mod from_disk {
             )?),
             burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::Vz => None,
         };
-        let agent = request.is_agent_installed.then_some(agent);
+        let agent = installs_agent(guest_os, source(request)?).then_some(agent);
         stage(data_dir, request, &environment, kernel.as_ref(), agent, tx).await
     }
 
-    /// Clones `request.from_disk`, installs `agent` in it if given, and
-    /// publishes it with `environment`, booting `kernel` on its root
-    /// partition where given.
+    /// The disk file the build reads, and whether it is a download to remove
+    /// afterwards: one kept under no checksum the caller gave, which no later
+    /// build could name.
+    async fn fetch(
+        data_dir: &Path,
+        disk: &api::DiskSource,
+        tx: &LogTx,
+    ) -> Result<(PathBuf, bool), Status> {
+        let say = |line: String| {
+            let _ = tx.try_send(event(api::build_log::Event::Stdout(
+                format!("{line}\n").into_bytes(),
+            )));
+        };
+        let sha256 = (!disk.sha256.is_empty()).then(|| disk.sha256.to_ascii_lowercase());
+        if disk.url.is_empty() {
+            let dir = data_dir.join(IMPORTS_DIR);
+            let path = dir.join(&disk.file);
+            let meta = tokio::fs::symlink_metadata(&path).await.map_err(|_| {
+                Status::not_found(format!(
+                    "no disk {} in {} on this node",
+                    disk.file,
+                    dir.display()
+                ))
+            })?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(Status::invalid_argument(format!(
+                    "{} is not a disk image file",
+                    path.display()
+                )));
+            }
+            if let Some(expected) = sha256 {
+                say(format!("verifying {}", disk.file));
+                let actual = crate::winbuild::fetch::sha256_file(&path).await?;
+                if actual != expected {
+                    return Err(Status::data_loss(format!(
+                        "{} has SHA-256 {actual}, not {expected}",
+                        disk.file
+                    )));
+                }
+            }
+            return Ok((path, false));
+        }
+        let _ = tx
+            .send(event(api::build_log::Event::Step(format!(
+                "downloading {}",
+                disk.url
+            ))))
+            .await;
+        let path = crate::winbuild::fetch::fetch_into(
+            &data_dir.join(DOWNLOADS_DIR),
+            "disk",
+            "the disk",
+            &disk.url,
+            sha256.as_deref(),
+            &say,
+        )
+        .await?;
+        Ok((path, sha256.is_none()))
+    }
+
+    /// Writes the disk at `from` to `image` as a raw disk: converted from
+    /// qcow2, or cloned as it is.
+    async fn write_raw(from: &Path, image: &Path, tx: &LogTx) -> Result<(), Status> {
+        let qcow2 = crate::qcow2::is_qcow2(from)
+            .map_err(|err| Status::internal(format!("reading {}: {err}", from.display())))?;
+        if qcow2 {
+            let _ = tx
+                .send(event(api::build_log::Event::Step(
+                    "converting the qcow2 disk to a raw disk".into(),
+                )))
+                .await;
+            let (from, image, tx) = (from.to_path_buf(), image.to_path_buf(), tx.clone());
+            return tokio::task::spawn_blocking(move || {
+                crate::qcow2::convert(&from, &image, &mut |done| {
+                    if done % 10 == 0 {
+                        let _ = tx.try_send(event(api::build_log::Event::Stdout(
+                            format!("converted {done}%\n").into_bytes(),
+                        )));
+                    }
+                })
+            })
+            .await
+            .map_err(|err| Status::internal(format!("the conversion did not run: {err}")))?
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::InvalidData => {
+                    Status::invalid_argument(format!("the qcow2 disk: {err}"))
+                }
+                _ => Status::internal(format!("converting the disk: {err}")),
+            });
+        }
+        let bytes = tokio::fs::metadata(from)
+            .await
+            .map_err(|err| Status::internal(format!("{}: {err}", from.display())))?
+            .len();
+        if !bytes.is_multiple_of(512) {
+            return Err(Status::invalid_argument(
+                "the disk is neither qcow2 nor a raw disk image of whole 512-byte sectors",
+            ));
+        }
+        crate::rootdisk::clone(from, image)
+            .await
+            .map(drop)
+            .map_err(|err| Status::internal(format!("copying the disk: {err}")))
+    }
+
+    /// Reads the disk `request` names into a new build, installs `agent` in
+    /// it if given, and publishes it with `environment`, booting `kernel` on
+    /// its root partition where given.
     async fn stage(
         data_dir: &Path,
         request: &api::BuildTemplateRequest,
@@ -771,33 +907,20 @@ pub mod from_disk {
         agent: Option<&Path>,
         tx: &LogTx,
     ) -> Result<Built, Status> {
-        let dir = data_dir.join(IMPORTS_DIR);
-        let source = dir.join(&request.from_disk);
-        let meta = tokio::fs::symlink_metadata(&source).await.map_err(|_| {
-            Status::not_found(format!(
-                "no disk {} in {} on this node",
-                request.from_disk,
-                dir.display()
-            ))
-        })?;
-        if !meta.is_file() || meta.len() == 0 || !meta.len().is_multiple_of(512) {
-            return Err(Status::invalid_argument(format!(
-                "{} is not a raw disk image: it has to be a regular file of whole 512-byte \
-                 sectors",
-                source.display()
-            )));
-        }
-        let _ = tx.try_send(event(api::build_log::Event::Step(format!(
-            "importing {} ({} MiB)",
-            request.from_disk,
-            meta.len() / burrow_common::disk::MIB
-        ))));
+        let disk = source(request)?;
+        let (from, is_discarded) = fetch(data_dir, disk, tx).await?;
         let staging = super::staging_dir(data_dir, "disk").await?;
         let imported = async {
             let image = staging.join(crate::rootdisk::IMAGE);
-            crate::rootdisk::clone(&source, &image)
+            write_raw(&from, &image, tx).await?;
+            let bytes = tokio::fs::metadata(&image)
                 .await
-                .map_err(|err| Status::internal(format!("copying the disk: {err}")))?;
+                .map_err(|err| Status::internal(format!("the disk: {err}")))?
+                .len();
+            let _ = tx.try_send(event(api::build_log::Event::Step(format!(
+                "importing a {} MiB disk",
+                bytes / burrow_common::disk::MIB
+            ))));
             if let Some(agent) = agent {
                 let _ = tx.try_send(event(api::build_log::Event::Step(
                     "installing the agent".into(),
@@ -827,6 +950,9 @@ pub mod from_disk {
             Ok::<_, Status>((key, manifest))
         }
         .await;
+        if is_discarded {
+            let _ = tokio::fs::remove_file(&from).await;
+        }
         let (key, manifest) = match imported {
             Ok(imported) => imported,
             Err(err) => {
@@ -846,27 +972,35 @@ pub mod from_disk {
     mod tests {
         use super::*;
 
-        fn request(disk: &str) -> api::BuildTemplateRequest {
-            api::BuildTemplateRequest {
-                name: "win11".into(),
-                from_disk: disk.into(),
-                guest_os: "windows".into(),
-                is_tpm: true,
+        fn disk(file: &str, os: &str) -> api::DiskSource {
+            api::DiskSource {
+                file: file.into(),
+                guest_os: os.into(),
                 ..Default::default()
             }
         }
 
-        /// A Linux disk records a disk template under Cloud Hypervisor, which
-        /// Firecracker cannot boot, and an import names the OS it holds.
-        #[test]
-        fn a_linux_disk_import_records_a_disk_template() {
-            let linux = api::BuildTemplateRequest {
+        fn with(disk: api::DiskSource) -> api::BuildTemplateRequest {
+            api::BuildTemplateRequest {
                 name: "noble".into(),
-                from_disk: "noble.raw".into(),
-                guest_os: "linux".into(),
-                is_agent_installed: true,
+                source: Some(Source::Disk(disk)),
                 ..Default::default()
-            };
+            }
+        }
+
+        fn request(file: &str) -> api::BuildTemplateRequest {
+            api::BuildTemplateRequest {
+                name: "win11".into(),
+                is_tpm: true,
+                ..with(disk(file, "windows"))
+            }
+        }
+
+        /// A Linux disk records a disk template under Cloud Hypervisor, which
+        /// Firecracker cannot boot, and a build names the OS it holds.
+        #[test]
+        fn a_linux_disk_records_a_disk_template() {
+            let linux = with(disk("noble.raw", "linux"));
             let environment = plan(&linux, "cloud-hypervisor").unwrap();
             assert_eq!(
                 (
@@ -890,10 +1024,10 @@ pub mod from_disk {
                     burrow_vmm::Guest::LINUX_DISK
                 )
             );
-            let firmware = api::BuildTemplateRequest {
+            let firmware = with(api::DiskSource {
                 boot: "firmware".into(),
-                ..linux.clone()
-            };
+                ..disk("noble.raw", "linux")
+            });
             assert_eq!(
                 plan(&firmware, "").unwrap().machine().unwrap(),
                 (
@@ -915,50 +1049,93 @@ pub mod from_disk {
                     .code(),
                 tonic::Code::InvalidArgument
             );
-            for boot in ["bios", "macos"] {
-                let unknown = api::BuildTemplateRequest {
+            for (boot, os) in [("bios", "linux"), ("macos", "linux"), ("kernel", "windows")] {
+                let unknown = with(api::DiskSource {
                     boot: boot.into(),
-                    ..linux.clone()
-                };
+                    ..disk("noble.raw", os)
+                });
                 assert_eq!(
-                    plan(&unknown, "").unwrap_err().code(),
+                    plan(&unknown, "cloud-hypervisor").unwrap_err().code(),
+                    tonic::Code::InvalidArgument,
+                    "{os} by {boot}"
+                );
+            }
+            for os in ["", "macos"] {
+                assert_eq!(
+                    plan(&with(disk("noble.raw", os)), "cloud-hypervisor")
+                        .unwrap_err()
+                        .code(),
                     tonic::Code::InvalidArgument
                 );
             }
-            let windows_on_a_kernel = api::BuildTemplateRequest {
-                boot: "kernel".into(),
-                ..request("win.raw")
-            };
-            assert_eq!(
-                plan(&windows_on_a_kernel, "cloud-hypervisor")
-                    .unwrap_err()
-                    .code(),
-                tonic::Code::InvalidArgument
-            );
-            let unnamed = api::BuildTemplateRequest {
-                guest_os: String::new(),
-                ..linux.clone()
-            };
-            assert_eq!(
-                plan(&unnamed, "cloud-hypervisor").unwrap_err().code(),
-                tonic::Code::InvalidArgument
-            );
-            let windows_with_agent = api::BuildTemplateRequest {
-                is_agent_installed: true,
-                ..request("win.raw")
-            };
-            assert_eq!(
-                plan(&windows_with_agent, "cloud-hypervisor")
-                    .unwrap_err()
-                    .code(),
-                tonic::Code::InvalidArgument
-            );
         }
 
-        /// The import records a Windows Cloud Hypervisor image config with
-        /// the TPM asked for, and takes a file name, never a path or a base.
+        /// The agent goes into a Linux disk unless the disk runs it already,
+        /// and never into a Windows disk, which has to.
         #[test]
-        fn a_disk_import_records_windows_and_takes_only_a_file_name() {
+        fn the_agent_is_installed_in_a_linux_disk_unless_it_runs_one() {
+            let linux = disk("noble.raw", "linux");
+            assert!(installs_agent(burrow_vmm::Guest::LINUX_DISK, &linux));
+            let has_agent = api::DiskSource {
+                is_agent_installed: true,
+                ..linux
+            };
+            assert!(!installs_agent(burrow_vmm::Guest::LINUX_DISK, &has_agent));
+            assert!(!installs_agent(
+                burrow_vmm::Guest::WINDOWS,
+                &disk("win.raw", "windows")
+            ));
+        }
+
+        /// A file is named, never a path; a URL is https; a checksum is hex.
+        #[test]
+        fn a_disk_source_is_a_file_name_or_an_https_url() {
+            for file in ["../win.raw", "/root/win.raw", "a/b", ".hidden"] {
+                assert_eq!(
+                    plan(&request(file), "cloud-hypervisor").unwrap_err().code(),
+                    tonic::Code::InvalidArgument,
+                    "{file:?}"
+                );
+            }
+            let url = |url: &str, sha256: &str| {
+                with(api::DiskSource {
+                    url: url.into(),
+                    sha256: sha256.into(),
+                    ..disk("", "linux")
+                })
+            };
+            let sha = "a".repeat(64);
+            assert!(plan(&url("https://cloud.debian.org/d.qcow2", &sha), "").is_ok());
+            for (link, sha256) in [
+                ("http://cloud.debian.org/d.qcow2", sha.as_str()),
+                ("https://cloud.debian.org/a b.qcow2", ""),
+                ("https://cloud.debian.org/d.qcow2", "nothex"),
+                ("", ""),
+            ] {
+                assert_eq!(
+                    plan(&url(link, sha256), "").unwrap_err().code(),
+                    tonic::Code::InvalidArgument,
+                    "{link:?} {sha256:?}"
+                );
+            }
+            let both = with(api::DiskSource {
+                url: "https://cloud.debian.org/d.qcow2".into(),
+                ..disk("d.raw", "linux")
+            });
+            assert_eq!(
+                plan(&both, "").unwrap_err().code(),
+                tonic::Code::InvalidArgument
+            );
+            let mut with_steps = request("win.raw");
+            with_steps.steps = vec![api::BuildStep { run: "ver".into() }];
+            assert!(plan(&with_steps, "cloud-hypervisor").is_err());
+            assert!(plan(&request("win.raw"), "firecracker").is_err());
+        }
+
+        /// A Windows disk records a Cloud Hypervisor image config with the
+        /// TPM asked for.
+        #[test]
+        fn a_windows_disk_records_windows() {
             let windows = burrow_vmm::Hypervisor::CloudHypervisor
                 .capabilities()
                 .runs(burrow_vmm::Guest::WINDOWS);
@@ -975,23 +1152,12 @@ pub mod from_disk {
                     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
                 }
             }
-            for disk in ["../win.raw", "/root/win.raw", "a/b", ".hidden", ""] {
-                assert_eq!(
-                    plan(&request(disk), "cloud-hypervisor").unwrap_err().code(),
-                    tonic::Code::InvalidArgument,
-                    "{disk:?}"
-                );
-            }
-            let mut with_steps = request("win.raw");
-            with_steps.steps = vec![api::BuildStep { run: "ver".into() }];
-            assert!(plan(&with_steps, "cloud-hypervisor").is_err());
-            assert!(plan(&request("win.raw"), "firecracker").is_err());
         }
 
         /// A display is recorded with the build at a resolution it may
         /// have, and a template without one is headless.
         #[test]
-        fn a_disk_import_records_its_display() {
+        fn a_disk_build_records_its_display() {
             if !burrow_vmm::Hypervisor::CloudHypervisor
                 .capabilities()
                 .runs(burrow_vmm::Guest::WINDOWS)
@@ -1026,28 +1192,36 @@ pub mod from_disk {
             );
         }
 
-        /// An imported disk is uploaded like any build, and another node
-        /// fetches it whole with the config it was imported with.
-        #[tokio::test]
-        async fn an_imported_disk_is_uploaded_and_fetched() {
-            let root =
-                std::env::temp_dir().join(format!("burrow-import-upload-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            let (a, b) = (root.join("a"), root.join("b"));
-            std::fs::create_dir_all(a.join(IMPORTS_DIR)).unwrap();
-            let disk: Vec<u8> = (0..3 * 1024 * 1024u32).map(|n| (n % 251) as u8).collect();
-            std::fs::write(a.join(IMPORTS_DIR).join("win.raw"), &disk).unwrap();
-            let environment = crate::oci::ImageEnvironment {
+        fn windows_environment() -> crate::oci::ImageEnvironment {
+            crate::oci::ImageEnvironment {
                 cmd: vec!["cmd.exe".into()],
                 hypervisor: "cloud-hypervisor".into(),
                 guest_os: "windows".into(),
                 tpm: true,
                 ..Default::default()
-            };
-            let (tx, _rx) = tokio::sync::mpsc::channel(8);
-            let built = stage(&a, &request("win.raw"), &environment, None, None, &tx)
-                .await
-                .unwrap();
+            }
+        }
+
+        /// A disk built from a file is uploaded like any build, and another
+        /// node fetches it whole with the config it was built with.
+        #[tokio::test]
+        async fn a_disk_build_is_uploaded_and_fetched() {
+            let root = tempfile::tempdir().unwrap();
+            let (a, b) = (root.path().join("a"), root.path().join("b"));
+            std::fs::create_dir_all(a.join(IMPORTS_DIR)).unwrap();
+            let disk: Vec<u8> = (0..3 * 1024 * 1024u32).map(|n| (n % 251) as u8).collect();
+            std::fs::write(a.join(IMPORTS_DIR).join("win.raw"), &disk).unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let built = stage(
+                &a,
+                &request("win.raw"),
+                &windows_environment(),
+                None,
+                None,
+                &tx,
+            )
+            .await
+            .unwrap();
             let (store, _, objects) = crate::objstore::fake::controlled().await;
             crate::buildstore::upload(&store, &a, &built.key, "")
                 .await
@@ -1071,11 +1245,59 @@ pub mod from_disk {
             let config = crate::oci::image_environment(&b, &built.key).await;
             assert_eq!(config.guest_os, "windows");
             assert!(config.tpm);
-            let _ = std::fs::remove_dir_all(&root);
+            // The source is left where it was.
+            assert!(a.join(IMPORTS_DIR).join("win.raw").exists());
+        }
+
+        /// A file whose checksum is not the one named is refused before
+        /// anything is staged, and one that is neither qcow2 nor whole
+        /// sectors is refused.
+        #[tokio::test]
+        async fn a_disk_is_checked_against_its_checksum_and_its_format() {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join(IMPORTS_DIR)).unwrap();
+            std::fs::write(root.path().join(IMPORTS_DIR).join("win.raw"), [0u8; 1024]).unwrap();
+            std::fs::write(root.path().join(IMPORTS_DIR).join("odd.raw"), [1u8; 1000]).unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let wrong = api::BuildTemplateRequest {
+                source: Some(Source::Disk(api::DiskSource {
+                    sha256: "0".repeat(64),
+                    ..disk("win.raw", "windows")
+                })),
+                ..request("win.raw")
+            };
+            let err = stage(root.path(), &wrong, &windows_environment(), None, None, &tx)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.code(), tonic::Code::DataLoss, "{err}");
+            let err = stage(
+                root.path(),
+                &request("odd.raw"),
+                &windows_environment(),
+                None,
+                None,
+                &tx,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+            let err = stage(
+                root.path(),
+                &request("gone.raw"),
+                &windows_environment(),
+                None,
+                None,
+                &tx,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(err.code(), tonic::Code::NotFound, "{err}");
         }
     }
 }
-
 /// Runs a build and streams its logs.
 ///
 /// Spawned as a task by the caller; every exit path removes the build sandbox,
@@ -1091,46 +1313,46 @@ pub async fn build(
     insecure: Vec<String>,
     tx: LogTx,
 ) {
-    if request.display.is_some() && !request.kits.is_empty() {
-        let _ = tx
-            .send(Err(Status::invalid_argument(
-                "a kit template has no display",
-            )))
-            .await;
-        return;
-    }
-    if !request.from.is_empty()
-        && let Err(status) = async { manager.ensure_build(&key_of(&request.from)?).await }.await
-    {
-        let _ = tx.send(Err(status)).await;
-        return;
-    }
-    // A macOS template is a whole installed machine, not a rootfs, and is
-    // neither captured nor warmed like one.
-    let built = match crate::macnode::plan(&data_dir, &request).await {
-        Ok(None) if request.windows.is_some() => {
+    let built = match request.source.as_ref() {
+        None => Err(Status::invalid_argument(
+            "a build names its source: image, disk, template, ipsw or windows",
+        )),
+        Some(Source::Windows(_)) => {
             crate::winbuild::build(&manager, &data_dir, &request, &tx).await
         }
-        Ok(None) if !request.from_disk.is_empty() => {
+        Some(Source::Disk(_)) => {
             from_disk::import(&manager, &data_dir, &request, &guest_binary, &tx).await
         }
-        Ok(Some(plan)) => {
-            crate::macnode::build(&manager, &data_dir, &node_id, plan, &guest_binary, &tx).await
+        // A macOS template is a whole installed machine, not a rootfs, and is
+        // neither captured nor warmed like one.
+        Some(Source::Ipsw(_) | Source::Template(_) | Source::Image(_)) => {
+            let planned = async {
+                if let Some(Source::Template(template)) = &request.source {
+                    manager.ensure_build(&key_of(&template.name)?).await?;
+                }
+                crate::macnode::plan(&data_dir, &request).await
+            };
+            match planned.await {
+                Ok(Some(plan)) => {
+                    crate::macnode::build(&manager, &data_dir, &node_id, plan, &guest_binary, &tx)
+                        .await
+                }
+                Ok(None) => {
+                    run_build(
+                        &manager,
+                        &data_dir,
+                        &node_id,
+                        &request,
+                        &guest_binary,
+                        &credentials,
+                        &insecure,
+                        &tx,
+                    )
+                    .await
+                }
+                Err(status) => Err(status),
+            }
         }
-        Ok(None) => {
-            run_build(
-                &manager,
-                &data_dir,
-                &node_id,
-                &request,
-                &guest_binary,
-                &credentials,
-                &insecure,
-                &tx,
-            )
-            .await
-        }
-        Err(status) => Err(status),
     };
     let built = match built {
         Ok(built) => built,
@@ -1182,11 +1404,23 @@ async fn run_build(
     insecure: &[String],
     tx: &LogTx,
 ) -> Result<Built, Status> {
-    if !request.kits.is_empty() {
-        if !request.steps.is_empty() || !request.from.is_empty() || !request.from_image.is_empty() {
+    let (image, base_ref) = match &request.source {
+        Some(Source::Image(image)) => (image.refs.as_slice(), ""),
+        Some(Source::Template(template)) => (&[][..], template.name.as_str()),
+        Some(Source::Disk(_) | Source::Ipsw(_) | Source::Windows(_)) | None => {
             return Err(Status::invalid_argument(
-                "a kit import takes no steps and no base; the kits are the whole image",
+                "steps run on an image or template source",
             ));
+        }
+    };
+    if image.len() > 1 {
+        if !request.steps.is_empty() {
+            return Err(Status::invalid_argument(
+                "a Kit set takes no steps; the Kits are the whole image",
+            ));
+        }
+        if request.display.is_some() {
+            return Err(Status::invalid_argument("a Kit template has no display"));
         }
         let hypervisor = chosen_hypervisor(manager, &request.hypervisor, "")?;
         let kernel = chosen_kernel(manager, &hypervisor, &request.kernel, false)?;
@@ -1194,7 +1428,7 @@ async fn run_build(
             manager,
             data_dir,
             &request.name,
-            &request.kits,
+            image,
             request.is_systemd,
             request.is_host_cpu,
             &hypervisor,
@@ -1218,14 +1452,14 @@ async fn run_build(
     // An OCI base has to be converted into a build before anything can be
     // run in it. With no steps that is the whole build; with steps, the
     // converted image is the base they run on, kept as an untagged build.
-    let (base_key, base_manifest, hypervisor, kernel, display) = if !request.from_image.is_empty() {
+    let (base_key, base_manifest, hypervisor, kernel, display) = if let [image] = image {
         let hypervisor = chosen_hypervisor(manager, &request.hypervisor, "")?;
         let display = checked_display(request.display.as_ref(), &hypervisor)?;
         let kernel = chosen_kernel(manager, &hypervisor, &request.kernel, display.is_some())?;
         let (key, manifest) = from_image::import(
             manager,
             data_dir,
-            &request.from_image,
+            image,
             request.is_systemd,
             request.is_host_cpu,
             &hypervisor,
@@ -1256,23 +1490,22 @@ async fn run_build(
         .await?;
         (base.key, base.manifest, hypervisor, kernel, display)
     } else {
-        if request.from.is_empty() {
+        if base_ref.is_empty() {
             return Err(Status::invalid_argument(
-                "a build names the build it starts from",
+                "a template source names the build it starts from",
             ));
         }
-        let key = key_of(&request.from)?;
+        let key = key_of(base_ref)?;
         let manifest = read_manifest(data_dir, &key)
             .await
-            .ok_or_else(|| Status::not_found(format!("no base build {}", request.from)))?;
+            .ok_or_else(|| Status::not_found(format!("no base build {base_ref}")))?;
         let base = crate::oci::image_environment(data_dir, &key).await;
         match base.machine()?.1.kind() {
             burrow_vmm::TemplateKind::Image => {}
             burrow_vmm::TemplateKind::Disk => {
                 return Err(Status::failed_precondition(format!(
-                    "{} is a disk template, which a build cannot run steps on; change the disk \
-                     and import it again",
-                    request.from
+                    "{base_ref} is a disk template, which a build cannot run steps on; change the \
+                     disk and build from it again"
                 )));
             }
         }
@@ -1409,11 +1642,11 @@ async fn run_build(
     );
     let policy = common::Policy {
         resources: Some(common::ResourcePolicy {
-            vcpus: request.vcpus.max(1),
-            mem_mib: if request.mem_mib == 0 {
+            vcpus: request.build_vcpus.max(1),
+            mem_mib: if request.build_mem_mib == 0 {
                 1024
             } else {
-                request.mem_mib
+                request.build_mem_mib
             },
             // The build's disk is the image it makes: its base's plus room
             // for the steps, unless the build names a size.
@@ -1921,7 +2154,7 @@ mod tests {
             .unwrap();
         let err = refuse_legacy(&data_dir).await.unwrap_err();
         assert!(
-            err.contains("(python)") && err.contains("pull or build"),
+            err.contains("(python)") && err.contains("build them again"),
             "{err}"
         );
         let _ = tokio::fs::remove_dir_all(&data_dir).await;

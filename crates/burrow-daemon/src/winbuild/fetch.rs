@@ -18,13 +18,15 @@ static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The kept file of an ISO whose SHA-256 is `sha256`.
 pub fn kept(data_dir: &Path, sha256: &str) -> PathBuf {
-    cache_dir(data_dir).join(format!("{sha256}.iso"))
+    kept_in(&cache_dir(data_dir), sha256, "iso")
 }
 
-/// `url` as a file under `data_dir`. With `sha256` the file is that one:
-/// taken as it is when kept already, otherwise downloaded, resuming what an
-/// earlier attempt left, and checked before it takes its name. Without, it is
-/// downloaded afresh and kept under the checksum it turns out to have.
+/// The kept file in `dir` of a download whose SHA-256 is `sha256`.
+pub fn kept_in(dir: &Path, sha256: &str, extension: &str) -> PathBuf {
+    dir.join(format!("{sha256}.{extension}"))
+}
+
+/// `url` as an ISO under `data_dir`, as [`fetch_into`] keeps it.
 pub async fn fetch(
     data_dir: &Path,
     what: &str,
@@ -32,18 +34,33 @@ pub async fn fetch(
     sha256: Option<&str>,
     progress: &(dyn Fn(String) + Sync),
 ) -> Result<PathBuf, Status> {
-    let dir = cache_dir(data_dir);
-    tokio::fs::create_dir_all(&dir)
+    fetch_into(&cache_dir(data_dir), "iso", what, url, sha256, progress).await
+}
+
+/// `url` as a file in `dir` named for its SHA-256 with `extension`. With
+/// `sha256` the file is that one: taken as it is when kept already, otherwise
+/// downloaded, resuming what an earlier attempt left, and checked before it
+/// takes its name. Without, it is downloaded afresh and kept under the
+/// checksum it turns out to have.
+pub async fn fetch_into(
+    dir: &Path,
+    extension: &str,
+    what: &str,
+    url: &str,
+    sha256: Option<&str>,
+    progress: &(dyn Fn(String) + Sync),
+) -> Result<PathBuf, Status> {
+    tokio::fs::create_dir_all(dir)
         .await
         .map_err(|err| Status::internal(format!("{}: {err}", dir.display())))?;
     let _one = FETCHING.lock().await;
     if let Some(sha256) = sha256
-        && tokio::fs::try_exists(kept(data_dir, sha256))
+        && tokio::fs::try_exists(kept_in(dir, sha256, extension))
             .await
             .unwrap_or(false)
     {
         progress(format!("using {what}, downloaded before"));
-        return Ok(kept(data_dir, sha256));
+        return Ok(kept_in(dir, sha256, extension));
     }
     let client = crate::oci::http_client()
         .connect_timeout(Duration::from_secs(30))
@@ -76,7 +93,7 @@ pub async fn fetch(
             actual
         }
     };
-    let path = kept(data_dir, &sha256);
+    let path = kept_in(dir, &sha256, extension);
     tokio::fs::rename(&partial, &path)
         .await
         .map_err(|err| Status::internal(format!("keeping {what}: {err}")))?;

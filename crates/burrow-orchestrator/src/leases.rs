@@ -1002,7 +1002,11 @@ mod tests {
         let refused = api
             .build_template(Request::new(api::BuildTemplateRequest {
                 name: "macos-dev".into(),
-                from: "macos".into(),
+                source: Some(api::build_template_request::Source::Template(
+                    api::TemplateSource {
+                        name: "macos".into(),
+                    },
+                )),
                 ..Default::default()
             }))
             .await
@@ -1064,7 +1068,11 @@ mod tests {
         let err = api
             .build_template(Request::new(api::BuildTemplateRequest {
                 name: "app".into(),
-                from: "linux".into(),
+                source: Some(api::build_template_request::Source::Template(
+                    api::TemplateSource {
+                        name: "linux".into(),
+                    },
+                )),
                 lessee: lessee.into(),
                 node_labels: labels
                     .iter()
@@ -1149,9 +1157,12 @@ mod tests {
         let refused = api
             .build_template(Request::new(api::BuildTemplateRequest {
                 name: "windows".into(),
-                from_disk: "win.raw".into(),
+                source: Some(api::build_template_request::Source::Disk(api::DiskSource {
+                    file: "win.raw".into(),
+                    guest_os: "windows".into(),
+                    ..Default::default()
+                })),
                 node_id: "win".into(),
-                guest_os: "windows".into(),
                 hypervisor: "cloud-hypervisor".into(),
                 node_labels: [("role".to_string(), "build".to_string())].into(),
                 ..Default::default()
@@ -1174,10 +1185,13 @@ mod tests {
         let api = fleet(&[("fc", &["firecracker"], plain())]).await;
         let import = |boot: &str, os: &str| api::BuildTemplateRequest {
             name: "bookworm".into(),
-            from_disk: "bookworm.raw".into(),
+            source: Some(api::build_template_request::Source::Disk(api::DiskSource {
+                file: "bookworm.raw".into(),
+                guest_os: os.into(),
+                boot: boot.into(),
+                ..Default::default()
+            })),
             node_id: "fc".into(),
-            guest_os: os.into(),
-            boot: boot.into(),
             hypervisor: "firecracker".into(),
             ..Default::default()
         };
@@ -1198,7 +1212,7 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
-        assert!(super::super::require_disk_boot(&import("", "linux")).is_ok());
+        assert!(crate::source::validate(&import("", "linux")).is_ok());
         assert_eq!(
             super::super::build_placement(&api::BuildTemplateRequest {
                 hypervisor: String::new(),

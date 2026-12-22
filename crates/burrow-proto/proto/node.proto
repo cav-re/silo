@@ -307,7 +307,7 @@ message NodeCreateRequest {
 
 message NodeBuildRequest {
   burrow.api.v1.BuildTemplateRequest build = 1;
-  // Read from the build's `registry_secrets` by the orchestrator. The node
+  // Read from the build's `image.registry_secrets` by the orchestrator. The node
   // presents them for this build's pulls only, ahead of its own registry
   // auth file, and keeps them nowhere.
   repeated NodeRegistryCredential registry_credentials = 2;

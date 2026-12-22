@@ -462,56 +462,6 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         interval: u32,
     },
-    /// List templates.
-    Images,
-    /// Import an OCI image as a template, e.g. `python:3.12-slim`.
-    Pull {
-        /// Image references: [registry/]repository[:tag|@digest]. Several
-        /// are a Docker Sandbox Kit set, composed into one template.
-        #[arg(required = true)]
-        images: Vec<String>,
-        /// Template to publish the build under, `name` or `name:tag`.
-        /// Defaults to the image's repository name and tag
-        /// (`python:3.12-slim` is template `python`, tag `3.12-slim`), a
-        /// digest reference to the repository name; for a kit set, a name
-        /// derived from its digests.
-        #[arg(long)]
-        name: Option<String>,
-        /// Boot the image's own systemd under the agent. The image has to
-        /// ship systemd. An image whose entrypoint runs systemd, or that sets
-        /// `dev.burrow.systemd=true`, boots it without this.
-        #[arg(long)]
-        systemd: bool,
-        /// Hypervisor every sandbox from the template runs under:
-        /// `firecracker` or `cloud-hypervisor`. Defaults to Firecracker, and
-        /// to Cloud Hypervisor for a Windows image.
-        #[arg(long)]
-        hypervisor: Option<String>,
-        /// Guest kernel the template's sandboxes boot, by the node's name for
-        /// it (`burrow nodes kernels`). Defaults to the hypervisor's
-        /// default: the Firecracker CI kernel for Firecracker, Cloud
-        /// Hypervisor's own for Cloud Hypervisor.
-        #[arg(long)]
-        kernel: Option<String>,
-        /// Give each sandbox of the template a display of this resolution,
-        /// as WIDTHxHEIGHT, with a keyboard and a tablet. The kernel defaults
-        /// to one with virtio-gpu built in.
-        #[arg(long, value_parser = parse_resolution)]
-        display: Option<common::Display>,
-        /// The CPU the template's sandboxes are shown: `auto`, their pool's
-        /// CPU baseline, or `host`, their node's own CPU.
-        #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
-        cpu_baseline: CpuBaselineChoice,
-        /// Pull with the registry credential in this secret, stored with
-        /// `burrow secret set-registry`, for the registry it names.
-        /// Repeatable, one per registry.
-        #[arg(long = "registry-secret")]
-        registry_secrets: Vec<String>,
-        /// The lessee the import runs for, which a registry secret has to be
-        /// stored for.
-        #[arg(long)]
-        lessee: Option<String>,
-    },
     /// Save a sandbox's state as a snapshot. The sandbox keeps running.
     Commit {
         /// Sandbox to snapshot, by id or name.
@@ -1346,7 +1296,7 @@ struct CreateFlags {
     /// of [A-Za-z0-9._:-].
     #[arg(long)]
     request_id: Option<String>,
-    /// Template to boot, as imported by `burrow pull`. Required unless
+    /// Template to boot, as built by `burrow templates build`. Required unless
     /// `--snapshot` is given, which carries its own. A template pulled from
     /// Docker Sandbox Kits is provisioned the way their descriptors ask.
     #[arg(long)]
@@ -2286,234 +2236,332 @@ enum TemplatesCommand {
     /// Show a template's builds, its tag history and which nodes hold each
     /// build.
     Show { name: String },
-    /// Import an OCI image as a template, e.g. `python:3.12-slim`.
-    Import {
-        /// Image references: [registry/]repository[:tag|@digest]. Several
-        /// are a Docker Sandbox Kit set, composed into one template.
-        #[arg(required = true)]
-        images: Vec<String>,
-        /// Template to publish the build under, `name` or `name:tag`.
-        /// Defaults to the image's repository name and tag
-        /// (`python:3.12-slim` is template `python`, tag `3.12-slim`), a
-        /// digest reference to the repository name; for a kit set, a name
-        /// derived from its digests.
-        #[arg(long)]
-        name: Option<String>,
-        /// Boot the image's own systemd under the agent. The image has to
-        /// ship systemd. An image whose entrypoint runs systemd, or that sets
-        /// `dev.burrow.systemd=true`, boots it without this.
-        #[arg(long)]
-        systemd: bool,
-        /// Hypervisor every sandbox from the template runs under:
-        /// `firecracker` or `cloud-hypervisor`. Defaults to Firecracker, and
-        /// to Cloud Hypervisor for a Windows image.
-        #[arg(long)]
-        hypervisor: Option<String>,
-        /// Guest kernel the template's sandboxes boot, by the node's name for
-        /// it (`burrow nodes kernels`). Defaults to the hypervisor's
-        /// default: the Firecracker CI kernel for Firecracker, Cloud
-        /// Hypervisor's own for Cloud Hypervisor.
-        #[arg(long)]
-        kernel: Option<String>,
-        /// Give each sandbox of the template a display of this resolution,
-        /// as WIDTHxHEIGHT, with a keyboard and a tablet. The kernel defaults
-        /// to one with virtio-gpu built in.
-        #[arg(long, value_parser = parse_resolution)]
-        display: Option<common::Display>,
-        /// The CPU the template's sandboxes are shown: `auto`, their pool's
-        /// CPU baseline, or `host`, their node's own CPU.
-        #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
-        cpu_baseline: CpuBaselineChoice,
-        /// Pull with the registry credential in this secret, stored with
-        /// `burrow secret set-registry`, for the registry it names.
-        /// Repeatable, one per registry.
-        #[arg(long = "registry-secret")]
-        registry_secrets: Vec<String>,
-        /// The lessee the import runs for, which a registry secret has to be
-        /// stored for.
-        #[arg(long)]
-        lessee: Option<String>,
-    },
-    /// Build a template: steps run on another template, macOS installed
-    /// from a restore image on a Mac node, or Windows installed from
-    /// Microsoft's installer.
-    Build {
-        /// Template to publish the build under, `name` or `name:tag`.
-        name: String,
-        /// Template to start from: `name`, `name:tag` or
-        /// `name@sha256:<digest>`.
-        #[arg(long, conflicts_with_all = ["from_ipsw", "from_image", "windows"])]
-        from: Option<String>,
-        /// OCI image to start from, e.g. `ghcr.io/org/app:1`, converted
-        /// before the steps run.
-        #[arg(long, conflicts_with_all = ["from_ipsw", "windows"])]
-        from_image: Option<String>,
-        /// macOS restore image to install, as a path on the Mac node or
-        /// `latest`, which the node downloads from Apple and keeps.
-        #[arg(long, conflicts_with = "windows")]
-        from_ipsw: Option<String>,
-        #[command(flatten)]
-        windows: Box<WindowsArgs>,
-        /// Shell command to run in the build, in order. Repeatable.
-        #[arg(long = "step", conflicts_with_all = ["from_ipsw", "windows"])]
-        steps: Vec<String>,
-        /// Hypervisor every sandbox from the template runs under:
-        /// `firecracker`, `cloud-hypervisor` or `vz`. Defaults to the base
-        /// template's, and to `vz` for --from-ipsw.
-        #[arg(long)]
-        hypervisor: Option<String>,
-        /// Guest kernel, by the node's name for it. Defaults to the base
-        /// template's.
-        #[arg(long, conflicts_with = "from_ipsw")]
-        kernel: Option<String>,
-        /// vCPUs of the build machine. Defaults to 1 for Linux, 4 for a
-        /// Windows install and the restore image's minimum for macOS.
-        #[arg(long, default_value_t = 0)]
-        vcpus: u32,
-        /// Memory of the build machine, in MiB. Defaults to 1024 for Linux,
-        /// 6144 for a Windows install and the restore image's minimum for
-        /// macOS.
-        #[arg(long = "mem", default_value_t = 0)]
-        mem_mib: u32,
-        /// Size of the build's root disk in MiB, which is the size of the image
-        /// it makes. Defaults to the base image plus 1024. With --from-ipsw,
-        /// the installed macOS disk: 65536 by default, and macOS needs 28672
-        /// to install. With --windows, the disk Windows is installed on:
-        /// 32768 by default and at least.
-        #[arg(long, default_value_t = 0)]
-        disk_mib: u32,
-        /// Domain the build may reach. Repeatable; none means any.
-        #[arg(long = "allow-domain")]
-        allow_domains: Vec<String>,
-        /// Give each sandbox of the template a display of this resolution,
-        /// as WIDTHxHEIGHT, with a keyboard and a tablet. Defaults to the
-        /// base template's.
-        #[arg(long, value_parser = parse_resolution)]
-        display: Option<common::Display>,
-        /// The lessee the build runs for: its VM holds a slot on a node
-        /// leased to this lessee while it runs. Required for a macOS build.
-        #[arg(long)]
-        lessee: Option<String>,
-        /// Only run the build on a node carrying this key=value label.
-        /// Repeatable; every one must match. The template it makes is not
-        /// bound to them.
-        #[arg(long = "node-label")]
-        node_labels: Vec<String>,
-        /// The CPU the template's sandboxes are shown: `auto`, their pool's
-        /// CPU baseline, or `host`, their node's own CPU. A build on a
-        /// `host` template stays `host`.
-        #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
-        cpu_baseline: CpuBaselineChoice,
-        /// Pull --from-image with the registry credential in this secret,
-        /// stored with `burrow secret set-registry` for the build's lessee.
-        /// Repeatable, one per registry.
-        #[arg(long = "registry-secret")]
-        registry_secrets: Vec<String>,
-    },
-    /// Import an installed operating system's disk as a `disk` template: a
-    /// raw GPT disk image placed in the node's imports directory
-    /// (`<data-dir>/imports`), such as a Linux cloud image or an installed
-    /// Windows disk. The template boots the same way under every
-    /// hypervisor. The build is distributed to other nodes as any other is.
-    ImportDisk {
-        /// Template to publish the build under, `name` or `name:tag`.
-        name: String,
-        /// The disk's file name in the node's imports directory.
-        #[arg(long)]
-        disk: String,
-        /// The node holding the disk.
-        #[arg(long)]
-        node: String,
-        /// The operating system on the disk.
-        #[arg(long = "os", value_enum)]
-        os: DiskOs,
-        /// Install the node's agent and its systemd unit into a Linux
-        /// disk's root filesystem, the largest ext4 partition, and disable
-        /// the image's cloud-init. Without it the image must already run the
-        /// agent as a service.
-        #[arg(long)]
-        install_agent: bool,
-        /// How the template boots. `kernel`, the default for Linux, boots
-        /// the node's kernel on the disk's root partition, the largest ext4
-        /// partition, with the image's own init, under Firecracker or Cloud
-        /// Hypervisor. `firmware` boots UEFI firmware, which starts the
-        /// disk's own bootloader and kernel, and needs Cloud Hypervisor; it
-        /// is the only boot method for Windows.
-        #[arg(long, value_enum)]
-        boot: Option<DiskBoot>,
-        /// Guest kernel a `kernel` boot runs, by the node's name for it
-        /// (`burrow nodes kernels`). Defaults to the hypervisor's default.
-        #[arg(long)]
-        kernel: Option<String>,
-        /// Hypervisor every sandbox from the template runs under:
-        /// `firecracker` or `cloud-hypervisor`. Defaults to Firecracker for
-        /// the `kernel` boot method and Cloud Hypervisor for `firmware`.
-        #[arg(long)]
-        hypervisor: Option<String>,
-        /// Give each sandbox of the template a TPM 2.0 of its own, as
-        /// Windows 11 expects.
-        #[arg(long)]
-        tpm: bool,
-        /// Give each sandbox of the template a display of this resolution,
-        /// as WIDTHxHEIGHT, with a keyboard and a tablet.
-        #[arg(long, value_parser = parse_resolution)]
-        display: Option<common::Display>,
-        /// The CPU the template's sandboxes are shown: `auto`, their pool's
-        /// CPU baseline, or `host`, their node's own CPU.
-        #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
-        cpu_baseline: CpuBaselineChoice,
-    },
+    /// Build a template from a source: an OCI image, an installed operating
+    /// system's disk, another template with steps, a macOS restore image or
+    /// Microsoft's Windows installer. Each source takes only the options
+    /// that apply to it.
+    Build(Box<BuildArgs>),
     /// Remove a template, or one tag of it as `name:tag`. Builds no tag
     /// keeps are dropped once nothing uses them.
     Rm { name: String },
 }
 
-/// `templates build --windows` and what goes with it.
+/// What `templates build` makes a template from, as `--from KIND:REFERENCE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BuildSource {
+    /// `image:REF`: an OCI image, `[registry/]repository[:tag|@digest]`.
+    Image(String),
+    /// `disk:FILE|URL`: a raw or qcow2 GPT disk, a file in `--node`'s imports
+    /// directory or an https URL.
+    Disk(String),
+    /// `template:NAME[:TAG|@sha256:DIGEST]`.
+    Template(String),
+    /// `ipsw:PATH|latest`: a macOS restore image on the Mac node, or Apple's
+    /// newest.
+    Ipsw(String),
+    /// `windows:EDITION`.
+    Windows(String),
+}
+
+const SOURCE_KINDS: &str =
+    "image:REF, disk:FILE|URL, template:NAME[:TAG], ipsw:PATH|latest or windows:EDITION";
+
+fn parse_build_source(text: &str) -> Result<BuildSource, String> {
+    let (kind, reference) = text.split_once(':').unwrap_or(("", text));
+    let make = match kind {
+        "image" => BuildSource::Image,
+        "disk" => BuildSource::Disk,
+        "template" => BuildSource::Template,
+        "ipsw" => BuildSource::Ipsw,
+        "windows" => BuildSource::Windows,
+        _ => {
+            return Err(format!(
+                "{text:?} names no source kind; give one of {SOURCE_KINDS} (an OCI image is \
+                 image:{text})"
+            ));
+        }
+    };
+    match reference.is_empty() {
+        true => Err(format!("{kind}: names nothing; give {kind}:REFERENCE")),
+        false => Ok(make(reference.to_string())),
+    }
+}
+
+/// `templates build`.
 #[derive(clap::Args)]
-struct WindowsArgs {
-    /// Windows edition to install: `server-2022`, `server-2025`,
-    /// `win11-enterprise`, `win11-ltsc`, `win11-iot-ltsc` or
-    /// `win11-iot-ltsc-arm64`. The node downloads Microsoft's evaluation
-    /// media for it unless --iso or --iso-file names another installer
-    /// of the edition.
+struct BuildArgs {
+    /// Template to publish the build under, `name` or `name:tag`. Required,
+    /// except for an image source: one image defaults to its repository and
+    /// tag (`image:python:3.12-slim` is template `python`, tag `3.12-slim`),
+    /// and a Kit set to a name derived from its digests.
+    name: Option<String>,
+    /// What the template is made from: image:REF, disk:FILE|URL,
+    /// template:NAME[:TAG], ipsw:PATH|latest or windows:EDITION. Repeat
+    /// image: sources to compose a Docker Sandbox Kit set.
+    #[arg(long = "from", required = true, value_parser = parse_build_source)]
+    sources: Vec<BuildSource>,
+    /// Shell command to run in the build, in order, on an image or template
+    /// source. Repeatable.
+    #[arg(long = "step")]
+    steps: Vec<String>,
+    /// Domain the steps may reach. Repeatable; none means any.
+    #[arg(long = "allow-domain")]
+    allow_domains: Vec<String>,
+    /// Boot the image's own systemd under the agent, for an image or
+    /// template source. The image has to ship systemd. An image whose
+    /// entrypoint runs systemd, or that sets `dev.burrow.systemd=true`, boots
+    /// it without this.
     #[arg(long)]
-    windows: Option<String>,
-    /// Installer ISO to download over HTTPS in place of the edition's
-    /// evaluation media.
-    #[arg(long, requires = "windows", conflicts_with = "iso_file")]
-    iso: Option<String>,
-    /// SHA-256 of --iso or --iso-file. The node checks the installer
-    /// against it, and keeps a download for later builds naming it.
-    #[arg(long = "iso-sha256", requires = "windows")]
-    iso_sha256: Option<String>,
-    /// Installer ISO in the imports directory of --node, by file name.
-    #[arg(long, requires_all = ["windows", "node"])]
-    iso_file: Option<String>,
-    /// The node holding --iso-file, which runs the build.
-    #[arg(long, requires = "iso_file")]
+    systemd: bool,
+    /// Pull an image source with the registry credential in this secret,
+    /// stored with `burrow secret set-registry` for the build's lessee.
+    /// Repeatable, one per registry.
+    #[arg(long = "registry-secret")]
+    registry_secrets: Vec<String>,
+    /// The operating system on a disk source. Required with one.
+    #[arg(long = "os", value_enum)]
+    os: Option<DiskOs>,
+    /// How a disk template boots. `kernel`, the default for Linux, boots the
+    /// node's kernel on the disk's root partition, the largest ext4
+    /// partition, with the image's own init. `firmware` boots UEFI firmware,
+    /// which starts the disk's own bootloader and kernel, and needs Cloud
+    /// Hypervisor; it is the only boot method for Windows.
+    #[arg(long, value_enum)]
+    boot: Option<DiskBoot>,
+    /// The disk source already runs the agent as a service, so the node
+    /// leaves it as it is. Without it the node installs its agent into a
+    /// Linux disk's root filesystem and disables the image's cloud-init. A
+    /// Windows disk has to run the agent already.
+    #[arg(long = "agent-installed")]
+    agent_installed: bool,
+    /// SHA-256 of the disk source or of the Windows --iso. The node checks
+    /// the file against it, and keeps a download for later builds naming it.
+    #[arg(long)]
+    sha256: Option<String>,
+    /// The node holding a disk or --iso file in its imports directory
+    /// (`<data-dir>/imports`), which runs the build.
+    #[arg(long)]
     node: Option<String>,
-    /// Image in the installer's install.wim to install, by name or part
-    /// of it. Defaults to the edition's.
-    #[arg(long, requires = "windows")]
-    image: Option<String>,
-    /// Product key for the installer. Evaluation media takes none.
-    #[arg(long = "product-key", requires = "windows")]
+    /// Windows installer ISO in place of the edition's evaluation media: an
+    /// https URL, or a file name in --node's imports directory.
+    #[arg(long)]
+    iso: Option<String>,
+    /// Image in the Windows installer's install.wim to install, by name or
+    /// part of it. Defaults to the edition's.
+    #[arg(long = "install-image")]
+    install_image: Option<String>,
+    /// Product key for the Windows installer. Evaluation media takes none.
+    #[arg(long = "product-key")]
     product_key: Option<String>,
-    /// The Administrator's password in the image. Without it the node
-    /// generates one and prints it once.
-    #[arg(long = "admin-password", requires = "windows")]
+    /// The Windows Administrator's password in the image. Without it the
+    /// node generates one and prints it once.
+    #[arg(long = "admin-password")]
     admin_password: Option<String>,
-    /// Turn Remote Desktop on in the image.
-    #[arg(long, requires = "windows")]
+    /// Turn Remote Desktop on in the Windows image.
+    #[arg(long)]
     rdp: bool,
-    /// Log Administrator on at every boot, so sandboxes start at the
+    /// Log Administrator on at every boot, so Windows sandboxes start at the
     /// desktop.
-    #[arg(long, requires = "windows")]
+    #[arg(long)]
     autologon: bool,
-    /// Give each sandbox of the template a TPM 2.0 of its own, as
-    /// Windows 11 expects.
-    #[arg(long, requires = "windows")]
+    /// Hypervisor every sandbox from the template runs under:
+    /// `firecracker`, `cloud-hypervisor` or `vz`. Defaults to a template
+    /// source's own, else the first offering the template's boot method:
+    /// Firecracker for a kernel, Cloud Hypervisor for firmware, vz for macOS.
+    #[arg(long)]
+    hypervisor: Option<String>,
+    /// Guest kernel for a template booted on a kernel, by the node's name
+    /// for it (`burrow nodes kernels`). Defaults to a template source's own,
+    /// else the node's default for the hypervisor.
+    #[arg(long)]
+    kernel: Option<String>,
+    /// Give each sandbox of the template a display of this resolution, as
+    /// WIDTHxHEIGHT, with a keyboard and a tablet. Defaults to a template
+    /// source's display.
+    #[arg(long, value_parser = parse_resolution)]
+    display: Option<common::Display>,
+    /// Give each sandbox of a disk or Windows template a TPM 2.0 of its own,
+    /// as Windows 11 expects.
+    #[arg(long)]
     tpm: bool,
+    /// The CPU the template's sandboxes are shown: `auto`, their pool's CPU
+    /// baseline, or `host`, their node's own CPU. A build on a `host`
+    /// template stays `host`.
+    #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
+    cpu_baseline: CpuBaselineChoice,
+    /// vCPUs of the machine the build runs in; sandboxes name their own.
+    /// Defaults to 1 for steps, 4 for a Windows install and the restore
+    /// image's minimum for macOS.
+    #[arg(long = "build-vcpus", default_value_t = 0)]
+    build_vcpus: u32,
+    /// Memory of the machine the build runs in, as 8g, 512m or MiB;
+    /// sandboxes name their own. Defaults to 1024 MiB for steps, 6144 for a
+    /// Windows install and the restore image's minimum for macOS.
+    #[arg(long = "build-mem-mib", value_parser = parse_size_mib)]
+    build_mem_mib: Option<u32>,
+    /// The template's disk, as 20g, 512m or MiB, which every sandbox's root
+    /// disk starts from. Defaults to the base plus 1024 MiB for steps,
+    /// 65536 for macOS, which needs 28672 to install, and 32768 for Windows,
+    /// which needs as much. A disk source keeps its disk's size.
+    #[arg(long = "disk-mib", value_parser = parse_size_mib)]
+    disk_mib: Option<u32>,
+    /// The lessee the build runs for: its VM holds a slot on a node leased
+    /// to this lessee while it runs. Required for a macOS build.
+    #[arg(long)]
+    lessee: Option<String>,
+    /// Only run the build on a node carrying this key=value label.
+    /// Repeatable; every one must match. The template it makes is not bound
+    /// to them.
+    #[arg(long = "node-label")]
+    node_labels: Vec<String>,
+}
+
+impl BuildArgs {
+    /// The request these arguments describe. A flag the source does not take
+    /// is refused here, naming the source; the rest is checked by the
+    /// orchestrator.
+    fn request(self) -> anyhow::Result<api::BuildTemplateRequest> {
+        use api::build_template_request::Source;
+        let refuse = |flag: &str, kinds: &str| -> anyhow::Result<()> {
+            anyhow::bail!("{flag} goes with {kinds} source")
+        };
+        let mut sources = self.sources;
+        let source = match sources.len() {
+            1 => sources.remove(0),
+            _ if sources
+                .iter()
+                .all(|source| matches!(source, BuildSource::Image(_))) =>
+            {
+                BuildSource::Image(String::new())
+            }
+            _ => anyhow::bail!("a build has one source; only image: sources combine, as a Kit set"),
+        };
+        let is_disk = matches!(source, BuildSource::Disk(_));
+        let is_windows = matches!(source, BuildSource::Windows(_));
+        let is_image = matches!(source, BuildSource::Image(_));
+        for (set, flag) in [
+            (self.os.is_some(), "--os"),
+            (self.boot.is_some(), "--boot"),
+            (self.agent_installed, "--agent-installed"),
+        ] {
+            if set && !is_disk {
+                refuse(flag, "a disk:")?;
+            }
+        }
+        for (set, flag) in [
+            (self.iso.is_some(), "--iso"),
+            (self.install_image.is_some(), "--install-image"),
+            (self.product_key.is_some(), "--product-key"),
+            (self.admin_password.is_some(), "--admin-password"),
+            (self.rdp, "--rdp"),
+            (self.autologon, "--autologon"),
+        ] {
+            if set && !is_windows {
+                refuse(flag, "a windows:")?;
+            }
+        }
+        if !self.registry_secrets.is_empty() && !is_image {
+            refuse("--registry-secret", "an image:")?;
+        }
+        if self.sha256.is_some() && !is_disk && !is_windows {
+            refuse("--sha256", "a disk: or windows:")?;
+        }
+        let split = |reference: String| match reference.starts_with("https://") {
+            true => (reference, String::new()),
+            false => (String::new(), reference),
+        };
+        let mut name = self.name;
+        let source = match source {
+            BuildSource::Image(_) if sources.len() > 1 => Source::Image(api::ImageSource {
+                refs: sources
+                    .into_iter()
+                    .map(|source| match source {
+                        BuildSource::Image(reference) => reference,
+                        _ => unreachable!("checked to be images"),
+                    })
+                    .collect(),
+                registry_secrets: self.registry_secrets,
+            }),
+            BuildSource::Image(reference) => {
+                name.get_or_insert_with(|| template_name_for(&reference));
+                Source::Image(api::ImageSource {
+                    refs: vec![reference],
+                    registry_secrets: self.registry_secrets,
+                })
+            }
+            BuildSource::Disk(reference) => {
+                let Some(os) = self.os else {
+                    anyhow::bail!("a disk: source names the OS on it with --os linux|windows");
+                };
+                let (url, file) = split(reference);
+                Source::Disk(api::DiskSource {
+                    file,
+                    url,
+                    sha256: self.sha256.unwrap_or_default(),
+                    guest_os: os.as_str().to_string(),
+                    boot: self
+                        .boot
+                        .map(DiskBoot::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    is_agent_installed: self.agent_installed,
+                })
+            }
+            BuildSource::Template(reference) => {
+                Source::Template(api::TemplateSource { name: reference })
+            }
+            BuildSource::Ipsw(reference) => Source::Ipsw(match reference.as_str() {
+                "latest" => api::IpswSource {
+                    path: String::new(),
+                    is_latest: true,
+                },
+                _ => api::IpswSource {
+                    path: reference,
+                    is_latest: false,
+                },
+            }),
+            BuildSource::Windows(edition) => {
+                let (iso_url, iso_file) = split(self.iso.unwrap_or_default());
+                Source::Windows(api::WindowsSource {
+                    edition,
+                    iso_url,
+                    iso_sha256: self.sha256.unwrap_or_default(),
+                    iso_file,
+                    install_image: self.install_image.unwrap_or_default(),
+                    product_key: self.product_key.unwrap_or_default(),
+                    admin_password: self.admin_password.unwrap_or_default(),
+                    is_rdp: self.rdp,
+                    is_autologon: self.autologon,
+                })
+            }
+        };
+        let is_kit_set = matches!(&source, Source::Image(image) if image.refs.len() > 1);
+        if name.is_none() && !is_kit_set {
+            anyhow::bail!("name the template: burrow templates build NAME --from ...");
+        }
+        Ok(api::BuildTemplateRequest {
+            name: name.unwrap_or_default(),
+            source: Some(source),
+            steps: self
+                .steps
+                .into_iter()
+                .map(|run| api::BuildStep { run })
+                .collect(),
+            allow_domains: self.allow_domains,
+            build_vcpus: self.build_vcpus,
+            build_mem_mib: self.build_mem_mib.unwrap_or(0),
+            disk_mib: self.disk_mib.unwrap_or(0),
+            hypervisor: self.hypervisor.unwrap_or_default(),
+            kernel: self.kernel.unwrap_or_default(),
+            display: self.display,
+            is_tpm: self.tpm,
+            is_systemd: self.systemd,
+            is_host_cpu: self.cpu_baseline == CpuBaselineChoice::Host,
+            lessee: self.lessee.unwrap_or_default(),
+            node_labels: parse_pairs("--node-label", &self.node_labels)?,
+            node_id: self.node.unwrap_or_default(),
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -3384,30 +3432,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
             is_json_requested: json,
             interval,
         } => show_stats(&client, ids, all, single, json, interval).await?,
-        Command::Images => list_templates(&mut client).await?,
-        Command::Pull {
-            images,
-            name,
-            systemd,
-            hypervisor,
-            kernel,
-            display,
-            cpu_baseline,
-            registry_secrets,
-            lessee,
-        } => {
-            let request = api::BuildTemplateRequest {
-                is_systemd: systemd,
-                hypervisor: hypervisor.unwrap_or_default(),
-                kernel: kernel.unwrap_or_default(),
-                display,
-                is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
-                registry_secrets,
-                lessee: lessee.unwrap_or_default(),
-                ..Default::default()
-            };
-            import_template(&mut client, images, name, request).await?
-        }
         Command::Commit {
             sandbox,
             expiration_secs,
@@ -4333,126 +4357,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Command::Templates(TemplatesCommand::Show { name }) => {
             show_template(&mut client, name).await?
         }
-        Command::Templates(TemplatesCommand::Import {
-            images,
-            name,
-            systemd,
-            hypervisor,
-            kernel,
-            display,
-            cpu_baseline,
-            registry_secrets,
-            lessee,
-        }) => {
-            let request = api::BuildTemplateRequest {
-                is_systemd: systemd,
-                hypervisor: hypervisor.unwrap_or_default(),
-                kernel: kernel.unwrap_or_default(),
-                display,
-                is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
-                registry_secrets,
-                lessee: lessee.unwrap_or_default(),
-                ..Default::default()
-            };
-            import_template(&mut client, images, name, request).await?
-        }
-        Command::Templates(TemplatesCommand::Build {
-            name,
-            from,
-            from_image,
-            from_ipsw,
-            windows,
-            steps,
-            hypervisor,
-            kernel,
-            vcpus,
-            mem_mib,
-            disk_mib,
-            allow_domains,
-            display,
-            lessee,
-            node_labels,
-            cpu_baseline,
-            registry_secrets,
-        }) => {
-            let WindowsArgs {
-                windows: edition,
-                iso,
-                iso_sha256,
-                iso_file,
-                node,
-                image,
-                product_key,
-                admin_password,
-                rdp,
-                autologon,
-                tpm,
-            } = *windows;
-            let request = api::BuildTemplateRequest {
-                name,
-                from_image: from_image.unwrap_or_default(),
-                registry_secrets,
-                is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
-                lessee: lessee.unwrap_or_default(),
-                node_labels: parse_pairs("--node-label", &node_labels)?,
-                from: from.unwrap_or_default(),
-                from_ipsw: from_ipsw.unwrap_or_default(),
-                node_id: node.unwrap_or_default(),
-                is_tpm: tpm,
-                windows: edition.map(|edition| api::WindowsBuild {
-                    edition,
-                    iso_url: iso.unwrap_or_default(),
-                    iso_sha256: iso_sha256.unwrap_or_default(),
-                    iso_file: iso_file.unwrap_or_default(),
-                    image: image.unwrap_or_default(),
-                    product_key: product_key.unwrap_or_default(),
-                    admin_password: admin_password.unwrap_or_default(),
-                    is_rdp_enabled: rdp,
-                    is_autologon: autologon,
-                }),
-                steps: steps
-                    .into_iter()
-                    .map(|run| api::BuildStep { run })
-                    .collect(),
-                hypervisor: hypervisor.unwrap_or_default(),
-                kernel: kernel.unwrap_or_default(),
-                vcpus,
-                mem_mib,
-                disk_mib,
-                allow_domains,
-                display,
-                ..Default::default()
-            };
-            build_template(&mut client, request).await?
-        }
-        Command::Templates(TemplatesCommand::ImportDisk {
-            name,
-            disk,
-            node,
-            os,
-            install_agent,
-            boot,
-            kernel,
-            hypervisor,
-            tpm,
-            display,
-            cpu_baseline,
-        }) => {
-            let request = api::BuildTemplateRequest {
-                name,
-                from_disk: disk,
-                node_id: node,
-                guest_os: os.as_str().to_string(),
-                is_agent_installed: install_agent,
-                boot: boot.map(DiskBoot::as_str).unwrap_or_default().to_string(),
-                kernel: kernel.unwrap_or_default(),
-                hypervisor: hypervisor.unwrap_or_default(),
-                is_tpm: tpm,
-                display,
-                is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
-                ..Default::default()
-            };
-            build_template(&mut client, request).await?
+        Command::Templates(TemplatesCommand::Build(args)) => {
+            build_template(&mut client, args.request()?).await?
         }
         Command::Templates(TemplatesCommand::Rm { name }) => {
             client
@@ -6963,18 +6869,19 @@ async fn list_templates(client: &mut Client) -> anyhow::Result<()> {
         return Ok(());
     }
     println!(
-        "{:<24} {:<16} {:<19}  {:<8} {:<5}  {:<8}  {:>10}  {:<7}  {:<16}  WARM",
-        "TEMPLATE", "TAG", "BUILD", "STATUS", "KIND", "BOOT", "SIZE", "INIT", "HYPERVISOR"
+        "{:<24} {:<16} {:<19}  {:<8} {:<5}  {:<7}  {:<8}  {:>10}  {:<7}  {:<16}  WARM",
+        "TEMPLATE", "TAG", "BUILD", "STATUS", "KIND", "OS", "BOOT", "SIZE", "INIT", "HYPERVISOR"
     );
     for template in resp.templates {
         let warm = warm_column(&template.warm_shapes);
         println!(
-            "{:<24} {:<16} {:<19}  {:<8} {:<5}  {:<8}  {:>9}M  {:<7}  {:<16}  {}",
+            "{:<24} {:<16} {:<19}  {:<8} {:<5}  {:<7}  {:<8}  {:>9}M  {:<7}  {:<16}  {}",
             truncate(&template.name, 24),
             or_dash(&template.tag),
             or_dash(&short_digest(&template.digest)),
             template.status,
             or_dash(&template.kind),
+            or_dash(&template.guest_os),
             or_dash(&template.boot),
             template.size_bytes / (1024 * 1024),
             init_column(&template),
@@ -7064,19 +6971,20 @@ async fn show_template(client: &mut Client, name: String) -> anyhow::Result<()> 
     println!("template {}", detail.name);
     println!();
     println!(
-        "{:<19}  {:<8} {:<20} {:<24} {:<5}  {:<8}  {:>10}  {:<16}  NODES",
-        "BUILD", "STATUS", "TAGS", "CREATED", "KIND", "BOOT", "SIZE", "HYPERVISOR"
+        "{:<19}  {:<8} {:<20} {:<24} {:<5}  {:<7}  {:<8}  {:>10}  {:<16}  NODES",
+        "BUILD", "STATUS", "TAGS", "CREATED", "KIND", "OS", "BOOT", "SIZE", "HYPERVISOR"
     );
     for build in &detail.builds {
         let tags = build.tags.join(",");
         let nodes = build.node_ids.join(",");
         println!(
-            "{:<19}  {:<8} {:<20} {:<24} {:<5}  {:<8}  {:>9}M  {:<16}  {}",
+            "{:<19}  {:<8} {:<20} {:<24} {:<5}  {:<7}  {:<8}  {:>9}M  {:<16}  {}",
             or_dash(&short_digest(&build.digest)),
             build.status,
             or_dash(&tags),
             rfc3339_from_unix_ms(build.created_at_unix_ms),
             or_dash(&build.kind),
+            or_dash(&build.guest_os),
             or_dash(&build.boot),
             build.size_bytes / (1024 * 1024),
             or_dash(&build.hypervisor),
@@ -7280,49 +7188,6 @@ fn print_baselines(resp: &api::ListCpuBaselinesResponse, is_json: bool) -> anyho
                     node.lacking.join(", ")
                 ),
             }
-        }
-    }
-    Ok(())
-}
-
-/// Imports `images` as `name`, with the rest of the build in `request`.
-async fn import_template(
-    client: &mut Client,
-    images: Vec<String>,
-    name: Option<String>,
-    request: api::BuildTemplateRequest,
-) -> anyhow::Result<()> {
-    // One image converts as it is; several are a kit set, which the node
-    // names after its digests unless told otherwise.
-    let image = images.join(" + ");
-    let request = match <[String; 1]>::try_from(images) {
-        Ok([from_image]) => api::BuildTemplateRequest {
-            name: name.unwrap_or_else(|| template_name_for(&from_image)),
-            from_image,
-            ..request
-        },
-        Err(kits) => api::BuildTemplateRequest {
-            name: name.unwrap_or_default(),
-            kits,
-            ..request
-        },
-    };
-    let mut stream = client.build_template(request).await?.into_inner();
-    while let Some(log) = stream.message().await? {
-        match log.event {
-            Some(api::build_log::Event::Step(step)) => println!("  {step}"),
-            Some(api::build_log::Event::Stdout(bytes))
-            | Some(api::build_log::Event::Stderr(bytes)) => {
-                print!("{}", String::from_utf8_lossy(&bytes));
-            }
-            Some(api::build_log::Event::Layer(layer)) => println!("  kept {}", layer.digest),
-            Some(api::build_log::Event::Done(done)) => println!(
-                "imported {image} as template {} ({}MiB)\n{}",
-                done.template,
-                done.size_bytes / (1024 * 1024),
-                done.digest
-            ),
-            None => {}
         }
     }
     Ok(())
@@ -9542,98 +9407,287 @@ mod tests {
         Args::try_parse_from(args).unwrap()
     }
 
-    /// A Windows build takes its options only with --windows, and an
-    /// installer file only with the node holding it.
-    #[test]
-    fn windows_build_flags_go_with_an_edition() {
-        let Command::Templates(TemplatesCommand::Build {
-            windows, display, ..
-        }) = parse(&[
-            "burrow",
-            "templates",
-            "build",
-            "win11",
-            "--windows",
-            "win11-iot-ltsc",
-            "--iso",
-            "https://example.com/win11.iso",
-            "--iso-sha256",
-            "ab",
-            "--product-key",
-            "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
-            "--tpm",
-            "--rdp",
-            "--autologon",
-            "--display",
-            "1920x1080",
-        ])
-        .command
+    /// The request `templates build ARGS...` sends, or why it is refused.
+    fn build(args: &[&str]) -> anyhow::Result<api::BuildTemplateRequest> {
+        let argv = ["burrow", "templates", "build"].iter().chain(args);
+        let Command::Templates(TemplatesCommand::Build(build)) = Args::try_parse_from(argv)
+            .map_err(anyhow::Error::from)?
+            .command
         else {
             panic!("not a build");
         };
-        assert_eq!(windows.windows.as_deref(), Some("win11-iot-ltsc"));
+        build.request()
+    }
+
+    #[test]
+    fn a_source_is_named_by_its_kind() {
+        use BuildSource::*;
+        for (text, source) in [
+            ("image:python:3.13", Image("python:3.13".into())),
+            (
+                "image:ghcr.io/org/app@sha256:ab",
+                Image("ghcr.io/org/app@sha256:ab".into()),
+            ),
+            ("disk:noble.raw", Disk("noble.raw".into())),
+            (
+                "disk:https://cloud.debian.org/d.qcow2",
+                Disk("https://cloud.debian.org/d.qcow2".into()),
+            ),
+            ("template:python:dev", Template("python:dev".into())),
+            ("ipsw:latest", Ipsw("latest".into())),
+            ("ipsw:/Users/me/r.ipsw", Ipsw("/Users/me/r.ipsw".into())),
+            ("windows:server-2022", Windows("server-2022".into())),
+        ] {
+            assert_eq!(parse_build_source(text).unwrap(), source, "{text}");
+        }
+        // A bare reference is ambiguous: an image may be called `disk` or
+        // `template`, so the kind is always written.
+        for bare in ["python:3.13", "alpine", "docker:27", "image:", ""] {
+            let err = parse_build_source(bare).unwrap_err();
+            assert!(
+                err.contains("image:") || err.contains("names nothing"),
+                "{err}"
+            );
+        }
+    }
+
+    /// Each source maps to its own message, with only the fields it takes.
+    #[test]
+    fn each_source_maps_to_its_request() {
+        use api::build_template_request::Source;
+        let image = build(&[
+            "--from",
+            "image:python:3.12-slim",
+            "--registry-secret",
+            "ghcr",
+        ])
+        .unwrap();
+        assert_eq!(image.name, "python:3.12-slim");
         assert_eq!(
-            windows.iso.as_deref(),
-            Some("https://example.com/win11.iso")
+            image.source,
+            Some(Source::Image(api::ImageSource {
+                refs: vec!["python:3.12-slim".into()],
+                registry_secrets: vec!["ghcr".into()],
+            }))
         );
-        assert_eq!(windows.iso_sha256.as_deref(), Some("ab"));
+        let kits = build(&["--from", "image:kit/a", "--from", "image:kit/b"]).unwrap();
+        assert_eq!(kits.name, "");
+        assert!(matches!(kits.source, Some(Source::Image(ref i)) if i.refs.len() == 2));
+
+        let on = build(&[
+            "tools",
+            "--from",
+            "template:alpine:3.20",
+            "--step",
+            "apk add git",
+            "--allow-domain",
+            "dl-cdn.alpinelinux.org",
+            "--build-vcpus",
+            "2",
+            "--build-mem-mib",
+            "2g",
+            "--disk-mib",
+            "4096",
+            "--systemd",
+            "--cpu-baseline",
+            "host",
+        ])
+        .unwrap();
         assert_eq!(
-            windows.product_key.as_deref(),
-            Some("AAAAA-BBBBB-CCCCC-DDDDD-EEEEE")
+            on.source,
+            Some(Source::Template(api::TemplateSource {
+                name: "alpine:3.20".into()
+            }))
         );
-        assert!(windows.tpm && windows.rdp && windows.autologon);
-        assert_eq!(display.map(|d| (d.width, d.height)), Some((1920, 1080)));
-        for refused in [
-            &["burrow", "templates", "build", "w", "--tpm"][..],
+        assert_eq!(on.steps.len(), 1);
+        assert_eq!(
+            (on.build_vcpus, on.build_mem_mib, on.disk_mib),
+            (2, 2048, 4096)
+        );
+        assert!(on.is_systemd && on.is_host_cpu);
+
+        let url = build(&[
+            "bookworm",
+            "--from",
+            "disk:https://cloud.debian.org/d.qcow2",
+            "--os",
+            "linux",
+            "--sha256",
+            "ab",
+        ])
+        .unwrap();
+        assert_eq!(
+            url.source,
+            Some(Source::Disk(api::DiskSource {
+                url: "https://cloud.debian.org/d.qcow2".into(),
+                sha256: "ab".into(),
+                guest_os: "linux".into(),
+                ..Default::default()
+            }))
+        );
+        let file = build(&[
+            "win",
+            "--from",
+            "disk:win.raw",
+            "--os",
+            "windows",
+            "--boot",
+            "firmware",
+            "--agent-installed",
+            "--node",
+            "n1",
+            "--tpm",
+        ])
+        .unwrap();
+        assert_eq!(file.node_id, "n1");
+        assert!(file.is_tpm);
+        assert_eq!(
+            file.source,
+            Some(Source::Disk(api::DiskSource {
+                file: "win.raw".into(),
+                guest_os: "windows".into(),
+                boot: "firmware".into(),
+                is_agent_installed: true,
+                ..Default::default()
+            }))
+        );
+
+        let ipsw = build(&["macos", "--from", "ipsw:latest", "--lessee", "acme"]).unwrap();
+        assert_eq!(
+            ipsw.source,
+            Some(Source::Ipsw(api::IpswSource {
+                path: String::new(),
+                is_latest: true
+            }))
+        );
+        assert_eq!(ipsw.lessee, "acme");
+
+        let windows = build(&[
+            "win11",
+            "--from",
+            "windows:win11-iot-ltsc",
+            "--iso",
+            "https://example.com/win11.iso",
+            "--sha256",
+            "ab",
+            "--install-image",
+            "Windows 11 IoT Enterprise LTSC",
+            "--product-key",
+            "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
+            "--rdp",
+            "--autologon",
+            "--tpm",
+            "--display",
+            "1920x1080",
+        ])
+        .unwrap();
+        assert_eq!(
+            windows.source,
+            Some(Source::Windows(api::WindowsSource {
+                edition: "win11-iot-ltsc".into(),
+                iso_url: "https://example.com/win11.iso".into(),
+                iso_sha256: "ab".into(),
+                install_image: "Windows 11 IoT Enterprise LTSC".into(),
+                product_key: "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE".into(),
+                is_rdp: true,
+                is_autologon: true,
+                ..Default::default()
+            }))
+        );
+        assert!(windows.is_tpm);
+        assert_eq!(
+            windows.display.map(|d| (d.width, d.height)),
+            Some((1920, 1080))
+        );
+        let iso_file = build(&[
+            "w",
+            "--from",
+            "windows:server-2022",
+            "--iso",
+            "w.iso",
+            "--node",
+            "n",
+        ])
+        .unwrap();
+        assert!(
+            matches!(iso_file.source, Some(Source::Windows(ref w)) if w.iso_file == "w.iso" && w.iso_url.is_empty())
+        );
+    }
+
+    /// A flag that belongs to another source is refused, naming the source
+    /// it goes with.
+    #[test]
+    fn a_flag_goes_only_with_its_source() {
+        for (refused, says) in [
+            (
+                &["w", "--from", "image:alpine", "--os", "linux"][..],
+                "disk:",
+            ),
+            (&["w", "--from", "template:a", "--agent-installed"], "disk:"),
+            (&["w", "--from", "image:alpine", "--rdp"], "windows:"),
+            (
+                &["w", "--from", "disk:d.raw", "--os", "linux", "--iso", "x"],
+                "windows:",
+            ),
+            (
+                &["w", "--from", "template:a", "--registry-secret", "s"],
+                "image:",
+            ),
+            (&["w", "--from", "template:a", "--sha256", "ab"], "disk:"),
+            (&["w", "--from", "disk:d.raw"], "--os"),
+            (&["--from", "template:a"], "name the template"),
+            (
+                &["w", "--from", "image:a", "--from", "template:b"],
+                "one source",
+            ),
+        ] {
+            let err = build(refused).unwrap_err().to_string();
+            assert!(err.contains(says), "{refused:?}: {err}");
+        }
+        assert!(build(&["w"]).is_err());
+        assert!(build(&["w", "--from", "alpine"]).is_err());
+    }
+
+    /// Templates come from one command: the import spellings are gone.
+    #[test]
+    fn a_template_is_made_only_by_templates_build() {
+        for gone in [
+            &["burrow", "pull", "alpine"][..],
+            &["burrow", "images"],
+            &["burrow", "templates", "import", "alpine"],
+            &["burrow", "templates", "import-disk", "w", "--disk", "d.raw"],
+            &[
+                "burrow",
+                "templates",
+                "build",
+                "w",
+                "--from-image",
+                "alpine",
+            ],
             &[
                 "burrow",
                 "templates",
                 "build",
                 "w",
                 "--from",
-                "b",
-                "--windows",
-                "server-2022",
+                "image:a",
+                "--vcpus",
+                "2",
             ],
             &[
                 "burrow",
                 "templates",
                 "build",
                 "w",
-                "--windows",
-                "server-2022",
-                "--iso-file",
-                "w.iso",
-            ],
-            &[
-                "burrow",
-                "templates",
-                "build",
-                "w",
-                "--windows",
-                "server-2022",
-                "--step",
-                "ver",
-            ],
-            &[
-                "burrow",
-                "templates",
-                "build",
-                "w",
-                "--windows",
-                "server-2022",
-                "--iso",
-                "x",
-                "--iso-file",
-                "w.iso",
-                "--node",
-                "n",
+                "--from",
+                "image:a",
+                "--mem",
+                "2048",
             ],
         ] {
-            assert!(Args::try_parse_from(refused).is_err(), "{refused:?}");
+            assert!(Args::try_parse_from(gone).is_err(), "{gone:?}");
         }
     }
-
     /// `ps` is the sandbox list, and the names it replaced still reach it.
     #[test]
     fn ps_lists_sandboxes_under_every_spelling() {

@@ -212,11 +212,11 @@ Templates are built on the node, through the orchestrator like any build,
 not pulled:
 
 ```sh
-burrow template build macos-27 --hypervisor vz --from-ipsw latest --vcpus 4 --mem 8192
-burrow template build macos-dev --from macos-27 --step 'touch /Users/Shared/built'
+burrow templates build macos-27 --from ipsw:latest --build-vcpus 4 --build-mem-mib 8192
+burrow templates build macos-dev --from template:macos-27 --step 'touch /Users/Shared/built'
 ```
 
-`--from-ipsw` is a path on the Mac or `latest`, which the node resolves from
+`ipsw:` takes a path on the Mac or `latest`, which the node resolves from
 Apple's catalogue and downloads into `~/.burrow/ipsw/` once. The build
 installs the restore image, boots it once with provisioning and NAT, copies
 the node's `--guest-binary` in over SSH as the provisioned admin, runs

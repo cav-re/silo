@@ -203,13 +203,13 @@ Firecracker CI kernel (`firecracker-ci`), which earlier templates name.
 `burrow nodes kernels`
 lists what each node has and what each kernel has built in. To offer a kernel
 of your own, mount it and pass `--kernel NAME=PATH` (see `20-node.yaml`); a
-template takes it with `burrow pull --kernel NAME`.
+template takes it with `burrow templates build --kernel NAME`.
 
 Then import a template; nodes hold templates on local disk, and a fleet with
 none can create nothing:
 
 ```sh
-burrow pull alpine:latest
+burrow templates build --from image:alpine:latest
 ```
 
 Then point the CLI at the orchestrator:

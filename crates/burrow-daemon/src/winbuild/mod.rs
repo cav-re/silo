@@ -9,7 +9,7 @@
 //! the image config a disk import records. The node mounts nothing.
 
 mod fat;
-mod fetch;
+pub(crate) mod fetch;
 mod media;
 
 use std::path::{Path, PathBuf};
@@ -64,25 +64,13 @@ pub(crate) fn plan(
     node_arch: &str,
 ) -> Result<Plan, Status> {
     let invalid = |message: String| Err(Status::invalid_argument(message));
-    let Some(windows) = &request.windows else {
+    let Some(api::build_template_request::Source::Windows(windows)) = &request.source else {
         return invalid("not a Windows build".into());
     };
-    if !request.steps.is_empty()
-        || !request.from.is_empty()
-        || !request.from_image.is_empty()
-        || !request.kits.is_empty()
-        || !request.from_ipsw.is_empty()
-        || !request.from_disk.is_empty()
-    {
+    if !request.steps.is_empty() {
         return invalid(
-            "a Windows build installs from the installer alone; it takes no steps and no base"
-                .into(),
-        );
-    }
-    if !request.guest_os.is_empty() || request.is_agent_installed {
-        return invalid(
-            "guest_os and is_agent_installed are taken only with from_disk; a Windows build \
-             installs the Windows agent"
+            "a windows source installs from the installer alone and takes no steps; run them \
+             in a build on the template it makes"
                 .into(),
         );
     }
@@ -132,10 +120,10 @@ pub(crate) fn plan(
         }
         _ => return invalid("iso_url and iso_file are two sources; give one".into()),
     };
-    let image = match windows.image.as_str() {
+    let image = match windows.install_image.as_str() {
         "" => edition.image.to_string(),
         image if image.len() <= 256 && !image.chars().any(char::is_control) => image.to_string(),
-        image => return invalid(format!("image {image:?} is not an image name")),
+        image => return invalid(format!("install_image {image:?} is not an image name")),
     };
     let product_key = match windows.product_key.as_str() {
         "" => None,
@@ -149,11 +137,11 @@ pub(crate) fn plan(
     if let Some(problem) = windows::password_problem(&windows.admin_password) {
         return invalid(format!("admin_password {problem}"));
     }
-    let vcpus = match request.vcpus {
+    let vcpus = match request.build_vcpus {
         0 => DEFAULT_VCPUS,
         vcpus => vcpus,
     };
-    let mem_mib = match request.mem_mib {
+    let mem_mib = match request.build_mem_mib {
         0 => DEFAULT_MEM_MIB,
         mem => mem,
     };
@@ -187,7 +175,7 @@ pub(crate) fn plan(
             apply: edition.apply,
             product_key,
             admin_password: windows.admin_password.clone(),
-            is_rdp_enabled: windows.is_rdp_enabled,
+            is_rdp_enabled: windows.is_rdp,
             is_autologon: windows.is_autologon,
         },
         vcpus,
@@ -421,16 +409,16 @@ async fn is_kept(data_dir: &Path, sha256: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn request(windows: api::WindowsBuild) -> api::BuildTemplateRequest {
+    fn request(windows: api::WindowsSource) -> api::BuildTemplateRequest {
         api::BuildTemplateRequest {
             name: "win2022".into(),
-            windows: Some(windows),
+            source: Some(api::build_template_request::Source::Windows(windows)),
             ..Default::default()
         }
     }
 
-    fn edition(name: &str) -> api::WindowsBuild {
-        api::WindowsBuild {
+    fn edition(name: &str) -> api::WindowsSource {
+        api::WindowsSource {
             edition: name.into(),
             ..Default::default()
         }
@@ -485,18 +473,18 @@ mod tests {
                     width: 1920,
                     height: 1080,
                 }),
-                vcpus: 2,
-                mem_mib: 4096,
+                build_vcpus: 2,
+                build_mem_mib: 4096,
                 disk_mib: 65536,
-                ..request(api::WindowsBuild {
+                ..request(api::WindowsSource {
                     edition: "win11-iot-ltsc".into(),
                     iso_url: "https://example.com/win11.iso".into(),
                     iso_sha256: "AB".repeat(32),
                     product_key: "vk7jg-nphtm-c97jm-9mpgt-3v66t".into(),
                     admin_password: "s3cret<>".into(),
-                    is_rdp_enabled: true,
+                    is_rdp: true,
                     is_autologon: true,
-                    image: "Windows 11 IoT Enterprise LTSC".into(),
+                    install_image: "Windows 11 IoT Enterprise LTSC".into(),
                     ..Default::default()
                 })
             },
@@ -542,41 +530,27 @@ mod tests {
             ),
             (
                 api::BuildTemplateRequest {
-                    from: "base".into(),
-                    ..request(edition("server-2022"))
-                },
-                tonic::Code::InvalidArgument,
-            ),
-            (
-                api::BuildTemplateRequest {
                     steps: vec![api::BuildStep { run: "ver".into() }],
                     ..request(edition("server-2022"))
                 },
                 tonic::Code::InvalidArgument,
             ),
             (
-                api::BuildTemplateRequest {
-                    guest_os: "windows".into(),
-                    ..request(edition("server-2022"))
-                },
-                tonic::Code::InvalidArgument,
-            ),
-            (
-                request(api::WindowsBuild {
+                request(api::WindowsSource {
                     iso_sha256: "a".repeat(64),
                     ..edition("server-2022")
                 }),
                 tonic::Code::InvalidArgument,
             ),
             (
-                request(api::WindowsBuild {
+                request(api::WindowsSource {
                     iso_url: "http://example.com/w.iso".into(),
                     ..edition("server-2022")
                 }),
                 tonic::Code::InvalidArgument,
             ),
             (
-                request(api::WindowsBuild {
+                request(api::WindowsSource {
                     iso_url: "https://example.com/w.iso".into(),
                     iso_file: "w.iso".into(),
                     ..edition("server-2022")
@@ -584,14 +558,14 @@ mod tests {
                 tonic::Code::InvalidArgument,
             ),
             (
-                request(api::WindowsBuild {
+                request(api::WindowsSource {
                     iso_file: "../w.iso".into(),
                     ..edition("server-2022")
                 }),
                 tonic::Code::InvalidArgument,
             ),
             (
-                request(api::WindowsBuild {
+                request(api::WindowsSource {
                     iso_url: "https://example.com/w.iso".into(),
                     iso_sha256: "xyz".into(),
                     ..edition("server-2022")
@@ -599,14 +573,14 @@ mod tests {
                 tonic::Code::InvalidArgument,
             ),
             (
-                request(api::WindowsBuild {
+                request(api::WindowsSource {
                     product_key: "NOT-A-KEY".into(),
                     ..edition("server-2022")
                 }),
                 tonic::Code::InvalidArgument,
             ),
             (
-                request(api::WindowsBuild {
+                request(api::WindowsSource {
                     admin_password: "two\nlines".into(),
                     ..edition("server-2022")
                 }),
@@ -614,7 +588,7 @@ mod tests {
             ),
             (
                 api::BuildTemplateRequest {
-                    mem_mib: 2048,
+                    build_mem_mib: 2048,
                     ..request(edition("server-2022"))
                 },
                 tonic::Code::InvalidArgument,
@@ -628,7 +602,7 @@ mod tests {
             ),
         ];
         for (request, code) in cases {
-            assert_eq!(refusal(&request), code, "{:?}", request.windows);
+            assert_eq!(refusal(&request), code, "{:?}", request.source);
         }
         assert_eq!(
             plan(&request(edition("server-2022")), "firecracker", "x86_64")
@@ -654,7 +628,7 @@ mod tests {
             return;
         }
         let plan = plan(
-            &request(api::WindowsBuild {
+            &request(api::WindowsSource {
                 iso_file: "server.iso".into(),
                 ..edition("server-2025")
             }),
