@@ -698,7 +698,10 @@ fn reconcile(index: u32, config: &guestpb::NetworkConfig) -> anyhow::Result<()> 
     )?;
     // SAFETY: `NumEntries` rows follow, as the call wrote them.
     let held: Vec<(netcfg::Address, MIB_UNICASTIPADDRESS_ROW)> = unsafe {
-        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+            (*table).NumEntries as usize,
+        )
     }
     .iter()
     .filter(|row| row.InterfaceIndex == index)
@@ -723,7 +726,10 @@ fn reconcile(index: u32, config: &guestpb::NetworkConfig) -> anyhow::Result<()> 
     )?;
     // SAFETY: as above.
     let held_routes: Vec<(netcfg::Route, MIB_IPFORWARD_ROW2)> = unsafe {
-        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        )
     }
     .iter()
     .filter(|row| row.InterfaceIndex == index)
