@@ -512,6 +512,17 @@ fn memory_serving(window: &burrow_vmm::probe::FaultReading) -> api::MemoryServin
         fetch_wait_max_usec: window.fetches.max_us(),
         queue_max: window.queue_max,
         prefetch_pending_pages: window.prefetch_pending,
+        fault_threads: window.threads as u32,
+        huge_page_fill: window.is_huge_page_fill,
+        in_flight_max: window.in_flight_max,
+        prefetched_pages: window.prefetched,
+        late_faults: window.late,
+        disk_reads: window.reads.count,
+        disk_read_usec: window.reads.total_us,
+        disk_read_max_usec: window.reads.max_us(),
+        lock_waits: window.lock_waits.count,
+        lock_wait_usec: window.lock_waits.total_us,
+        lock_wait_max_usec: window.lock_waits.max_us(),
     }
 }
 

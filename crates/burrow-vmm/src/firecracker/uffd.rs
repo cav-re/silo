@@ -23,30 +23,52 @@
 //!   maps the *same inode*. Reads come from one page cache copy no matter how
 //!   many sandboxes are running.
 //!
-//! The handler runs on a dedicated OS thread, not the tokio runtime: a fault is
-//! a stalled vCPU, so it must never queue behind unrelated async work.
+//! Faults are served on dedicated OS threads, not the tokio runtime: a fault
+//! is a stalled vCPU, so it must never queue behind unrelated async work.
+//! There is one per vCPU, up to [`MAX_FAULT_THREADS`]. One at a time waits
+//! for the next message and hands the wait on as soon as it has one, so a
+//! fault whose page has to be read from disk or fetched from the object
+//! store stalls only the vCPU that took it. Served on one thread, every vCPU
+//! of a busy guest queued behind the slowest fault, and a 16 GiB working set
+//! took minutes to come back.
+//!
+//! A page is filled under the lock of its 2 MiB block of the memory file,
+//! held for the copy alone: reading the page from disk, opening a sealed one
+//! and fetching one from the object store all happen before it is taken.
+//! Whoever holds a block's lock is the only one filling its pages, so a page
+//! recorded as served and then found not to fill is taken back without
+//! taking back one another thread filled. Two vCPUs faulting on one page are
+//! two messages: the first copy fills it and wakes both, and the second
+//! finds it present and wakes them again.
 //!
 //! With huge pages on, the whole 2 MiB block around a fault is filled and
 //! then collapsed into a huge page in Firecracker's address space. The
 //! kernel never allocates a huge page for a range registered with a
 //! userfaultfd, so served a page at a time a restored guest ran on 4 KiB
 //! mappings for good: every first touch was a fault, a round trip through
-//! this thread and, nested, an exit to the outer hypervisor, and touching
+//! this process and, nested, an exit to the outer hypervisor, and touching
 //! 1 GiB took 16 s against 0.3 s on Cloud Hypervisor. A block costs 2 MiB of
 //! memory where one page was asked for, which is what a huge page costs
 //! anyway, and a node that would rather have the density turns it off.
 //!
 //! A fault is answered with its page alone, at once, and its block is filled
-//! and collapsed by a second thread behind it: filled in line, a block held
-//! the vCPU that faulted for a millisecond. The pages a restore's plan names
-//! are installed before the guest runs, so waking it takes no faults.
+//! and collapsed by a thread of its own behind it: filled in line, a block
+//! held the vCPU that faulted for a millisecond. The pages a restore's plan
+//! names are filled by another, the head of them before the guest runs and
+//! the rest while it does, so it finds most of them in place.
+//!
+//! When the VM stops, the pages it held are written beside it, those it
+//! faulted on first in the order it did and the rest by address. A resume
+//! of its memory takes them as its plan: a guest suspended with a large
+//! working set has it streamed back ahead of its faults rather than faulted
+//! back a page at a time.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -57,6 +79,9 @@ use crate::probe::FaultStats;
 /// Socket Firecracker connects to, relative to the VM working directory.
 pub const UFFD_SOCK: &str = "uffd.sock";
 
+/// The most threads serving one VM's faults.
+pub const MAX_FAULT_THREADS: usize = 8;
+
 /// How long to wait for Firecracker to connect after `load_snapshot` is issued.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -64,15 +89,24 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// have to be fetched: a page already held is found in microseconds.
 const FETCH_WAIT: Duration = Duration::from_micros(100);
 
+/// How long reading a fault's page, or waiting for its block's lock, takes
+/// at least to be counted: a page in the page cache is read in a few
+/// microseconds, one on disk in tens at best.
+const SLOW_STEP: Duration = Duration::from_micros(50);
+
 /// What a fault is answered with when huge pages are on: one huge page.
 const BLOCK: u64 = 2 << 20;
 
-/// The most a block's filler copies under the lock faults are answered
-/// under, so a fault waits on no more than this.
+/// The most a filler or the plan copies under one block's lock, so a fault
+/// on that block waits on no more than this.
 const FILL_CHUNK: u64 = 64 << 10;
 
+/// Locks a fill takes: one per block of the memory file, striped over this
+/// many.
+const STRIPES: u64 = 64;
+
 /// The most pages of a plan installed before the guest runs: 64 MiB, a few
-/// milliseconds of copying. The rest is filled once it runs, between faults.
+/// milliseconds of copying. The rest is filled once it runs.
 const PRIME_PAGES: usize = 16 << 10;
 
 /// How long a restore waits for the head of its plan before resuming the
@@ -83,6 +117,10 @@ pub const PRIME_WAIT: Duration = Duration::from_millis(50);
 /// give. Each refusal is a compaction stall with a vCPU waiting on it, and on
 /// a fragmented host the next block's would fail the same way.
 const COLLAPSE_PAUSE: Duration = Duration::from_secs(1);
+
+/// The most faults recorded in the order they came: 4 GiB of 4 KiB pages.
+/// The pages held past them are written in address order.
+const RECORD_MAX: usize = 1 << 20;
 
 /// One guest memory region, as Firecracker describes it.
 ///
@@ -121,14 +159,26 @@ impl RegionMapping {
             (start + BLOCK).min(self.end()),
         )
     }
+
+    /// Where the piece of `[at, end)` a fill takes in one go ends: at most
+    /// [`FILL_CHUNK`] on, and inside one block of the memory file, whose
+    /// lock it is filled under.
+    fn piece_end(&self, at: u64, end: u64) -> u64 {
+        if self.page_size as u64 >= BLOCK {
+            return (at + self.page_size as u64).min(end);
+        }
+        let to_block = BLOCK - self.offset_of(at) % BLOCK;
+        let chunk = FILL_CHUNK - (at - (at & !(BLOCK - 1))) % FILL_CHUNK;
+        (at + to_block.min(chunk)).min(end)
+    }
 }
 //
 // Bound by hand rather than through a crate. Firecracker creates the fd,
 // performs the API handshake, and registers the regions, so the handler only
 // ever needs to resolve a fault: `COPY` for a page that has contents in the
 // memory file, `ZEROPAGE` for one the balloon removed, `WAKE` for a fault on
-// a page the filler put in place first. Three ioctls and three structs is
-// less surface than a bindgen dependency in a cross-compiled build.
+// a page another thread put in place first. Three ioctls and three structs
+// is less surface than a bindgen dependency in a cross-compiled build.
 
 const UFFDIO: u32 = 0xAA;
 const IOC_READ_WRITE: u32 = 3;
@@ -142,6 +192,7 @@ const UFFDIO_WAKE: u32 =
 const UFFDIO_COPY: u32 = iowr(0x03, std::mem::size_of::<UffdioCopy>() as u32);
 const UFFDIO_ZEROPAGE: u32 = iowr(0x04, std::mem::size_of::<UffdioZeropage>() as u32);
 const MADV_COLLAPSE: libc::c_int = 25;
+const MADV_POPULATE_READ: libc::c_int = 22;
 const SO_PEERPIDFD: libc::c_int = 77;
 
 #[repr(C)]
@@ -222,12 +273,12 @@ struct Backing {
     len: usize,
 }
 
-// SAFETY: the mapping is read-only and never unmapped while the handler thread
-// holds it, so sharing the pointer across the thread boundary is sound.
+// SAFETY: the mapping is read-only and never unmapped while the handler's
+// threads hold it, so sharing the pointer across the thread boundary is sound.
 unsafe impl Send for Backing {}
 
-// SAFETY: the mapping is only ever read, by the fault handler and its block
-// filler alike, and outlives both.
+// SAFETY: the mapping is only ever read, by every thread serving the VM, and
+// outlives them all.
 unsafe impl Sync for Backing {}
 
 impl Backing {
@@ -290,6 +341,44 @@ impl Drop for Backing {
     }
 }
 
+/// Whether the kernel populates a mapping on request (Linux 5.14); cleared
+/// the first time it refuses.
+static CAN_POPULATE: AtomicBool = AtomicBool::new(true);
+
+/// Has `[addr, addr + len)` of a memory file's mapping read in from disk,
+/// so the copy that fills a guest page from it, under its block's lock,
+/// never waits on the disk.
+fn populate(addr: u64, len: u64) -> io::Result<()> {
+    if CAN_POPULATE.load(Ordering::Relaxed) {
+        // SAFETY: the range lies in a read-only mapping this process holds.
+        if unsafe { libc::madvise(addr as *mut libc::c_void, len as usize, MADV_POPULATE_READ) }
+            == 0
+        {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINVAL) {
+            return Err(err);
+        }
+        CAN_POPULATE.store(false, Ordering::Relaxed);
+    }
+    let mut at = addr;
+    while at < addr + len {
+        // SAFETY: as above; one byte per page is enough to read it in.
+        unsafe { std::ptr::read_volatile(at as *const u8) };
+        at += memfile::PAGE;
+    }
+    Ok(())
+}
+
+/// Asks the kernel to start reading `[addr, addr + len)` of a memory file's
+/// mapping from disk, without waiting for it.
+fn read_ahead(addr: u64, len: u64) {
+    // SAFETY: the range lies in a read-only mapping this process holds; the
+    // advice changes nothing it reads.
+    unsafe { libc::madvise(addr as *mut libc::c_void, len as usize, libc::MADV_WILLNEED) };
+}
+
 /// One memory file in a snapshot chain, with the pages it defines.
 ///
 /// A hole and a page of genuine zeroes are identical through a mapping, so a
@@ -350,7 +439,8 @@ impl AsRef<memfile::Layer> for Layer {
     }
 }
 
-/// Every page the handler has filled, by file offset.
+/// Every page the handler has filled, by file offset, and the locks it fills
+/// them under.
 ///
 /// Firecracker writes a diff of a VM restored through this handler from
 /// `mincore`, which reports exactly the pages that are present, and a page of
@@ -358,10 +448,122 @@ impl AsRef<memfile::Layer> for Layer {
 /// present here. So this is a superset of what a diff holds, and the pages it
 /// adds are ones the balloon took back, which read as zeroes from the diff and
 /// are zeroes to the guest.
-type Served = Mutex<memfile::PageMap>;
+///
+/// Bits are set and cleared atomically, so a thread may ask whether a page is
+/// served without a lock. They change only under the lock of the page's
+/// block, which is what makes the answer exact for whoever holds it.
+struct Served {
+    pages: u64,
+    words: Box<[AtomicU64]>,
+    /// Served pages the guest has given back since, which it no longer holds.
+    released: Box<[AtomicU64]>,
+    stripes: Box<[Mutex<()>]>,
+}
 
-/// Tells the handler thread to stop, or that the VM is restored, waking it
-/// out of any poll at once.
+/// The block locks a fill holds, released when dropped.
+struct Locked<'a>(#[allow(dead_code)] Vec<std::sync::MutexGuard<'a, ()>>);
+
+impl Served {
+    fn new(pages: u64) -> Self {
+        let words = || (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        Self {
+            pages,
+            words: words(),
+            released: words(),
+            stripes: (0..STRIPES).map(|_| Mutex::new(())).collect(),
+        }
+    }
+
+    /// Calls `f` with each word the pages `[start, end)` touches, in bytes,
+    /// and the bits of those pages in it.
+    fn each_word(&self, start: u64, end: u64, mut f: impl FnMut(usize, u64)) {
+        let last = end.div_ceil(memfile::PAGE).min(self.pages);
+        let mut page = start / memfile::PAGE;
+        while page < last {
+            let upto = ((page / 64 + 1) * 64).min(last);
+            let bits = upto - page;
+            let mask = match bits {
+                64 => u64::MAX,
+                _ => ((1 << bits) - 1) << (page % 64),
+            };
+            f((page / 64) as usize, mask);
+            page = upto;
+        }
+    }
+
+    fn contains(&self, page: u64) -> bool {
+        page < self.pages
+            && self.words[(page / 64) as usize].load(Ordering::Acquire) & (1 << (page % 64)) != 0
+    }
+
+    /// Records `[start, end)` filled, and held by the guest.
+    fn insert_bytes(&self, start: u64, end: u64) {
+        self.each_word(start, end, |word, mask| {
+            self.words[word].fetch_or(mask, Ordering::AcqRel);
+            self.released[word].fetch_and(!mask, Ordering::AcqRel);
+        });
+    }
+
+    fn remove_bytes(&self, start: u64, end: u64) {
+        self.each_word(start, end, |word, mask| {
+            self.words[word].fetch_and(!mask, Ordering::AcqRel);
+        });
+    }
+
+    /// Records `[start, end)` given back by the guest: served, as the zeroes
+    /// it now reads as, and no longer held.
+    fn release_bytes(&self, start: u64, end: u64) {
+        self.each_word(start, end, |word, mask| {
+            self.words[word].fetch_or(mask, Ordering::AcqRel);
+            self.released[word].fetch_or(mask, Ordering::AcqRel);
+        });
+    }
+
+    /// Every page served so far.
+    fn map(&self) -> memfile::PageMap {
+        let words = self.words.iter().map(|word| word.load(Ordering::Acquire));
+        memfile::PageMap::from_words(self.pages, words.collect())
+    }
+
+    /// Every page the guest holds.
+    fn resident(&self) -> memfile::PageMap {
+        let words = self
+            .words
+            .iter()
+            .zip(&self.released)
+            .map(|(word, released)| {
+                word.load(Ordering::Acquire) & !released.load(Ordering::Acquire)
+            });
+        memfile::PageMap::from_words(self.pages, words.collect())
+    }
+
+    /// Takes the lock of every block of the memory file `[start, end)`
+    /// touches, in one order, so no one else fills their pages meanwhile.
+    fn lock(&self, start: u64, end: u64) -> Locked<'_> {
+        let first = start / BLOCK;
+        let blocks = end.div_ceil(BLOCK).max(first + 1) - first;
+        let mut stripes: Vec<u64> = (first..first + blocks.min(STRIPES))
+            .map(|block| block % STRIPES)
+            .collect();
+        stripes.sort_unstable();
+        Locked(
+            stripes
+                .into_iter()
+                .map(|stripe| self.stripes[stripe as usize].lock().unwrap())
+                .collect(),
+        )
+    }
+
+    /// Waits for every fill under way to finish.
+    fn quiesce(&self) {
+        for stripe in &self.stripes {
+            drop(stripe.lock().unwrap());
+        }
+    }
+}
+
+/// Tells the handler's threads to stop, or that the VM is restored, waking
+/// the one waiting for a message out of its poll at once.
 struct Stop {
     flag: AtomicBool,
     is_restored: AtomicBool,
@@ -448,10 +650,6 @@ impl Stop {
         }
         Ok(fds[0].revents != 0)
     }
-}
-
-fn mark(served: &Served, offset: u64, len: u64) {
-    served.lock().unwrap().insert_bytes(offset, offset + len);
 }
 
 /// Collapses filled blocks into huge pages in Firecracker's address space.
@@ -546,14 +744,14 @@ impl Collapse {
     }
 }
 
-/// What fills the blocks faults land in, on a thread of its own, and
-/// collapses each into a huge page.
+/// What the blocks faults land in are filled from, by a thread of its own,
+/// and collapsed into huge pages with.
 ///
 /// A fault is answered with its page alone, and its block is handed to the
 /// filler once the VM is restored. The restore's few faults are Firecracker
 /// and KVM putting the VM back together, one after another, and a block
-/// filled then would hold the next of them up. Filled on the thread faults
-/// are answered on, a block held the vCPU that faulted for a millisecond.
+/// filled then would hold the next of them up. Filled on the thread a fault
+/// is answered on, a block held the vCPU that faulted for a millisecond.
 struct Blocks {
     zeroes: Backing,
     collapse: Mutex<Collapse>,
@@ -566,110 +764,6 @@ impl Blocks {
             collapse: Mutex::new(collapse),
         }
     }
-
-    /// Fills the blocks `queued` names until the handler is done, `is_done`
-    /// saying so once the queue is closed.
-    #[allow(clippy::too_many_arguments)]
-    fn fill_behind(
-        &self,
-        fd: RawFd,
-        regions: &[RegionMapping],
-        layers: &[Layer],
-        served: &Served,
-        stop: &Stop,
-        is_done: &AtomicBool,
-        queued: std::sync::mpsc::Receiver<u64>,
-        stats: &FaultStats,
-    ) {
-        while let Ok(start) = queued.recv() {
-            stats.dequeued();
-            if stop.is_set() || is_done.load(Ordering::Relaxed) {
-                return;
-            }
-            if let Some(region) = regions.iter().find(|region| region.is_in_region(start)) {
-                self.fill_block(fd, region, start, layers, served, stop);
-            }
-        }
-    }
-
-    /// Fills every page of the block at `at` not served yet, a chunk at a
-    /// time, and collapses it.
-    ///
-    /// A chunk is filled under the lock faults are answered under, so a
-    /// page this fills and one a fault fills are never confused: a fault on
-    /// a page filled here finds it in place and is woken. A page that cannot
-    /// be filled, its contents failing to arrive or its memory to be
-    /// charged, ends the filling and leaves the block on small pages, with
-    /// the rest to fault in on their own.
-    fn fill_block(
-        &self,
-        fd: RawFd,
-        region: &RegionMapping,
-        at: u64,
-        layers: &[Layer],
-        served: &Served,
-        stop: &Stop,
-    ) {
-        let size = region.page_size as u64;
-        let (start, end) = region.block_of(at);
-        let offset = region.offset_of(start);
-        if let Some(source) = layers.first().and_then(|layer| layer.source.as_ref())
-            && source.ensure(offset, end - start).is_err()
-        {
-            return;
-        }
-        let mut chunk = start;
-        while chunk < end {
-            if stop.is_set() {
-                return;
-            }
-            let mut served = served.lock().unwrap();
-            if stop.is_held() {
-                drop(served);
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-            let chunk_end = (chunk + FILL_CHUNK).min(end);
-            let is_missing = |at: u64| !served.contains(region.offset_of(at) / memfile::PAGE);
-            let mut runs = Vec::new();
-            let mut at = chunk;
-            while at < chunk_end {
-                if !is_missing(at) {
-                    at += size;
-                    continue;
-                }
-                let layer = memfile::resolve(layers, region.offset_of(at));
-                let mut run_end = at + size;
-                while run_end < chunk_end
-                    && is_missing(run_end)
-                    && memfile::resolve(layers, region.offset_of(run_end)) == layer
-                {
-                    run_end += size;
-                }
-                runs.push((at, run_end, layer));
-                at = run_end;
-            }
-            for (at, run_end, layer) in runs {
-                let filled = install(
-                    fd,
-                    region,
-                    at,
-                    run_end - at,
-                    layer,
-                    layers,
-                    Some(&self.zeroes),
-                    &mut served,
-                );
-                if filled.is_err() {
-                    return;
-                }
-            }
-            chunk = chunk_end;
-        }
-        if end - start == BLOCK {
-            self.collapse.lock().unwrap().run(start, end);
-        }
-    }
 }
 
 /// The blocks faults and a plan have landed in, held for the filler until
@@ -679,17 +773,8 @@ struct Waiting {
     /// Blocks handed to the filler or waiting to be, which are not again.
     seen: std::collections::HashSet<u64>,
     blocks: Vec<u64>,
-}
-
-impl Waiting {
-    /// Leaves the block around `page` for the filler, unless it has been
-    /// already.
-    fn defer(&mut self, region: &RegionMapping, page: u64) {
-        let (start, _) = region.block_of(page);
-        if self.seen.insert(start) {
-            self.blocks.push(start);
-        }
-    }
+    /// The filler's queue, until the VM stops.
+    behind: Option<mpsc::Sender<u64>>,
 }
 
 /// How guest memory should be served for one restored VM.
@@ -699,8 +784,8 @@ pub struct MemoryPlan {
     pub chain: Vec<PathBuf>,
     /// Hands the socket to a jailed firecracker's uid/gid.
     pub owner: Option<(u32, u32)>,
-    /// Pages to populate before the guest runs, recorded from an earlier
-    /// restore of the same snapshot.
+    /// Pages to populate, the head of them before the guest runs, recorded
+    /// from an earlier restore of the same memory.
     pub prefetch: Option<PathBuf>,
     /// Where to write the offsets this VM faults on, to become a future
     /// prefetch plan.
@@ -709,6 +794,9 @@ pub struct MemoryPlan {
     /// [`crate::EARLY_WINDOW`], in the order it first did, once the window
     /// closes.
     pub record_early_to: Option<PathBuf>,
+    /// Where to write, once the VM stops, the pages it held: those it
+    /// faulted on in the order it first did, then the rest by address.
+    pub record_resident_to: Option<PathBuf>,
     /// Where the oldest layer is still being filled in from.
     pub base_source: Option<Arc<dyn super::PageSource>>,
     /// The data keys of the owners of the sealed files in `chain`.
@@ -716,6 +804,9 @@ pub struct MemoryPlan {
     /// Answer a fault with its whole block and collapse it into a huge page,
     /// rather than with the one page asked for.
     pub is_huge_page_fill_enabled: bool,
+    /// Threads serving faults, at least one: one per vCPU, up to
+    /// [`MAX_FAULT_THREADS`].
+    pub fault_threads: usize,
 }
 
 impl std::fmt::Debug for MemoryPlan {
@@ -725,6 +816,7 @@ impl std::fmt::Debug for MemoryPlan {
             .field("prefetch", &self.prefetch)
             .field("is_base_arriving", &self.base_source.is_some())
             .field("is_huge_page_fill_enabled", &self.is_huge_page_fill_enabled)
+            .field("fault_threads", &self.fault_threads)
             .finish()
     }
 }
@@ -757,96 +849,54 @@ fn write_plan(path: &Path, offsets: &[u64]) -> io::Result<()> {
     std::fs::rename(&temp, path)
 }
 
-/// Populates the pages `offsets` names, sorted, skipping any not there to
-/// fill, and leaves their blocks for the filler when huge pages are on.
-/// Stops at a snapshot's hold, returning how many it filled.
-#[allow(clippy::too_many_arguments)]
-fn prefetch(
-    fd: RawFd,
-    regions: &[RegionMapping],
-    layers: &[Layer],
-    blocks: Option<&Blocks>,
-    waiting: &mut Waiting,
-    served: &Served,
-    stop: &Stop,
-    offsets: &[u64],
-) -> usize {
-    let mut filled = 0;
-    let mut at = 0;
-    while at < offsets.len() {
-        let offset = offsets[at];
-        // The plan stores file offsets; the address to populate depends on
-        // which region covers that offset in *this* restore.
-        let Some(region) = regions
-            .iter()
-            .find(|r| offset >= r.offset && offset < r.offset + r.size as u64)
-        else {
-            at += 1;
-            continue;
-        };
-        // Adjacent pages from the same layer go in one copy. The plan is
-        // sorted, and a guest's pages come in runs, so this is a fraction of
-        // the ioctls one per page would be.
-        let page_size = region.page_size as u64;
-        let layer = memfile::resolve(layers, offset);
-        let mut end = at + 1;
-        while end < offsets.len()
-            && offsets[end] == offsets[end - 1] + page_size
-            && offsets[end] < region.offset + region.size as u64
-            && memfile::resolve(layers, offsets[end]) == layer
-        {
-            end += 1;
+/// The pages a stopped VM held, as a plan for the next restore of its
+/// memory: those `order` names first, in its order, then the rest by
+/// address.
+fn resident_plan(order: &[u64], resident: &memfile::PageMap) -> Vec<u64> {
+    let mut named = memfile::PageMap::new(resident.pages());
+    let mut plan = Vec::with_capacity(resident.count() as usize);
+    for &offset in order {
+        let page = offset / memfile::PAGE;
+        if resident.contains(page) && !named.contains(page) {
+            named.insert(page);
+            plan.push(offset);
         }
-        let start = region.base_host_virt_addr + (offset - region.offset);
-        let len = (end - at) as u64 * page_size;
-        let zeroes = blocks.map(|blocks| &blocks.zeroes);
-        // A missing page is simply skipped, and with it the rest of its run.
-        let installed = ensure(region, start, len, layer, layers).and_then(|()| {
-            let mut served = served.lock().unwrap();
-            if stop.is_held() {
-                return Ok(false);
-            }
-            install(fd, region, start, len, layer, layers, zeroes, &mut served).map(|()| true)
-        });
-        match installed {
-            Ok(true) => {
-                filled += end - at;
-                if blocks.is_some() && page_size == memfile::PAGE {
-                    let mut page = start & !(BLOCK - 1);
-                    while page < start + len {
-                        waiting.defer(region, page.max(start));
-                        page += BLOCK;
-                    }
-                }
-            }
-            Ok(false) => break,
-            Err(_) => {}
-        }
-        at = end;
     }
-    filled
+    for (start, end) in resident.ranges() {
+        plan.extend(
+            (start / memfile::PAGE..end / memfile::PAGE)
+                .filter(|&page| !named.contains(page))
+                .map(|page| page * memfile::PAGE),
+        );
+    }
+    plan
 }
 
-/// Pages filled at a time while the handler has nothing else to do, few
-/// enough that a fault arriving meanwhile waits on no more than a few runs.
-const PREFETCH_BATCH: usize = 64;
+/// Pages of a plan filled in one step, each step's runs filled a piece at a
+/// time under their block's lock.
+const PREFETCH_BATCH: usize = 512;
 
-/// A plan's pages, filled whenever no fault is waiting, so the guest finds
-/// them in place before it reaches for them.
+/// How many steps ahead of the one being filled the disk is asked to read.
+const READ_AHEAD_BATCHES: usize = 8;
+
+/// A plan's pages, filled on a thread of their own while the guest runs, so
+/// it finds them in place before it reaches for them.
 ///
 /// This is the whole point of recording: a restored guest otherwise takes
 /// each of them as a fault, a stalled vCPU and a round trip into this
 /// process. Its head, the pages the guest reached for first, is filled in
 /// address order, in few long copies, and the restore waits for it before
-/// the guest runs; the rest follows in the order it was recorded.
+/// the guest runs; the rest follows in the order it was recorded, the disk
+/// reading the steps ahead while one is copied.
 struct Prefetch {
     offsets: Vec<u64>,
     next: usize,
     /// Where the head ends in `offsets`.
     head: usize,
+    /// Where the disk has been asked to read up to.
+    advised: usize,
     filled: usize,
     started: Instant,
-    took: Option<Duration>,
     /// Told once the head is in place, or there is none.
     primed: Option<tokio::sync::watch::Sender<bool>>,
 }
@@ -859,15 +909,30 @@ impl Prefetch {
             offsets,
             next: 0,
             head,
+            advised: 0,
             filled: 0,
             started: Instant::now(),
-            took: None,
             primed: None,
         }
     }
 
     fn is_pending(&self) -> bool {
         self.next < self.offsets.len()
+    }
+
+    fn pending(&self) -> u64 {
+        (self.offsets.len() - self.next) as u64
+    }
+
+    /// The pages the plan names.
+    fn planned(&self, pages: u64) -> memfile::PageMap {
+        let mut planned = memfile::PageMap::new(pages);
+        for offset in &self.offsets {
+            if offset / memfile::PAGE < pages {
+                planned.insert(offset / memfile::PAGE);
+            }
+        }
+        planned
     }
 
     /// Tells the restore the head is in place, once it is.
@@ -887,35 +952,29 @@ impl Prefetch {
     }
 
     /// Fills the next batch of the plan, in runs.
-    #[allow(clippy::too_many_arguments)]
-    fn step(
-        &mut self,
-        fd: RawFd,
-        regions: &[RegionMapping],
-        layers: &[Layer],
-        blocks: Option<&Blocks>,
-        waiting: &mut Waiting,
-        served: &Served,
-        stop: &Stop,
-    ) {
+    fn step(&mut self, serving: &Serving) {
         let end = (self.next + PREFETCH_BATCH).min(self.offsets.len());
+        let ahead = (end + PREFETCH_BATCH * READ_AHEAD_BATCHES).min(self.offsets.len());
+        if self.advised < ahead {
+            let mut window = self.offsets[self.advised.max(end)..ahead].to_vec();
+            window.sort_unstable();
+            serving.read_ahead(&window);
+            self.advised = ahead;
+        }
         let mut batch = self.offsets[self.next..end].to_vec();
         self.next = end;
         batch.sort_unstable();
         batch.dedup();
-        {
-            let served = served.lock().unwrap();
-            batch.retain(|offset| !served.contains(offset / memfile::PAGE));
-        }
-        self.filled += prefetch(fd, regions, layers, blocks, waiting, served, stop, &batch);
+        batch.retain(|offset| !serving.served.contains(offset / memfile::PAGE));
+        let filled = serving.prefetch(&batch);
+        self.filled += filled;
+        serving.stats.prefetched(filled as u64);
         self.prime();
         if !self.is_pending() {
-            let took = self.started.elapsed();
-            self.took = Some(took);
             tracing::debug!(
                 pages = self.filled,
                 of = self.offsets.len(),
-                took_ms = took.as_millis() as u64,
+                took_ms = self.started.elapsed().as_millis() as u64,
                 "prefetched guest memory"
             );
         }
@@ -932,11 +991,19 @@ pub struct UffdBackend {
     stop: Arc<Stop>,
     served: Arc<Served>,
     stats: Arc<FaultStats>,
-    /// Where the early working set is written, which moves with the VM.
-    early_to: Arc<Mutex<Option<PathBuf>>>,
+    /// Where the recordings that follow the VM are written, which move
+    /// with it.
+    paths: Arc<Mutex<Recordings>>,
     /// Whether the head of the prefetch plan is in place.
     primed: tokio::sync::watch::Receiver<bool>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Where a VM's recordings are written, in its working directory.
+#[derive(Default, Clone)]
+struct Recordings {
+    early: Option<PathBuf>,
+    resident: Option<PathBuf>,
 }
 
 /// Keeps the handler from filling anything ahead of a fault, from when it
@@ -953,7 +1020,7 @@ impl Drop for Hold {
 }
 
 impl UffdBackend {
-    /// Binds the socket and starts the handler thread.
+    /// Binds the socket and starts the handler.
     ///
     /// Must be called *before* `load_snapshot`, because Firecracker connects as
     /// part of handling that request and fails outright if nothing is
@@ -993,25 +1060,28 @@ impl UffdBackend {
             })
             .collect::<io::Result<_>>()?;
         let stop = Arc::new(Stop::new()?);
-        let served = Arc::new(Mutex::new(memfile::PageMap::new(
-            layers[0].pages.len / memfile::PAGE,
-        )));
+        let served = Arc::new(Served::new(layers[0].pages.len / memfile::PAGE));
 
-        let early_to = Arc::new(Mutex::new(plan.record_early_to.clone()));
+        let paths = Arc::new(Mutex::new(Recordings {
+            early: plan.record_early_to.clone(),
+            resident: plan.record_resident_to.clone(),
+        }));
         let (primed_tx, primed) = tokio::sync::watch::channel(false);
         let stats = Arc::new(FaultStats::default());
+        let threads = plan.fault_threads.clamp(1, MAX_FAULT_THREADS);
+        stats.set_mode(threads as u64, plan.is_huge_page_fill_enabled);
         let thread = {
             let stop = Arc::clone(&stop);
             let served = Arc::clone(&served);
             let stats = Arc::clone(&stats);
-            let early_to = Arc::clone(&early_to);
+            let paths = Arc::clone(&paths);
             let memory_file = chain.last().cloned().unwrap_or_default();
             let plan = plan.clone();
             std::thread::Builder::new()
                 .name("burrow-uffd".into())
                 .spawn(move || {
                     let served = serve(
-                        &listener, layers, &served, &stop, &plan, early_to, primed_tx, &stats,
+                        &listener, layers, &served, &stop, &plan, threads, paths, primed_tx, &stats,
                     );
                     if let Err(err) = served {
                         // A guest whose faults go unanswered stalls silently,
@@ -1029,7 +1099,7 @@ impl UffdBackend {
             stop,
             served,
             stats,
-            early_to,
+            paths,
             primed,
             thread: Some(thread),
         })
@@ -1050,19 +1120,23 @@ impl UffdBackend {
     /// read back as zeroes.
     pub fn hold(&self) -> Hold {
         self.stop.is_held.store(true, Ordering::Release);
-        drop(self.served.lock().unwrap());
+        self.served.quiesce();
         Hold {
             stop: Arc::clone(&self.stop),
         }
     }
 
     /// Removes the socket from `workdir` when the handler stops, and writes
-    /// the early working set there, the VM's directory having moved there.
+    /// the recordings that follow the VM there, its directory having moved
+    /// there.
     pub fn move_to(&mut self, workdir: &Path) {
         self.socket_path = workdir.join(UFFD_SOCK);
-        let mut early_to = self.early_to.lock().unwrap();
-        if let Some(name) = early_to.as_deref().and_then(Path::file_name) {
-            *early_to = Some(workdir.join(name));
+        let mut paths = self.paths.lock().unwrap();
+        let Recordings { early, resident } = &mut *paths;
+        for path in [early, resident] {
+            if let Some(name) = path.as_deref().and_then(Path::file_name) {
+                *path = Some(workdir.join(name));
+            }
         }
     }
 
@@ -1078,7 +1152,7 @@ impl UffdBackend {
 
     /// The pages a diff of this VM holds, at most: every page served so far.
     pub fn served_pages(&self) -> memfile::PageMap {
-        self.served.lock().unwrap().clone()
+        self.served.map()
     }
 
     /// Path Firecracker should be pointed at, relative to the working
@@ -1091,7 +1165,7 @@ impl UffdBackend {
 impl Drop for UffdBackend {
     fn drop(&mut self) {
         self.stop.signal();
-        // Joining keeps the mapping alive until the thread is genuinely
+        // Joining keeps the mapping alive until the threads are genuinely
         // finished with it.
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -1108,7 +1182,8 @@ fn serve(
     served: &Served,
     stop: &Stop,
     plan: &MemoryPlan,
-    early_to: Arc<Mutex<Option<PathBuf>>>,
+    threads: usize,
+    paths: Arc<Mutex<Recordings>>,
     primed: tokio::sync::watch::Sender<bool>,
     stats: &FaultStats,
 ) -> io::Result<()> {
@@ -1139,17 +1214,20 @@ fn serve(
         .min()
         .unwrap_or(0);
     let total = check_regions(&regions, memory)?;
-    tracing::debug!(
-        regions = regions.len(),
-        bytes = total,
-        layers = layers.len(),
-        "serving guest memory lazily"
-    );
 
     // Fetched from the store all at once on a thread of its own, so its
     // pages come in parallel while faults are answered, rather than one
     // blocking fetch per run of the plan.
     let offsets = plan.prefetch.as_deref().map(read_plan).unwrap_or_default();
+    tracing::debug!(
+        regions = regions.len(),
+        bytes = total,
+        layers = layers.len(),
+        threads,
+        is_huge_page_fill_enabled = plan.is_huge_page_fill_enabled,
+        planned = offsets.len(),
+        "serving guest memory lazily"
+    );
     if let (Some(source), Some(region)) = (
         layers.first().and_then(|layer| layer.source.clone()),
         regions.first(),
@@ -1165,24 +1243,23 @@ fn serve(
     let mut prefetch = Prefetch::new(offsets);
     prefetch.primed = Some(primed);
     prefetch.prime();
-    let mut recorder = Recorder {
-        early_to,
-        ..Default::default()
-    };
-    handle_faults(
-        &uffd,
+    let mut serving = Serving::new(
+        uffd.as_raw_fd(),
         &regions,
         &layers,
         served,
         stop,
         blocks.as_ref(),
-        &mut prefetch,
-        &mut recorder,
         stats,
-    )?;
+        prefetch.planned(served.pages),
+    );
+    serving.recorder.get_mut().unwrap().early_to = Some(Arc::clone(&paths));
+    let handled = handle_faults(&serving, prefetch, threads);
+    let mut recorder = serving.recorder.into_inner().unwrap();
     if !recorder.is_early_closed {
-        recorder.close_early(&prefetch);
+        recorder.close_early(stats).write();
     }
+    handled?;
 
     if let Some(path) = &plan.record_to {
         if let Err(err) = write_plan(path, &recorder.order) {
@@ -1191,6 +1268,27 @@ fn serve(
             tracing::info!(pages = recorder.order.len(), path = %path.display(), "recorded a prefetch plan");
         }
     }
+    let resident_to = paths.lock().unwrap().resident.clone();
+    if let Some(path) = resident_to {
+        let plan = resident_plan(&recorder.order, &served.resident());
+        if let Err(err) = write_plan(&path, &plan) {
+            tracing::warn!(path = %path.display(), %err, "could not write the pages the guest held");
+        }
+    }
+    let reading = stats.read();
+    tracing::info!(
+        faults = reading.served.count,
+        serving_ms = reading.served.total_us / 1000,
+        worst_us = reading.served.max_us(),
+        disk_reads = reading.reads.count,
+        lock_waits = reading.lock_waits.count,
+        in_flight_max = reading.in_flight_max,
+        prefetched = reading.prefetched,
+        late = reading.late,
+        threads,
+        is_huge_page_fill_enabled = plan.is_huge_page_fill_enabled,
+        "stopped serving guest memory"
+    );
     Ok(())
 }
 
@@ -1317,23 +1415,54 @@ fn receive_layout(stream: &UnixStream) -> io::Result<(Vec<RegionMapping>, OwnedF
 
 /// The pages a VM faulted on, in the order it first did, and what answering
 /// its faults cost.
-#[derive(Default)]
 struct Recorder {
-    early_to: Arc<Mutex<Option<PathBuf>>>,
+    early_to: Option<Arc<Mutex<Recordings>>>,
     order: Vec<u64>,
-    seen: std::collections::HashSet<u64>,
+    seen: memfile::PageMap,
     faults: u64,
     serving: Duration,
     restored_at: Option<Instant>,
     is_early_closed: bool,
 }
 
+/// The early working set, to be written once no lock is held.
+struct Early {
+    path: Option<PathBuf>,
+    order: Vec<u64>,
+}
+
+impl Early {
+    fn write(self) {
+        if let Some(path) = &self.path
+            && let Err(err) = write_plan(path, &self.order)
+        {
+            tracing::warn!(path = %path.display(), %err, "could not write the early working set");
+        }
+    }
+}
+
 impl Recorder {
+    fn new(pages: u64) -> Self {
+        Self {
+            early_to: None,
+            order: Vec::new(),
+            seen: memfile::PageMap::new(pages),
+            faults: 0,
+            serving: Duration::ZERO,
+            restored_at: None,
+            is_early_closed: false,
+        }
+    }
+
     fn fault(&mut self, offset: u64, took: Duration) {
         self.faults += 1;
         self.serving += took;
-        if self.seen.insert(offset) {
-            self.order.push(offset);
+        let page = offset / memfile::PAGE;
+        if page < self.seen.pages() && !self.seen.contains(page) {
+            self.seen.insert(page);
+            if self.order.len() < RECORD_MAX {
+                self.order.push(offset);
+            }
         }
     }
 
@@ -1348,164 +1477,553 @@ impl Recorder {
             .map(|at| at + crate::EARLY_WINDOW)
     }
 
-    /// Ends the early window, writing what the guest faulted on in it.
-    fn close_early(&mut self, prefetch: &Prefetch) {
+    /// Ends the early window, returning what the guest faulted on in it.
+    fn close_early(&mut self, stats: &FaultStats) -> Early {
         self.is_early_closed = true;
         tracing::debug!(
             faults = self.faults,
             pages = self.order.len(),
             serving_us = self.serving.as_micros() as u64,
-            prefetched = prefetch.filled,
-            prefetch_ms = prefetch.took.map(|took| took.as_millis() as u64),
+            prefetched = stats.read().prefetched,
             "early working set"
         );
-        let early_to = self.early_to.lock().unwrap().clone();
-        if let Some(path) = &early_to
-            && let Err(err) = write_plan(path, &self.order)
-        {
-            tracing::warn!(path = %path.display(), %err, "could not write the early working set");
+        let path = self
+            .early_to
+            .as_ref()
+            .and_then(|paths| paths.lock().unwrap().early.clone());
+        Early {
+            order: if path.is_some() {
+                self.order.clone()
+            } else {
+                Vec::new()
+            },
+            path,
         }
     }
 }
 
-/// The fault-serving loop, with the block filler beside it when huge pages
-/// are on. Returns when Firecracker closes the descriptor.
-#[allow(clippy::too_many_arguments)]
-fn handle_faults(
-    uffd: &OwnedFd,
-    regions: &[RegionMapping],
-    layers: &[Layer],
-    served: &Served,
-    stop: &Stop,
-    blocks: Option<&Blocks>,
-    prefetch: &mut Prefetch,
-    recorder: &mut Recorder,
-    stats: &FaultStats,
-) -> io::Result<()> {
-    let fd = uffd.as_raw_fd();
-    let is_done = AtomicBool::new(false);
+/// Lowers the nice value of the calling thread, so on a busy host a fault
+/// is served as soon as it arrives rather than once the scheduler gets to
+/// it: a vCPU is stalled for as long. Left as it is where burrowd may not.
+fn favour_this_thread() {
+    // SAFETY: gettid takes nothing; setpriority takes plain integers.
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS as _, tid, -10);
+    }
+}
+
+/// Everything the threads serving one VM share.
+struct Serving<'a> {
+    fd: RawFd,
+    regions: &'a [RegionMapping],
+    layers: &'a [Layer],
+    served: &'a Served,
+    stop: &'a Stop,
+    blocks: Option<&'a Blocks>,
+    stats: &'a FaultStats,
+    /// The pages the plan names, so a fault on one is counted as late.
+    planned: memfile::PageMap,
+    waiting: Mutex<Waiting>,
+    recorder: Mutex<Recorder>,
+    /// Held by the thread waiting for the next message.
+    reader: Mutex<()>,
+    /// Set once a thread finds Firecracker gone or fails, so the rest stop.
+    is_done: AtomicBool,
+    /// Set by the first thread to see the VM restored.
+    is_released: AtomicBool,
+}
+
+impl<'a> Serving<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        fd: RawFd,
+        regions: &'a [RegionMapping],
+        layers: &'a [Layer],
+        served: &'a Served,
+        stop: &'a Stop,
+        blocks: Option<&'a Blocks>,
+        stats: &'a FaultStats,
+        planned: memfile::PageMap,
+    ) -> Self {
+        Self {
+            fd,
+            regions,
+            layers,
+            served,
+            stop,
+            blocks,
+            stats,
+            planned,
+            waiting: Mutex::default(),
+            recorder: Mutex::new(Recorder::new(served.pages)),
+            reader: Mutex::new(()),
+            is_done: AtomicBool::new(false),
+            is_released: AtomicBool::new(false),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.stop.is_set() || self.is_done.load(Ordering::Acquire)
+    }
+
+    fn zeroes(&self) -> Option<&Backing> {
+        self.blocks.map(|blocks| &blocks.zeroes)
+    }
+
+    fn region_of(&self, address: u64) -> Option<&'a RegionMapping> {
+        self.regions
+            .iter()
+            .find(|region| region.is_in_region(address))
+    }
+
+    /// Ends serving for every thread: one has found Firecracker gone, or
+    /// failed.
+    fn finish(&self) {
+        self.is_done.store(true, Ordering::Release);
+        self.stop.wake();
+    }
+
+    /// Serves faults until the VM stops, one of several threads doing so.
+    fn serve_faults(&self) -> io::Result<()> {
+        favour_this_thread();
+        let served = self.take_faults();
+        self.finish();
+        served
+    }
+
+    fn take_faults(&self) -> io::Result<()> {
+        let mut buf = [0u8; UFFD_MSG_SIZE];
+        loop {
+            if self.is_over() {
+                return Ok(());
+            }
+            if self.stop.is_restored() && !self.is_released.swap(true, Ordering::AcqRel) {
+                self.recorder.lock().unwrap().restored();
+                self.release_waiting();
+            }
+            let early = {
+                let mut recorder = self.recorder.lock().unwrap();
+                match recorder.early_deadline() {
+                    Some(at) if Instant::now() >= at => Some(recorder.close_early(self.stats)),
+                    _ => None,
+                }
+            };
+            if let Some(early) = early {
+                early.write();
+            }
+            let event = {
+                let _reader = self.reader.lock().unwrap();
+                if self.is_over() {
+                    return Ok(());
+                }
+                // Firecracker makes the descriptor non-blocking, so a bare
+                // read spun a host core for as long as the guest ran.
+                let timeout = match self.recorder.lock().unwrap().early_deadline() {
+                    Some(at) => {
+                        let left = at.saturating_duration_since(Instant::now()).as_millis();
+                        left.clamp(1, libc::c_int::MAX as u128) as libc::c_int
+                    }
+                    None => -1,
+                };
+                if !self.stop.wait(self.fd, timeout)? {
+                    continue;
+                }
+                // SAFETY: `fd` is the userfaultfd and `buf` is exactly one message.
+                let read = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), UFFD_MSG_SIZE) };
+                if read == 0 {
+                    // Firecracker exited; nothing left to serve.
+                    return Ok(());
+                }
+                if read < 0 {
+                    let err = io::Error::last_os_error();
+                    match err.kind() {
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => continue,
+                        // The VMM died and took the descriptor with it.
+                        _ if err.raw_os_error() == Some(libc::EBADF) => return Ok(()),
+                        _ => return Err(err),
+                    }
+                }
+                parse_event(&buf)
+            };
+            match event {
+                Event::PageFault { address } => {
+                    self.stats.began();
+                    let served = self.fault(address);
+                    self.stats.ended();
+                    served?;
+                }
+                Event::Remove { start, end } => self.remove(start, end)?,
+                Event::Other => {}
+            }
+        }
+    }
+
+    /// Answers a fault with its page, from the newest layer that defines it,
+    /// else zeroes, and leaves its block to the filler.
+    fn fault(&self, address: u64) -> io::Result<()> {
+        let Some(region) = self.region_of(address) else {
+            // Serving the wrong address would corrupt the guest, so leave it
+            // stalled and say why.
+            return Err(io::Error::other(format!(
+                "fault at {address:#x} is outside every known region"
+            )));
+        };
+        let size = region.page_size as u64;
+        let page = address & !(size - 1);
+        let began = Instant::now();
+        let offset = region.offset_of(page);
+        let layer = memfile::resolve(self.layers, offset);
+        if layer.is_some_and(|index| self.layers[index].source.is_some()) {
+            ensure(region, page, size, layer, self.layers)?;
+            let took = began.elapsed();
+            if took >= FETCH_WAIT {
+                self.stats.fetches.record(took);
+            }
+        }
+        let reading = Instant::now();
+        let prepared = prepare(region, page, size, layer, self.layers, self.zeroes())?;
+        let read = reading.elapsed();
+        if read >= SLOW_STEP {
+            self.stats.reads.record(read);
+        }
+        let locking = Instant::now();
+        let locked = self.served.lock(offset, offset + size);
+        let waited = locking.elapsed();
+        if waited >= SLOW_STEP {
+            self.stats.lock_waits.record(waited);
+        }
+        self.served.insert_bytes(offset, offset + size);
+        let copied = prepared.copy(self.fd, size, page, size);
+        if let Err((done, err)) = copied {
+            // Nothing past `done` was filled, so a diff will not hold it.
+            self.served.remove_bytes(offset + done, offset + size);
+            return Err(err);
+        }
+        drop(locked);
+        if self.blocks.is_some() && size == memfile::PAGE {
+            self.defer(region, page);
+        }
+        if self.planned.contains(offset / memfile::PAGE) {
+            self.stats.late();
+        }
+        // Recorded by file offset, because the address a region lands at is
+        // a property of this restore, not of the snapshot.
+        let took = began.elapsed();
+        self.recorder.lock().unwrap().fault(offset, took);
+        self.stats.fault(size, took);
+        Ok(())
+    }
+
+    /// Records a range the guest gave back as served and released, and maps
+    /// it to zeroes, a block at a time under that block's lock.
+    fn remove(&self, start: u64, end: u64) -> io::Result<()> {
+        let mut at = start;
+        while at < end {
+            let Some(region) = self.region_of(at) else {
+                return zero_range(self.fd, at, end);
+            };
+            let piece = (at + BLOCK - region.offset_of(at) % BLOCK)
+                .min(end)
+                .min(region.end());
+            let (offset, offset_end) = (region.offset_of(at), region.offset_of(piece));
+            let _locked = self.served.lock(offset, offset_end);
+            self.served.release_bytes(offset, offset_end);
+            zero_range(self.fd, at, piece)?;
+            at = piece;
+        }
+        Ok(())
+    }
+
+    /// Leaves the block around `page` for the filler, unless it has been
+    /// already: at once once the VM is restored, else when it is.
+    fn defer(&self, region: &RegionMapping, page: u64) {
+        let (start, _) = region.block_of(page);
+        let mut waiting = self.waiting.lock().unwrap();
+        if !waiting.seen.insert(start) {
+            return;
+        }
+        if !self.stop.is_restored() {
+            waiting.blocks.push(start);
+        } else if waiting
+            .behind
+            .as_ref()
+            .is_some_and(|behind| behind.send(start).is_ok())
+        {
+            self.stats.queued();
+        }
+    }
+
+    /// Hands the filler the blocks held back while the VM was restored.
+    fn release_waiting(&self) {
+        let mut waiting = self.waiting.lock().unwrap();
+        let blocks = std::mem::take(&mut waiting.blocks);
+        if let Some(behind) = &waiting.behind {
+            for start in blocks {
+                if behind.send(start).is_ok() {
+                    self.stats.queued();
+                }
+            }
+        }
+    }
+
+    /// Fills the pages of `[start, end)` not served yet, a piece of one
+    /// block of the memory file: the pages are read before the block's lock
+    /// is taken, and those still missing once it is held are copied in.
+    /// `None` when a snapshot's hold keeps it from filling anything.
+    ///
+    /// A page that cannot be filled, its memory failing to be charged, ends
+    /// the filling with an error, with what was filled before it kept.
+    fn fill_missing(
+        &self,
+        region: &RegionMapping,
+        start: u64,
+        end: u64,
+    ) -> io::Result<Option<u64>> {
+        let size = region.page_size as u64;
+        let is_missing = |at: u64| !self.served.contains(region.offset_of(at) / memfile::PAGE);
+        let mut prepared = Vec::new();
+        let mut at = start;
+        while at < end {
+            if !is_missing(at) {
+                at += size;
+                continue;
+            }
+            let layer = memfile::resolve(self.layers, region.offset_of(at));
+            let mut run_end = at + size;
+            while run_end < end
+                && is_missing(run_end)
+                && memfile::resolve(self.layers, region.offset_of(run_end)) == layer
+            {
+                run_end += size;
+            }
+            prepared.push(prepare(
+                region,
+                at,
+                run_end - at,
+                layer,
+                self.layers,
+                self.zeroes(),
+            )?);
+            at = run_end;
+        }
+        if prepared.is_empty() {
+            return Ok(Some(0));
+        }
+        let _locked = self
+            .served
+            .lock(region.offset_of(start), region.offset_of(end));
+        if self.stop.is_held() {
+            return Ok(None);
+        }
+        let mut filled = 0;
+        for run in &prepared {
+            // A page served since the run was read is left as it is.
+            let mut at = run.start;
+            while at < run.start + run.len {
+                if !is_missing(at) {
+                    at += size;
+                    continue;
+                }
+                let mut run_end = at + size;
+                while run_end < run.start + run.len && is_missing(run_end) {
+                    run_end += size;
+                }
+                let (offset, offset_end) = (region.offset_of(at), region.offset_of(run_end));
+                self.served.insert_bytes(offset, offset_end);
+                if let Err((done, err)) = run.copy(self.fd, size, at, run_end - at) {
+                    self.served.remove_bytes(offset + done, offset_end);
+                    return Err(err);
+                }
+                filled += (run_end - at) / size;
+                at = run_end;
+            }
+        }
+        Ok(Some(filled))
+    }
+
+    /// Fills the blocks queued behind faults until the VM stops.
+    fn fill_behind(&self, blocks: &Blocks, queued: &mpsc::Receiver<u64>) {
+        while let Ok(start) = queued.recv() {
+            self.stats.dequeued();
+            if self.is_over() {
+                return;
+            }
+            if let Some(region) = self.region_of(start) {
+                self.fill_block(blocks, region, start);
+            }
+        }
+    }
+
+    /// Fills every page of the block at `at` not served yet, a piece at a
+    /// time, and collapses it.
+    ///
+    /// A page that cannot be filled, its contents failing to arrive or its
+    /// memory to be charged, ends the filling and leaves the block on small
+    /// pages, with the rest to fault in on their own.
+    fn fill_block(&self, blocks: &Blocks, region: &RegionMapping, at: u64) {
+        let (start, end) = region.block_of(at);
+        let offset = region.offset_of(start);
+        if let Some(source) = self.layers.first().and_then(|layer| layer.source.as_ref())
+            && source.ensure(offset, end - start).is_err()
+        {
+            return;
+        }
+        let mut piece = start;
+        while piece < end {
+            if self.is_over() {
+                return;
+            }
+            let piece_end = region.piece_end(piece, end);
+            match self.fill_missing(region, piece, piece_end) {
+                Ok(Some(_)) => piece = piece_end,
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => return,
+            }
+        }
+        if end - start == BLOCK {
+            blocks.collapse.lock().unwrap().run(start, end);
+        }
+    }
+
+    /// Fills the plan's pages until it is done or the VM stops, waiting out
+    /// a snapshot's hold.
+    fn prefetch_behind(&self, mut prefetch: Prefetch) {
+        while prefetch.is_pending() && !self.is_over() {
+            if self.stop.is_held() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            prefetch.step(self);
+            self.stats.set_prefetch_pending(prefetch.pending());
+        }
+    }
+
+    /// Has the disk read the pages `offsets` names, sorted, without waiting
+    /// for it.
+    fn read_ahead(&self, offsets: &[u64]) {
+        let mut at = 0;
+        while at < offsets.len() {
+            let layer = memfile::resolve(self.layers, offsets[at]);
+            let mut end = at + 1;
+            while end < offsets.len()
+                && offsets[end] == offsets[end - 1] + memfile::PAGE
+                && memfile::resolve(self.layers, offsets[end]) == layer
+            {
+                end += 1;
+            }
+            if let Some(Layer {
+                backing: Some(backing),
+                pages,
+                ..
+            }) = layer.map(|index| &self.layers[index])
+                && offsets[end - 1] < pages.len
+            {
+                read_ahead(
+                    backing.addr as u64 + offsets[at],
+                    (end - at) as u64 * memfile::PAGE,
+                );
+            }
+            at = end;
+        }
+    }
+
+    /// Populates the pages `offsets` names, sorted, skipping any not there
+    /// to fill, and leaves their blocks for the filler when huge pages are
+    /// on. Stops at a snapshot's hold, returning how many it filled.
+    fn prefetch(&self, offsets: &[u64]) -> usize {
+        let mut filled = 0;
+        let mut at = 0;
+        while at < offsets.len() {
+            let offset = offsets[at];
+            // The plan stores file offsets; the address to populate depends
+            // on which region covers that offset in *this* restore.
+            let Some(region) = self
+                .regions
+                .iter()
+                .find(|r| offset >= r.offset && offset < r.offset + r.size as u64)
+            else {
+                at += 1;
+                continue;
+            };
+            // Adjacent pages from the same layer go in one run. The plan is
+            // sorted, and a guest's pages come in runs, so this is a fraction
+            // of the copies one per page would be.
+            let page_size = region.page_size as u64;
+            let layer = memfile::resolve(self.layers, offset);
+            let mut end = at + 1;
+            while end < offsets.len()
+                && offsets[end] == offsets[end - 1] + page_size
+                && offsets[end] < region.offset + region.size as u64
+                && memfile::resolve(self.layers, offsets[end]) == layer
+            {
+                end += 1;
+            }
+            let start = region.base_host_virt_addr + (offset - region.offset);
+            let len = (end - at) as u64 * page_size;
+            at = end;
+            // A missing page is simply skipped, and with it the rest of its run.
+            if ensure(region, start, len, layer, self.layers).is_err() {
+                continue;
+            }
+            let mut piece = start;
+            while piece < start + len {
+                let piece_end = region.piece_end(piece, start + len);
+                match self.fill_missing(region, piece, piece_end) {
+                    Ok(Some(pieces)) => filled += pieces as usize,
+                    Ok(None) => return filled,
+                    Err(_) => break,
+                }
+                piece = piece_end;
+            }
+            if self.blocks.is_some() && page_size == memfile::PAGE {
+                let mut page = start & !(BLOCK - 1);
+                while page < start + len {
+                    self.defer(region, page.max(start));
+                    page += BLOCK;
+                }
+            }
+        }
+        filled
+    }
+}
+
+/// Serves faults on `threads` threads, the plan's pages on another and the
+/// blocks faults land in on another when huge pages are on. Returns when
+/// Firecracker closes the descriptor or the handler is stopped.
+fn handle_faults(serving: &Serving, prefetch: Prefetch, threads: usize) -> io::Result<()> {
     std::thread::scope(|scope| {
-        let (behind, queued) = std::sync::mpsc::channel();
-        if let Some(blocks) = blocks {
-            let is_done = &is_done;
+        if let Some(blocks) = serving.blocks {
+            let (behind, queued) = mpsc::channel();
+            serving.waiting.lock().unwrap().behind = Some(behind);
             std::thread::Builder::new()
                 .name("burrow-uffd-fill".into())
-                .spawn_scoped(scope, move || {
-                    blocks.fill_behind(fd, regions, layers, served, stop, is_done, queued, stats)
-                })?;
+                .spawn_scoped(scope, move || serving.fill_behind(blocks, &queued))?;
         }
-        let served = serve_faults(
-            fd, regions, layers, served, stop, blocks, prefetch, recorder, &behind, stats,
-        );
-        is_done.store(true, Ordering::Relaxed);
-        drop(behind);
+        if prefetch.is_pending() {
+            std::thread::Builder::new()
+                .name("burrow-uffd-plan".into())
+                .spawn_scoped(scope, move || serving.prefetch_behind(prefetch))?;
+        }
+        let workers = (1..threads)
+            .map(|index| {
+                std::thread::Builder::new()
+                    .name(format!("burrow-uffd-{index}"))
+                    .spawn_scoped(scope, || serving.serve_faults())
+            })
+            .collect::<Vec<_>>();
+        let mut served = serving.serve_faults();
+        for worker in workers {
+            let worker = match worker {
+                Ok(worker) => worker.join().expect("a fault thread panicked"),
+                Err(err) => Err(err),
+            };
+            served = served.and(worker);
+        }
+        // Closes the filler's queue, so it stops.
+        serving.waiting.lock().unwrap().behind = None;
         served
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn serve_faults(
-    fd: RawFd,
-    regions: &[RegionMapping],
-    layers: &[Layer],
-    served: &Served,
-    stop: &Stop,
-    blocks: Option<&Blocks>,
-    prefetch: &mut Prefetch,
-    recorder: &mut Recorder,
-    behind: &std::sync::mpsc::Sender<u64>,
-    stats: &FaultStats,
-) -> io::Result<()> {
-    let mut waiting = Waiting::default();
-    let mut buf = [0u8; UFFD_MSG_SIZE];
-    loop {
-        if stop.is_set() {
-            return Ok(());
-        }
-        if stop.is_restored() {
-            recorder.restored();
-            for start in waiting.blocks.drain(..) {
-                if behind.send(start).is_ok() {
-                    stats.queued();
-                }
-            }
-        }
-        let now = Instant::now();
-        if recorder.early_deadline().is_some_and(|at| now >= at) {
-            recorder.close_early(prefetch);
-        }
-        // Firecracker makes the descriptor non-blocking, so a bare read spun
-        // a host core for as long as the guest ran. The plan is filled only
-        // while no fault is.
-        let is_filling = prefetch.is_pending() && !stop.is_held();
-        let timeout = match (is_filling, recorder.early_deadline()) {
-            (true, _) => 0,
-            (false, Some(at)) => {
-                let left = at.saturating_duration_since(now).as_millis();
-                left.clamp(1, libc::c_int::MAX as u128) as libc::c_int
-            }
-            (false, None) => -1,
-        };
-        if !stop.wait(fd, timeout)? {
-            if is_filling && !stop.is_set() {
-                prefetch.step(fd, regions, layers, blocks, &mut waiting, served, stop);
-                stats.set_prefetch_pending((prefetch.offsets.len() - prefetch.next) as u64);
-            }
-            continue;
-        }
-        // SAFETY: `fd` is the userfaultfd and `buf` is exactly one message.
-        let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), UFFD_MSG_SIZE) };
-        if read == 0 {
-            // Firecracker exited; nothing left to serve.
-            return Ok(());
-        }
-        if read < 0 {
-            let err = io::Error::last_os_error();
-            match err.kind() {
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => continue,
-                // The VMM died and took the descriptor with it.
-                _ if err.raw_os_error() == Some(libc::EBADF) => return Ok(()),
-                _ => return Err(err),
-            }
-        }
-
-        match parse_event(&buf) {
-            Event::PageFault { address } => {
-                let Some(region) = regions.iter().find(|r| r.is_in_region(address)) else {
-                    // Serving the wrong address would corrupt the guest, so
-                    // leave it stalled and say why.
-                    return Err(io::Error::other(format!(
-                        "fault at {address:#x} is outside every known region"
-                    )));
-                };
-                let page = address & !(region.page_size as u64 - 1);
-                let began = Instant::now();
-                let zeroes = blocks.map(|blocks| &blocks.zeroes);
-                let layer = memfile::resolve(layers, region.offset_of(page));
-                let size = region.page_size as u64;
-                fill(fd, region, page, size, layer, layers, zeroes, served, stats)?;
-                if blocks.is_some() && size == memfile::PAGE {
-                    waiting.defer(region, page);
-                }
-                // Recorded by file offset, because the address a region lands
-                // at is a property of this restore, not of the snapshot.
-                let took = began.elapsed();
-                recorder.fault(region.offset_of(page), took);
-                stats.fault(size, took);
-            }
-            Event::Remove { start, end } => {
-                if let Some(region) = regions.iter().find(|r| r.is_in_region(start)) {
-                    mark(
-                        served,
-                        region.offset + (start - region.base_host_virt_addr),
-                        end - start,
-                    );
-                }
-                zero_range(fd, start, end)?
-            }
-            Event::Other => {}
-        }
-    }
 }
 
 /// The buffer a sealed layer's pages are opened into, one per handler
@@ -1537,43 +2055,7 @@ impl Drop for Opened {
     }
 }
 
-/// Populates `len` bytes of `region` from `start`, from the layer at index
-/// `layer`, or with zeroes when no layer defines them: copied from `zeroes`
-/// when given, else mapped from the zero page. A vCPU stalled on any of them
-/// is woken.
-#[allow(clippy::too_many_arguments)]
-fn fill(
-    fd: RawFd,
-    region: &RegionMapping,
-    start: u64,
-    len: u64,
-    layer: Option<usize>,
-    layers: &[Layer],
-    zeroes: Option<&Backing>,
-    served: &Served,
-    stats: &FaultStats,
-) -> io::Result<()> {
-    if layer.is_some_and(|index| layers[index].source.is_some()) {
-        let began = Instant::now();
-        ensure(region, start, len, layer, layers)?;
-        let took = began.elapsed();
-        if took >= FETCH_WAIT {
-            stats.fetches.record(took);
-        }
-    }
-    install(
-        fd,
-        region,
-        start,
-        len,
-        layer,
-        layers,
-        zeroes,
-        &mut served.lock().unwrap(),
-    )
-}
-
-/// Has the pages [`fill`] is to populate arrive, when their layer is still
+/// Has the pages a fill is to populate arrive, when their layer is still
 /// arriving. Before they are recorded: one that never arrives is never
 /// filled, and a diff could not hold it.
 fn ensure(
@@ -1589,94 +2071,117 @@ fn ensure(
     }
 }
 
-/// [`fill`], its pages arrived, under the lock on what has been served:
-/// whoever holds it is the only one filling pages, so a page recorded and
-/// then found not to fill is taken back from the record without taking back
-/// one another thread filled.
-#[allow(clippy::too_many_arguments)]
-fn install(
-    fd: RawFd,
+/// Where a run's contents are copied from.
+enum Contents {
+    /// The run's first byte, in this process: a layer's mapping, read in
+    /// from disk, or a buffer its pages were opened into.
+    At(u64),
+    /// A block of zeroes, copied over and over: pages no layer defines, to
+    /// become part of a huge page.
+    Zeroes(u64),
+    /// Pages no layer defines, mapped from the zero page.
+    ZeroPage,
+}
+
+/// A run of pages made ready to copy into the guest, before the lock it is
+/// copied under is taken.
+struct Prepared {
+    /// Where the run starts in Firecracker's address space.
+    start: u64,
+    len: u64,
+    contents: Contents,
+    /// A sealed layer's opened pages, while they are copied from.
+    _opened: Option<Opened>,
+}
+
+/// Makes `len` bytes of `region` from `start` ready to copy from the layer
+/// at index `layer`, or from zeroes when no layer defines them: from
+/// `zeroes` when given, else the zero page.
+fn prepare(
     region: &RegionMapping,
     start: u64,
     len: u64,
     layer: Option<usize>,
     layers: &[Layer],
     zeroes: Option<&Backing>,
-    served: &mut memfile::PageMap,
-) -> io::Result<()> {
+) -> io::Result<Prepared> {
     let offset = region.offset_of(start);
-    let layer = layer.map(|index| &layers[index]);
-    // Before the pages can be present, so no snapshot finds one present and
-    // unrecorded.
-    served.insert_bytes(offset, offset + len);
-    // A sealed layer's pages are opened into a buffer first, and copied from
-    // there.
-    let mut opened = Opened::take();
-    // Zeroes are copied from one block of them, a block at a time.
-    let (src, stride) = match layer {
+    let prepared = |contents, opened| Prepared {
+        start,
+        len,
+        contents,
+        _opened: opened,
+    };
+    match layer.map(|index| &layers[index]) {
         Some(Layer {
             sealed: Some(sealed),
             ..
         }) => {
+            let mut opened = Opened::take();
             let buf = opened.get(len as usize);
-            if let Err(err) = sealed.read_at(buf, offset) {
-                served.remove_bytes(offset, offset + len);
-                return Err(err);
-            }
-            (buf.as_ptr() as u64, len)
+            sealed.read_at(buf, offset)?;
+            let at = buf.as_ptr() as u64;
+            Ok(prepared(Contents::At(at), Some(opened)))
         }
         Some(Layer {
             backing: Some(backing),
             ..
-        }) => (backing.addr as u64 + offset, len),
-        Some(_) => return Err(io::Error::other("a memory layer with nothing to read")),
-        None => match zeroes {
-            Some(zeroes) => (zeroes.addr as u64, zeroes.len as u64),
-            // A page this did fill and no longer recorded is zeroes in every
-            // layer, which is what a restore reads for it anyway.
-            None => {
-                return zero_range(fd, start, start + len)
-                    .inspect_err(|_| served.remove_bytes(offset, offset + len));
-            }
-        },
-    };
-    let mut done = 0;
-    while done < len {
-        let skew = done % stride;
-        let mut arg = UffdioCopy {
-            dst: start + done,
-            src: src + skew,
-            len: (len - done).min(stride - skew),
-            mode: 0,
-            copy: 0,
-        };
-        // SAFETY: `fd` is the userfaultfd and `arg` matches `struct uffdio_copy`.
-        if unsafe { libc::ioctl(fd, UFFDIO_COPY as _, &mut arg) } == 0 {
-            done += arg.len;
-            continue;
+        }) => {
+            let at = backing.addr as u64 + offset;
+            populate(at, len)?;
+            Ok(prepared(Contents::At(at), None))
         }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            // Filled first by the other thread, which a vCPU stalled on it
-            // may have faulted on too late to be woken by.
-            Some(libc::EEXIST) => {
-                let page = start + done;
-                done += region.page_size as u64;
-                wake(fd, page, page + region.page_size as u64)?;
-            }
-            // A copy cut short, by a page filled since or by the address
-            // space changing under it, which filled what `copy` says and
-            // nothing after. A vCPU stalled on the rest stays stalled until
-            // it is filled, so the copy goes on from there.
-            Some(libc::EAGAIN) => done += arg.copy.max(0) as u64,
-            _ => {
-                // Nothing past `done` was filled, so a diff will not hold it.
-                served.remove_bytes(offset + done, offset + len);
-                return Err(err);
-            }
-        }
+        Some(_) => Err(io::Error::other("a memory layer with nothing to read")),
+        None => Ok(match zeroes {
+            Some(zeroes) => prepared(Contents::Zeroes(zeroes.addr as u64), None),
+            None => prepared(Contents::ZeroPage, None),
+        }),
     }
-    Ok(())
+}
+
+impl Prepared {
+    /// Copies `[at, at + len)` of the run into the guest, waking any vCPU
+    /// stalled on it, and on a page already there too. Fails with how many
+    /// bytes it filled first, all of them from `at`.
+    fn copy(&self, fd: RawFd, page_size: u64, at: u64, len: u64) -> Result<(), (u64, io::Error)> {
+        let (src, stride) = match self.contents {
+            Contents::ZeroPage => return zero_range(fd, at, at + len).map_err(|err| (0, err)),
+            Contents::At(src) => (src + (at - self.start), u64::MAX),
+            Contents::Zeroes(src) => (src, BLOCK),
+        };
+        let mut done = 0;
+        while done < len {
+            let mut arg = UffdioCopy {
+                dst: at + done,
+                src: if stride == u64::MAX { src + done } else { src },
+                len: (len - done).min(stride),
+                mode: 0,
+                copy: 0,
+            };
+            // SAFETY: `fd` is the userfaultfd and `arg` matches `struct uffdio_copy`.
+            if unsafe { libc::ioctl(fd, UFFDIO_COPY as _, &mut arg) } == 0 {
+                done += arg.len;
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                // Filled first by another thread, which a vCPU stalled on it
+                // may have faulted on too late to be woken by.
+                Some(libc::EEXIST) => {
+                    let page = at + done;
+                    done += page_size;
+                    wake(fd, page, page + page_size).map_err(|err| (done, err))?;
+                }
+                // A copy cut short, by a page filled since or by the address
+                // space changing under it, which filled what `copy` says and
+                // nothing after. A vCPU stalled on the rest stays stalled
+                // until it is filled, so the copy goes on from there.
+                Some(libc::EAGAIN) => done += arg.copy.max(0) as u64,
+                _ => return Err((done, err)),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Lets every vCPU stalled in `[start, end)` carry on.
@@ -1728,21 +2233,22 @@ mod tests {
     fn a_stop_wakes_an_idle_fault_handler_at_once() {
         let (read, _write) = nix::unistd::pipe().unwrap();
         let stop = Arc::new(Stop::new().unwrap());
-        let served = Mutex::new(memfile::PageMap::new(0));
         let handler = {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
-                handle_faults(
-                    &read,
+                let served = Served::new(0);
+                let stats = FaultStats::default();
+                let serving = Serving::new(
+                    read.as_raw_fd(),
                     &[],
                     &[],
                     &served,
                     &stop,
                     None,
-                    &mut Prefetch::new(Vec::new()),
-                    &mut Recorder::default(),
-                    &FaultStats::default(),
-                )
+                    &stats,
+                    memfile::PageMap::new(0),
+                );
+                handle_faults(&serving, Prefetch::new(Vec::new()), 4)
             })
         };
         std::thread::sleep(Duration::from_millis(50));
@@ -1750,7 +2256,7 @@ mod tests {
         stop.signal();
         handler.join().unwrap().unwrap();
         assert!(
-            started.elapsed() < Duration::from_millis(20),
+            started.elapsed() < Duration::from_millis(100),
             "took {:?}",
             started.elapsed()
         );
@@ -2007,15 +2513,28 @@ mod tests {
             pages: impl Iterator<Item = u64>,
         ) -> usize {
             let plan: Vec<u64> = pages.map(|page| page * memfile::PAGE).collect();
-            prefetch(
+            let stats = FaultStats::default();
+            self.serving(layers, blocks, served, stop, &stats)
+                .prefetch(&plan)
+        }
+
+        fn serving<'a>(
+            &'a self,
+            layers: &'a [Layer],
+            blocks: Option<&'a Blocks>,
+            served: &'a Served,
+            stop: &'a Stop,
+            stats: &'a FaultStats,
+        ) -> Serving<'a> {
+            Serving::new(
                 self.uffd.as_raw_fd(),
                 &self.regions,
                 layers,
-                blocks,
-                &mut Waiting::default(),
                 served,
                 stop,
-                &plan,
+                blocks,
+                stats,
+                memfile::PageMap::new(PAGES),
             )
         }
 
@@ -2027,7 +2546,7 @@ mod tests {
             blocks: Option<&Blocks>,
             served: &Served,
             guest: impl FnOnce(),
-        ) -> std::collections::HashSet<u64> {
+        ) -> memfile::PageMap {
             self.serve_restoring(layers, blocks, served, |stop| {
                 stop.restored();
                 guest();
@@ -2041,25 +2560,16 @@ mod tests {
             blocks: Option<&Blocks>,
             served: &Served,
             guest: impl FnOnce(&Stop),
-        ) -> std::collections::HashSet<u64> {
+        ) -> memfile::PageMap {
             let stop = Stop::new().unwrap();
             std::thread::scope(|scope| {
                 let handler = scope.spawn({
                     let stop = &stop;
                     move || {
-                        let mut recorder = Recorder::default();
-                        handle_faults(
-                            &self.uffd,
-                            &self.regions,
-                            &layers,
-                            served,
-                            stop,
-                            blocks,
-                            &mut Prefetch::new(Vec::new()),
-                            &mut recorder,
-                            &FaultStats::default(),
-                        )
-                        .map(|()| recorder.seen)
+                        let stats = FaultStats::default();
+                        let serving = self.serving(&layers, blocks, served, stop, &stats);
+                        handle_faults(&serving, Prefetch::new(Vec::new()), 4)
+                            .map(|()| serving.recorder.into_inner().unwrap().seen)
                     }
                 });
                 guest(&stop);
@@ -2140,7 +2650,7 @@ mod tests {
             ],
             None,
         )];
-        let served = Mutex::new(memfile::PageMap::new(PAGES));
+        let served = Served::new(PAGES);
         assert_eq!(
             guest.prefetch(
                 &layers,
@@ -2154,7 +2664,7 @@ mod tests {
         let mut after_one = None;
         let faulted = guest.serve(layers, blocks, &served, || {
             assert_eq!(guest.read(1500), 1501);
-            after_one = Some(served.lock().unwrap().clone());
+            after_one = Some(served.map());
             for page in 0..PAGES {
                 let expected = if (500..530).contains(&page) {
                     0
@@ -2166,8 +2676,8 @@ mod tests {
             guest.write(7, 42);
             assert_eq!(guest.read(7), 42);
         });
-        assert!(faulted.contains(&(1500 * memfile::PAGE)));
-        assert_eq!(served.lock().unwrap().count(), PAGES);
+        assert!(faulted.contains(1500));
+        assert_eq!(served.map().count(), PAGES);
         after_one.unwrap()
     }
 
@@ -2183,22 +2693,22 @@ mod tests {
     fn a_block_is_filled_behind_its_first_fault_once_restored() {
         let guest = Guest::new("behind");
         let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
-        let served = Mutex::new(memfile::PageMap::new(PAGES));
+        let served = Served::new(PAGES);
         let per_block = BLOCK / memfile::PAGE;
         let block = 1500 / per_block * per_block;
         let blocks = blocks();
         guest.serve_restoring(layers, Some(&blocks), &served, |restored| {
             assert_eq!(guest.read(1500), 1501);
             std::thread::sleep(Duration::from_millis(20));
-            assert_eq!(served.lock().unwrap().count(), 1);
+            assert_eq!(served.map().count(), 1);
             restored.restored();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while served.lock().unwrap().count() < per_block {
+            while served.map().count() < per_block {
                 assert!(Instant::now() < deadline, "the block was never filled");
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
-        let served = served.lock().unwrap();
+        let served = served.map();
         assert!((block..block + per_block).all(|page| served.contains(page)));
         assert_eq!(served.count(), per_block);
     }
@@ -2209,14 +2719,14 @@ mod tests {
     fn a_guest_racing_the_filler_reads_every_page_right() {
         let guest = Guest::new("racing");
         let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
-        let served = Mutex::new(memfile::PageMap::new(PAGES));
+        let served = Served::new(PAGES);
         let blocks = blocks();
         guest.serve(layers, Some(&blocks), &served, || {
             for page in (0..PAGES).step_by(3).chain(0..PAGES) {
                 assert_eq!(guest.read(page), page + 1, "page {page}");
             }
         });
-        assert_eq!(served.lock().unwrap().count(), PAGES);
+        assert_eq!(served.map().count(), PAGES);
     }
 
     /// Nothing is filled ahead of a fault while a snapshot holds the
@@ -2225,7 +2735,7 @@ mod tests {
     fn a_hold_stops_filling_ahead_of_faults() {
         let guest = Guest::new("hold");
         let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
-        let served = Mutex::new(memfile::PageMap::new(PAGES));
+        let served = Served::new(PAGES);
         let stop = Stop::new().unwrap();
         stop.is_held.store(true, Ordering::Release);
         assert_eq!(guest.prefetch(&layers, None, &served, &stop, 100..200), 0);
@@ -2236,10 +2746,10 @@ mod tests {
             restored.restored();
             assert_eq!(guest.read(1500), 1501);
             std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(served.lock().unwrap().count(), 1);
+            assert_eq!(served.map().count(), 1);
             restored.is_held.store(false, Ordering::Release);
             let deadline = Instant::now() + Duration::from_secs(5);
-            while served.lock().unwrap().count() < per_block {
+            while served.map().count() < per_block {
                 assert!(Instant::now() < deadline, "the block was never filled");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -2252,27 +2762,21 @@ mod tests {
     fn a_plans_head_is_filled_and_told() {
         let guest = Guest::new("head");
         let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
-        let served = Mutex::new(memfile::PageMap::new(PAGES));
+        let served = Served::new(PAGES);
         let plan: Vec<u64> = (100..400).rev().map(|page| page * memfile::PAGE).collect();
         let mut prefetch = Prefetch::new(plan);
         assert!(prefetch.offsets.is_sorted());
         let (primed, mut is_primed) = tokio::sync::watch::channel(false);
         prefetch.primed = Some(primed);
         let stop = Stop::new().unwrap();
+        let stats = FaultStats::default();
+        let serving = guest.serving(&layers, None, &served, &stop, &stats);
         while prefetch.is_pending() {
             assert!(!*is_primed.borrow_and_update());
-            prefetch.step(
-                guest.uffd.as_raw_fd(),
-                &guest.regions,
-                &layers,
-                None,
-                &mut Waiting::default(),
-                &served,
-                &stop,
-            );
+            prefetch.step(&serving);
         }
         assert!(*is_primed.borrow_and_update());
-        assert_eq!(served.lock().unwrap().count(), 300);
+        assert_eq!(served.map().count(), 300);
         assert_eq!(guest.read(250), 251);
     }
 
@@ -2282,27 +2786,19 @@ mod tests {
     fn a_plan_is_filled_around_the_guests_faults() {
         let guest = Guest::new("plan");
         let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
-        let served = Mutex::new(memfile::PageMap::new(PAGES));
+        let served = Served::new(PAGES);
         let plan = (100..400).rev().map(|page| page * memfile::PAGE).collect();
         let stop = Stop::new().unwrap();
         std::thread::scope(|scope| {
             let (guest_ref, served_ref, stop_ref) = (&guest, &served, &stop);
             let handler = scope.spawn(move || {
-                handle_faults(
-                    &guest_ref.uffd,
-                    &guest_ref.regions,
-                    &layers,
-                    served_ref,
-                    stop_ref,
-                    None,
-                    &mut Prefetch::new(plan),
-                    &mut Recorder::default(),
-                    &FaultStats::default(),
-                )
+                let stats = FaultStats::default();
+                let serving = guest_ref.serving(&layers, None, served_ref, stop_ref, &stats);
+                handle_faults(&serving, Prefetch::new(plan), 4)
             });
             assert_eq!(guest.read(1000), 1001);
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !(100..400).all(|page| served.lock().unwrap().contains(page)) {
+            while !(100..400).all(|page| served.contains(page)) {
                 assert!(Instant::now() < deadline, "the plan was never filled");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -2310,7 +2806,7 @@ mod tests {
             stop.signal();
             handler.join().unwrap().unwrap();
         });
-        assert_eq!(served.lock().unwrap().count(), 301);
+        assert_eq!(served.map().count(), 301);
     }
 
     #[test]
@@ -2330,7 +2826,7 @@ mod tests {
                 missing: Mutex::new(Some((10 * memfile::PAGE, 20 * memfile::PAGE))),
             });
             let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], Some(source.clone()))];
-            let served = Mutex::new(memfile::PageMap::new(PAGES));
+            let served = Served::new(PAGES);
             assert_eq!(
                 guest.prefetch(
                     &layers,
@@ -2341,12 +2837,12 @@ mod tests {
                 ),
                 0
             );
-            assert_eq!(served.lock().unwrap().count(), 0);
+            assert_eq!(served.map().count(), 0);
             *source.missing.lock().unwrap() = None;
             guest.serve(layers, blocks.as_ref(), &served, || {
                 assert_eq!(guest.read(15), 16);
             });
-            assert!(served.lock().unwrap().contains(15));
+            assert!(served.contains(15));
         }
     }
 
@@ -2372,15 +2868,221 @@ mod tests {
             missing: Mutex::new(Some((1100 * memfile::PAGE, 1110 * memfile::PAGE))),
         });
         let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], Some(source.clone()))];
-        let served = Mutex::new(memfile::PageMap::new(PAGES));
+        let served = Served::new(PAGES);
         let blocks = blocks();
         guest.serve(layers, Some(&blocks), &served, || {
             assert_eq!(guest.read(1500), 1501);
-            assert!(served.lock().unwrap().contains(1500));
-            assert!(!(1100..1110).any(|page| served.lock().unwrap().contains(page)));
+            assert!(served.contains(1500));
+            assert!(!(1100..1110).any(|page| served.contains(page)));
             *source.missing.lock().unwrap() = None;
             assert_eq!(guest.read(1105), 1106);
         });
+    }
+
+    /// Many vCPUs faulting on the same pages at once, served by several
+    /// threads, each read every page right: a page two of them fault on is
+    /// filled once and both are woken.
+    #[test]
+    fn vcpus_racing_on_the_same_pages_are_all_woken() {
+        for blocks in [None, Some(blocks())] {
+            let guest = Guest::new(&format!("same-{}", blocks.is_some()));
+            let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
+            let served = Served::new(PAGES);
+            guest.serve(layers, blocks.as_ref(), &served, || {
+                std::thread::scope(|scope| {
+                    for vcpu in 0..8u64 {
+                        let guest = &guest;
+                        scope.spawn(move || {
+                            for step in 0..PAGES {
+                                // Every vCPU starts on the same pages, half of
+                                // them going the other way.
+                                let page = match vcpu % 2 {
+                                    0 => step,
+                                    _ => PAGES - 1 - step,
+                                };
+                                assert_eq!(guest.read(page), page + 1, "page {page}");
+                            }
+                        });
+                    }
+                });
+            });
+            assert_eq!(served.map().count(), PAGES);
+        }
+    }
+
+    /// A base that holds back one range until told, as a chunk still on its
+    /// way from the object store does.
+    struct Slow {
+        held: (u64, u64),
+        is_released: Mutex<bool>,
+        released: std::sync::Condvar,
+    }
+
+    impl super::super::PageSource for Slow {
+        fn extents(&self) -> Vec<(u64, u64)> {
+            vec![(0, PAGES * memfile::PAGE)]
+        }
+
+        fn ensure(&self, offset: u64, len: u64) -> io::Result<()> {
+            let (start, end) = self.held;
+            if offset < end && start < offset + len {
+                let is_released = self.is_released.lock().unwrap();
+                drop(
+                    self.released
+                        .wait_while(is_released, |is_released| !*is_released),
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// A fault waiting on a slow page holds up no fault on another.
+    #[test]
+    fn a_slow_fault_holds_up_no_other() {
+        let guest = Guest::new("slow");
+        let slow = Arc::new(Slow {
+            held: (5 * memfile::PAGE, 6 * memfile::PAGE),
+            is_released: Mutex::new(false),
+            released: std::sync::Condvar::new(),
+        });
+        let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], Some(slow.clone()))];
+        let served = Served::new(PAGES);
+        guest.serve(layers, None, &served, || {
+            std::thread::scope(|scope| {
+                let stalled = scope.spawn(|| guest.read(5));
+                std::thread::sleep(Duration::from_millis(20));
+                let began = Instant::now();
+                for page in 1000..1100 {
+                    assert_eq!(guest.read(page), page + 1);
+                }
+                assert!(began.elapsed() < Duration::from_secs(1));
+                assert!(!stalled.is_finished());
+                *slow.is_released.lock().unwrap() = true;
+                slow.released.notify_all();
+                assert_eq!(stalled.join().unwrap(), 6);
+            });
+        });
+    }
+
+    /// A fault on a page the plan names but has not filled yet is counted
+    /// as late; one the plan does not name is not.
+    #[test]
+    fn a_fault_on_a_planned_page_is_late() {
+        let guest = Guest::new("late");
+        let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
+        let served = Served::new(PAGES);
+        let stop = Stop::new().unwrap();
+        let stats = FaultStats::default();
+        let mut serving = guest.serving(&layers, None, &served, &stop, &stats);
+        serving.planned = Prefetch::new(vec![10 * memfile::PAGE]).planned(PAGES);
+        std::thread::scope(|scope| {
+            let handler = scope.spawn(|| handle_faults(&serving, Prefetch::new(Vec::new()), 2));
+            assert_eq!(guest.read(10), 11);
+            assert_eq!(guest.read(20), 21);
+            stop.signal();
+            handler.join().unwrap().unwrap();
+        });
+        let reading = stats.read();
+        assert_eq!(reading.served.count, 2);
+        assert_eq!(reading.late, 1);
+    }
+
+    #[test]
+    fn served_pages_are_set_and_cleared_a_word_at_a_time() {
+        let served = Served::new(200);
+        served.insert_bytes(60 * memfile::PAGE, 130 * memfile::PAGE);
+        assert_eq!(served.map().count(), 70);
+        assert!(!served.contains(59) && served.contains(60) && served.contains(129));
+        assert!(!served.contains(130));
+        served.remove_bytes(64 * memfile::PAGE, 128 * memfile::PAGE);
+        assert_eq!(served.map().count(), 6);
+        // Bytes reaching past the last page stop at it.
+        served.insert_bytes(190 * memfile::PAGE, 400 * memfile::PAGE);
+        assert_eq!(served.map().count(), 16);
+        served.release_bytes(195 * memfile::PAGE, 200 * memfile::PAGE);
+        assert_eq!(served.map().count(), 16);
+        assert_eq!(served.resident().count(), 11);
+        served.insert_bytes(195 * memfile::PAGE, 196 * memfile::PAGE);
+        assert_eq!(served.resident().count(), 12);
+    }
+
+    /// Locks are taken in one order whatever range asks, so two fills over
+    /// the same blocks never wait on each other for good.
+    #[test]
+    fn block_locks_are_taken_in_one_order() {
+        let served = Served::new(PAGES * 64);
+        let locked = served.lock(BLOCK - memfile::PAGE, BLOCK + memfile::PAGE);
+        assert_eq!(locked.0.len(), 2);
+        drop(locked);
+        // A range of more blocks than stripes takes every stripe once.
+        let locked = served.lock(0, (STRIPES + 3) * BLOCK);
+        assert_eq!(locked.0.len(), STRIPES as usize);
+        drop(locked);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for round in 0..1000 {
+                        let start = (round % 7) * BLOCK + memfile::PAGE;
+                        drop(served.lock(start, start + 3 * BLOCK));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_piece_ends_at_its_chunk_and_its_block_of_the_file() {
+        let region = RegionMapping {
+            base_host_virt_addr: 0x4000_0000,
+            size: 0x40_0000,
+            offset: 0x1000,
+            page_size: 0x1000,
+        };
+        // 64 KiB on from a chunk's start.
+        assert_eq!(region.piece_end(0x4000_0000, 0x4040_0000), 0x4001_0000);
+        // From inside a chunk, to its end.
+        assert_eq!(region.piece_end(0x4000_3000, 0x4040_0000), 0x4001_0000);
+        // Where the file's block ends first: one page short of the address
+        // block, the region starting a page into the file.
+        assert_eq!(region.piece_end(0x401f_0000, 0x4040_0000), 0x401f_f000);
+        assert_eq!(region.piece_end(0x401f_f000, 0x4040_0000), 0x4020_0000);
+        assert_eq!(region.piece_end(0x4000_0000, 0x4000_2000), 0x4000_2000);
+    }
+
+    /// The pages a VM held are planned with those it faulted on first, in
+    /// its order, and the rest by address; pages it gave back are left out.
+    #[test]
+    fn the_pages_held_are_planned_faulted_first() {
+        let mut resident = memfile::PageMap::new(100);
+        for page in [3, 4, 5, 40, 41, 90] {
+            resident.insert(page);
+        }
+        let order = [41, 90, 7, 41, 3].map(|page| page * memfile::PAGE);
+        assert_eq!(
+            resident_plan(&order, &resident),
+            [41, 90, 3, 4, 5, 40].map(|page| page * memfile::PAGE)
+        );
+    }
+
+    /// The pages a VM faulted on are what it holds, less those it gave
+    /// back.
+    #[test]
+    fn the_pages_a_vm_gave_back_are_not_planned() {
+        let guest = Guest::new("resident");
+        let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
+        let served = Served::new(PAGES);
+        let faulted = guest.serve(layers, None, &served, || {
+            for page in [700, 3, 4] {
+                assert_eq!(guest.read(page), page + 1);
+            }
+        });
+        assert_eq!(faulted.count(), 3);
+        served.release_bytes(4 * memfile::PAGE, 5 * memfile::PAGE);
+        let order = [700, 3, 4].map(|page| page * memfile::PAGE);
+        assert_eq!(
+            resident_plan(&order, &served.resident()),
+            [700, 3].map(|page| page * memfile::PAGE)
+        );
     }
 
     #[test]

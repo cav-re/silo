@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Log2 buckets of microseconds: bucket `i` holds what took under `2^i` µs,
@@ -107,17 +107,45 @@ pub struct FaultStats {
     bytes: AtomicU64,
     /// Faults that waited for their pages to arrive from the object store.
     pub(crate) fetches: Histogram,
+    /// Faults whose pages had to be read from disk first.
+    pub(crate) reads: Histogram,
+    /// Faults that waited for another thread filling the same block.
+    pub(crate) lock_waits: Histogram,
     /// Huge-page blocks handed to the filler and not yet filled.
     queued: AtomicU64,
     queue_max: AtomicU64,
     prefetch_pending: AtomicU64,
+    /// Faults being served right now, and the most at once.
+    in_flight: AtomicU64,
+    in_flight_max: AtomicU64,
+    /// Pages of the plan filled ahead of the guest.
+    prefetched: AtomicU64,
+    /// Faults on pages of the plan not yet filled.
+    late: AtomicU64,
+    threads: AtomicU64,
+    is_huge_page_fill: AtomicBool,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl FaultStats {
+    pub(crate) fn set_mode(&self, threads: u64, is_huge_page_fill: bool) {
+        self.threads.store(threads, Ordering::Relaxed);
+        self.is_huge_page_fill
+            .store(is_huge_page_fill, Ordering::Relaxed);
+    }
+
     pub(crate) fn fault(&self, bytes: u64, took: Duration) {
         self.served.record(took);
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn began(&self) {
+        let now = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.in_flight_max.fetch_max(now, Ordering::Relaxed);
+    }
+
+    pub(crate) fn ended(&self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub(crate) fn queued(&self) {
@@ -137,13 +165,28 @@ impl FaultStats {
         self.prefetch_pending.store(pages, Ordering::Relaxed);
     }
 
+    pub(crate) fn prefetched(&self, pages: u64) {
+        self.prefetched.fetch_add(pages, Ordering::Relaxed);
+    }
+
+    pub(crate) fn late(&self) {
+        self.late.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn read(&self) -> FaultReading {
         FaultReading {
             served: self.served.read(),
             bytes: self.bytes.load(Ordering::Relaxed),
             fetches: self.fetches.read(),
+            reads: self.reads.read(),
+            lock_waits: self.lock_waits.read(),
             queue_max: self.queue_max.load(Ordering::Relaxed),
             prefetch_pending: self.prefetch_pending.load(Ordering::Relaxed),
+            in_flight_max: self.in_flight_max.load(Ordering::Relaxed),
+            prefetched: self.prefetched.load(Ordering::Relaxed),
+            late: self.late.load(Ordering::Relaxed),
+            threads: self.threads.load(Ordering::Relaxed),
+            is_huge_page_fill: self.is_huge_page_fill.load(Ordering::Relaxed),
         }
     }
 }
@@ -153,9 +196,17 @@ pub struct FaultReading {
     pub served: HistogramReading,
     pub bytes: u64,
     pub fetches: HistogramReading,
+    pub reads: HistogramReading,
+    pub lock_waits: HistogramReading,
     /// The deepest the filler's queue has been since the VM was restored.
     pub queue_max: u64,
     pub prefetch_pending: u64,
+    /// The most faults served at once since the VM was restored.
+    pub in_flight_max: u64,
+    pub prefetched: u64,
+    pub late: u64,
+    pub threads: u64,
+    pub is_huge_page_fill: bool,
 }
 
 impl FaultReading {
@@ -164,8 +215,11 @@ impl FaultReading {
             served: self.served.since(&before.served),
             bytes: self.bytes.saturating_sub(before.bytes),
             fetches: self.fetches.since(&before.fetches),
-            queue_max: self.queue_max,
-            prefetch_pending: self.prefetch_pending,
+            reads: self.reads.since(&before.reads),
+            lock_waits: self.lock_waits.since(&before.lock_waits),
+            prefetched: self.prefetched.saturating_sub(before.prefetched),
+            late: self.late.saturating_sub(before.late),
+            ..*self
         }
     }
 }

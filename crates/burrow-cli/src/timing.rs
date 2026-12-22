@@ -174,6 +174,28 @@ fn host_text(out: &mut String, host: &api::HostEvidence) {
             memory.queue_max,
             memory.prefetch_pending_pages,
         );
+        let _ = writeln!(
+            out,
+            "                {} threads filling {}, at most {} faults at once; {} read from disk in {} (worst under {}), {} waited {} on a fill (worst under {})",
+            memory.fault_threads,
+            if memory.huge_page_fill {
+                "2 MiB blocks"
+            } else {
+                "4 KiB pages"
+            },
+            memory.in_flight_max,
+            memory.disk_reads,
+            secs_us(memory.disk_read_usec),
+            secs_us(memory.disk_read_max_usec),
+            memory.lock_waits,
+            secs_us(memory.lock_wait_usec),
+            secs_us(memory.lock_wait_max_usec),
+        );
+        let _ = writeln!(
+            out,
+            "                {} planned pages filled ahead of the guest, {} faults on planned pages not yet in place",
+            memory.prefetched_pages, memory.late_faults,
+        );
     }
     if host.host_cpus > 0 {
         let _ = writeln!(
@@ -380,6 +402,17 @@ fn host_json(host: &api::HostEvidence) -> serde_json::Value {
             "fetch_wait_max_usec": memory.fetch_wait_max_usec,
             "queue_max": memory.queue_max,
             "prefetch_pending_pages": memory.prefetch_pending_pages,
+            "fault_threads": memory.fault_threads,
+            "huge_page_fill": memory.huge_page_fill,
+            "in_flight_max": memory.in_flight_max,
+            "prefetched_pages": memory.prefetched_pages,
+            "late_faults": memory.late_faults,
+            "disk_reads": memory.disk_reads,
+            "disk_read_usec": memory.disk_read_usec,
+            "disk_read_max_usec": memory.disk_read_max_usec,
+            "lock_waits": memory.lock_waits,
+            "lock_wait_usec": memory.lock_wait_usec,
+            "lock_wait_max_usec": memory.lock_wait_max_usec,
         })),
         "host_steal_percent": host.host_steal_percent,
         "host_busy_percent": host.host_busy_percent,

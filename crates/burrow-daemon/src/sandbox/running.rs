@@ -1010,6 +1010,15 @@ impl RunningSandbox {
             trace.mark("memory download");
         }
         spec.restore.memory.source = self.durable.arriving().map(|h| burrow_vmm::MemorySource(h));
+        // The pages the guest held when it was suspended, streamed back ahead
+        // of its faults. Only a VM the page-fault handler served leaves them.
+        if self.hypervisor.capabilities().is_lazy_memory_supported
+            && tokio::fs::try_exists(self.workdir.join(burrow_vmm::RESIDENT_PLAN))
+                .await
+                .unwrap_or(false)
+        {
+            spec.restore.memory.prefetch = Some(burrow_vmm::RESIDENT_PLAN.to_string());
+        }
         record_working_set(&mut spec, is_stored);
         secrets::sandbox_keys()
             .prepare(self.id(), &mut spec)
@@ -1172,6 +1181,7 @@ impl RunningSandbox {
             hydrator.detach(&self.workdir.join(memory));
         }
         Self::remove_stale_diffs(&self.workdir, true).await;
+        let _ = tokio::fs::remove_file(self.workdir.join(burrow_vmm::RESIDENT_PLAN)).await;
         self.suspended_at
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.set_state(common::SandboxState::Stopped);

@@ -2584,6 +2584,27 @@ message MemoryServing {
   uint64 queue_max = 9;
   // Pages of the restore's plan not yet in place as the window ended.
   uint64 prefetch_pending_pages = 10;
+  // How faults are served: the threads serving them, and whether each
+  // fills the 2 MiB block around it as a huge page rather than one 4 KiB
+  // page.
+  uint32 fault_threads = 11;
+  bool huge_page_fill = 12;
+  // The most faults served at once since the restore.
+  uint64 in_flight_max = 13;
+  // Pages of the plan filled ahead of the guest, and faults on pages of the
+  // plan that were not in place yet.
+  uint64 prefetched_pages = 14;
+  uint64 late_faults = 15;
+  // Faults whose pages had to be read from disk first, and how long the
+  // reads took in all and at most.
+  uint64 disk_reads = 16;
+  uint64 disk_read_usec = 17;
+  uint64 disk_read_max_usec = 18;
+  // Faults that waited for another thread filling the same 2 MiB block,
+  // and how long they waited in all and at most.
+  uint64 lock_waits = 19;
+  uint64 lock_wait_usec = 20;
+  uint64 lock_wait_max_usec = 21;
 }
 
 // What the guest agent reported about itself. Diagnostic only: none of it

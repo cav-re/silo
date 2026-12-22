@@ -254,6 +254,11 @@ pub struct RestoreSpec {
 /// set: what it reaches for on the way to its first commands.
 pub const EARLY_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Where a VM whose memory the page-fault handler served leaves, once it
+/// stops, the pages it held, in its working directory: a prefetch plan for
+/// the next restore of that memory.
+pub const RESIDENT_PLAN: &str = "resident.bin";
+
 /// How restored memory is served. Honoured only where
 /// [`Capabilities::is_lazy_memory_supported`].
 #[derive(Debug, Clone, Default)]

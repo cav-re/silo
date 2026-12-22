@@ -799,7 +799,9 @@ impl MicroVm {
                     .as_ref()
                     .map(|s| s.0.clone()),
                 keys: self.spec.restore.memory.keys.clone(),
+                record_resident_to: Some(self.spec.workdir.join(crate::RESIDENT_PLAN)),
                 is_huge_page_fill_enabled: self.config.is_huge_page_fill_enabled,
+                fault_threads: self.spec.cpu.ceiling() as usize,
             },
         )?;
         self.memory = Some(backend);
