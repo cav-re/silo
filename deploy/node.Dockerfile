@@ -42,8 +42,8 @@ RUN set -eu; \
 # seccomp filters are written against. Bump FC_TAG and FC_SRC_SHA256
 # together. Its version names the fork's series the same way.
 FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS firecracker
-ARG FC_TAG=v1.16.2-cav.4
-ARG FC_SRC_SHA256=4adc9e74232bd7a1bffdf3fcbe9b3186ed94d52d4650d1b00e6d7e97452dc049
+ARG FC_TAG=v1.16.2-cav.5
+ARG FC_SRC_SHA256=c29a065d4566fe52a0032fab42211629b66d0ff9c718a45b2b41a775c615cd98
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates clang curl git libclang-dev libseccomp-dev make musl-tools && \
     rm -rf /var/lib/apt/lists/* && \
