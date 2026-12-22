@@ -361,6 +361,36 @@ pub fn provisioned_bytes(path: &Path) -> u64 {
     }
 }
 
+/// Gives the Windows installation on `disk`, which no guest has booted yet,
+/// the computer name `host`, so Windows boots under it rather than
+/// restarting to take it. The registry is written by a confined namer, as a
+/// disk is read. A disk the namer refuses, such as one not shut down
+/// cleanly, boots under its old name, and its guest renames itself and
+/// restarts.
+pub async fn name_windows(disk: &Path, host: &str) {
+    let limits = burrow_diskread::Limits {
+        memory_mib: 1024,
+        cpu_secs: 60,
+    };
+    match burrow_diskread::name_windows(Path::new("/proc/self/exe"), disk, host, limits).await {
+        Ok(named) => {
+            tracing::debug!(
+                host,
+                was = %named.was,
+                control_set = %named.control_set,
+                is_logon_renamed = named.is_logon_renamed,
+                "named the Windows disk before its first boot"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                host, %err,
+                "could not name the Windows disk; the guest renames itself and restarts"
+            );
+        }
+    }
+}
+
 /// Grows a disk file to `mib`. Disks only grow: a smaller size is refused,
 /// since the filesystem on it already reaches past it.
 pub async fn grow(path: &Path, mib: u32) -> Result<bool, Status> {

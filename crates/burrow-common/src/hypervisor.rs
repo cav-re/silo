@@ -538,8 +538,9 @@ pub struct GuestProfile {
     pub can_shrink_disk: bool,
     /// A fork or restore can take a shape other than its source's.
     pub can_reshape_restored: bool,
-    /// The guest restarts to take its name, which boots it again inside the
-    /// first handshake.
+    /// The guest may restart to take its name, which boots it again inside
+    /// the first handshake: a Windows disk the node could not name before
+    /// its first boot.
     pub restarts_for_name: bool,
     /// The guest is busy for minutes after a boot, which a warm snapshot
     /// waits out.

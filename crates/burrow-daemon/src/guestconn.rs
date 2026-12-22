@@ -565,7 +565,7 @@ fn upgrade_failure(
 /// own agent is handshaken again naming that one, which starts it.
 ///
 /// A guest that restarts to take the name it was given, as a Windows guest
-/// does on its first boot, is waited out and handshaken again once, and only
+/// does on a first boot whose disk the node could not name, is waited out and handshaken again once, and only
 /// then upgraded: an agent replaced mid-restart could be cut off by the
 /// restart, or leave one pending under the caller's first call.
 #[allow(clippy::result_large_err)]

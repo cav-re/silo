@@ -72,9 +72,11 @@ pub async fn handshake(
         Ok(Ok(())) => {}
     }
 
-    // A cold boot restarts to take its name; a restored guest takes it at
-    // its next boot rather than lose the state it was restored for. A TPM
-    // provisioned on this boot needs the same restart.
+    // The host names a new sandbox's disk before its first boot, so a cold
+    // boot normally has its name already; one the host could not name
+    // restarts to take it. A restored guest takes it at its next boot rather
+    // than lose the state it was restored for. A TPM provisioned on this
+    // boot needs the same restart.
     let is_provisioned = !req.is_restored
         && !crate::windows::machine::is_restarting()
         && tokio::task::spawn_blocking(crate::windows::tpm::provision)

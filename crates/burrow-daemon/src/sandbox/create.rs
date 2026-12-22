@@ -820,6 +820,7 @@ impl SandboxManager {
                                 Status::internal(format!("keeping the image environment: {err}"))
                             })?;
                     }
+                    staged.mark("disk");
                 } else {
                     storage::prepare_workdir(
                         &templates_dir.join(&template),
@@ -831,17 +832,27 @@ impl SandboxManager {
                     .map_err(|err| {
                         Status::failed_precondition(format!("template {template:?}: {err}"))
                     })?;
+                    let disk = workdir.join(crate::rootdisk::ROOT_DISK);
                     self.storage
                         .spares
                         .take(
                             &templates_dir,
                             &template,
-                            &workdir.join(crate::rootdisk::ROOT_DISK),
+                            &disk,
                             disk_wanted(&id, guest_os, resources.disk_mib),
                         )
                         .await?;
+                    staged.mark("disk");
+                    // Windows takes a name only at boot: written in first,
+                    // it boots under it.
+                    match guest_os.os() {
+                        burrow_vmm::GuestOs::Windows => {
+                            crate::rootdisk::name_windows(&disk, &guestconn::hostname(&id)).await;
+                            staged.mark("name");
+                        }
+                        burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::MacOs => {}
+                    }
                 }
-                staged.mark("disk");
                 self.storage
                     .finish_workdir(
                         &workdir,
