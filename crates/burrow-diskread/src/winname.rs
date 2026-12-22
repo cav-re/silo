@@ -132,15 +132,17 @@ fn open<'n>(
 }
 
 /// A file's data where it lies on the volume: runs of (offset in the file,
-/// length, position on the volume), and the file's length.
+/// length, position on the volume), the file's length, and how much of it
+/// has been written.
 struct Extents {
     runs: Vec<(u64, u64, u64)>,
     len: u64,
+    initialized: u64,
 }
 
 impl Extents {
     /// The runs of `file`'s data, which must be plain clusters: not
-    /// resident, compressed, encrypted or sparse, and written to its end.
+    /// resident, compressed, encrypted or sparse.
     fn of(volume: &mut Volume, file: &NtfsFile) -> Result<Self, Error> {
         let failed = ntfs_error("reading a hive's place on the volume");
         let item = file
@@ -175,22 +177,33 @@ impl Extents {
         if at < len {
             return Err("a hive file's runs are shorter than the file".into());
         }
-        // The non-resident header's initialized size: data past it reads as
-        // zeros to Windows, whatever the clusters hold.
+        // The non-resident header's initialized size: Windows grows a hive
+        // file ahead of its bins, and the data past this size reads as zeros
+        // whatever the clusters hold. The header is read from the volume, so
+        // it must not cross the last two bytes of a sector, which a file
+        // record keeps its update sequence in.
         let header = attribute
             .position()
             .value()
-            .ok_or("a hive file's attribute has no place")?;
+            .ok_or("a hive file's attribute has no place")?
+            .get();
+        if (header..header + 0x40).any(|at| at % 512 >= 510) {
+            return Err("a hive file's attribute crosses a sector of its record".into());
+        }
         let mut raw = [0; 0x40];
         volume
-            .seek(SeekFrom::Start(header.get()))
+            .seek(SeekFrom::Start(header))
             .and_then(|_| volume.read_exact(&mut raw))
             .map_err(|err| format!("reading a hive's attribute: {err}"))?;
         let initialized = u64::from_le_bytes(raw[0x38..0x40].try_into().unwrap());
-        if raw[8] != 1 || initialized != len {
-            return Err("a hive file is not written to its end".into());
+        if raw[8] != 1 || initialized > len {
+            return Err("a hive file's attribute is damaged".into());
         }
-        Ok(Self { runs, len })
+        Ok(Self {
+            runs,
+            len,
+            initialized,
+        })
     }
 
     fn read(&self, volume: &Volume) -> Result<Vec<u8>, Error> {
@@ -199,7 +212,8 @@ impl Extents {
         }
         let mut bytes = vec![0; self.len as usize];
         for &(at, len, position) in &self.runs {
-            let Some(chunk) = bytes.get_mut(at as usize..(at + len).min(self.len) as usize) else {
+            let Some(chunk) = bytes.get_mut(at as usize..(at + len).min(self.initialized) as usize)
+            else {
                 break;
             };
             self.check(volume, position, chunk.len())?;
@@ -218,8 +232,12 @@ impl Extents {
         }
     }
 
-    /// Writes `data` at `offset` in the file, run by run.
+    /// Writes `data` at `offset` in the file, run by run, within what has
+    /// been written of it.
     fn write(&self, volume: &Volume, offset: u64, mut data: &[u8]) -> Result<(), Error> {
+        if offset + data.len() as u64 > self.initialized {
+            return Err("a write lies past what a hive file holds".into());
+        }
         let mut offset = offset;
         while !data.is_empty() {
             let &(at, len, position) = self
