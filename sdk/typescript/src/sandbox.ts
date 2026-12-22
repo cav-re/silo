@@ -83,6 +83,7 @@ import type {
   Recording,
   RecordingOptions,
   RecordingSummary,
+  ImageFormat,
   Screenshot,
   ScreenshotOptions,
   ButtonOptions,
@@ -1607,22 +1608,24 @@ export class Sandbox {
   }
 
   /**
-   * The sandbox's display as a PNG, or a region of it. Uses a `display:view`
-   * token.
+   * The sandbox's display as a PNG, or a JPEG if asked, or a region of it.
+   * Uses a `display:view` token.
    *
    * ```ts
-   * await writeFile("screen.png", (await sandbox.screenshot()).png);
+   * await writeFile("screen.png", (await sandbox.screenshot()).data);
    * ```
    */
   async screenshot(options: ScreenshotOptions = {}): Promise<Screenshot> {
     this.assertLive();
-    const shot = await this.display().unary<any, any>(
+    const pieces = this.display().serverStream<any, any>(
       "Screenshot",
-      { sandboxId: this.id, region: options.region },
+      { sandboxId: this.id, region: options.region, format: imageFormat(options.format) },
       options.timeoutMs,
       options.signal,
     );
-    return toScreenshot(shot);
+    const shot = new ScreenshotPieces();
+    for await (const piece of pieces) shot.add(piece);
+    return shot.screenshot();
   }
 
   /**
@@ -1638,7 +1641,7 @@ export class Sandbox {
   async waitForSettle(options: WaitForSettleOptions = {}): Promise<Screenshot | null> {
     this.assertLive();
     const settleTimeoutMs = options.settleTimeoutMs ?? 30_000;
-    const settled = await this.display().unary<any, any>(
+    const messages = this.display().serverStream<any, any>(
       "WaitForSettle",
       {
         sandboxId: this.id,
@@ -1646,11 +1649,16 @@ export class Sandbox {
         timeoutMs: settleTimeoutMs,
         screenshot: options.screenshot ?? false,
         region: options.region,
+        format: imageFormat(options.format),
       },
       options.timeoutMs ?? settleTimeoutMs + 30_000,
       options.signal,
     );
-    return settled.screenshot ? toScreenshot(settled.screenshot) : null;
+    const shot = new ScreenshotPieces();
+    for await (const message of messages) {
+      if (message.screenshot) shot.add(message.screenshot);
+    }
+    return options.screenshot ? shot.screenshot() : null;
   }
 
   /**
@@ -2386,6 +2394,29 @@ function buttonOf(button: PointerButton = "left"): string {
   return BUTTONS[button];
 }
 
-function toScreenshot(raw: any): Screenshot {
-  return { png: Buffer.from(raw.png ?? []), width: raw.width ?? 0, height: raw.height ?? 0 };
+function imageFormat(format: ImageFormat = "png"): string {
+  if (format !== "png" && format !== "jpeg") {
+    throw new TypeError(`format is png or jpeg, not ${JSON.stringify(format)}`);
+  }
+  return format === "jpeg" ? "IMAGE_FORMAT_JPEG" : "IMAGE_FORMAT_PNG";
+}
+
+/** @internal A screenshot put together from the pieces the node sends it in. */
+export class ScreenshotPieces {
+  private readonly data: Buffer[] = [];
+  private first: any;
+
+  add(piece: any): void {
+    this.first ??= piece;
+    this.data.push(Buffer.from(piece.data ?? []));
+  }
+
+  screenshot(): Screenshot {
+    return {
+      data: Buffer.concat(this.data),
+      format: this.first?.format === "IMAGE_FORMAT_JPEG" ? "jpeg" : "png",
+      width: this.first?.width ?? 0,
+      height: this.first?.height ?? 0,
+    };
+  }
 }

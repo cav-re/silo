@@ -510,10 +510,11 @@ async fn carry_out(request: Request, displays: &impl Displays) -> anyhow::Result
             let viewer = watch(&socket).await?;
             let settled =
                 settle(viewer, Duration::from_millis(500), Duration::from_secs(10)).await?;
-            let (png, width, height) = settled.screenshot(None).map_err(anyhow::Error::msg)?;
+            let shot = settled.screenshot(None).map_err(anyhow::Error::msg)?;
+            let png = shot.png();
             let reply = Reply::Png {
-                width,
-                height,
+                width: shot.width,
+                height: shot.height,
                 len: png.len(),
             };
             Ok((reply, png))
@@ -554,11 +555,11 @@ pub struct Settled {
 }
 
 impl Settled {
-    /// What the screen shows, or `region` of it, as a PNG with its width and
-    /// height: black at the preferred mode while the screen is off.
-    pub fn screenshot(&self, region: Option<Rect>) -> Result<(Vec<u8>, u32, u32), String> {
+    /// What the screen shows, or `region` of it: black at the preferred mode
+    /// while the screen is off.
+    pub fn screenshot(&self, region: Option<Rect>) -> Result<Pixels, String> {
         match (&self.frame, self.is_quiet) {
-            (Some(frame), _) => screenshot(frame, region),
+            (Some(frame), _) => pixels(frame, region),
             (None, true) => blank(self.preferred, region),
             (None, false) => Err("the display showed nothing before the wait ran out".into()),
         }
@@ -618,17 +619,40 @@ pub async fn settle(
     }
 }
 
-/// A black screen of `size`, or `region` of it, as a PNG with its width and
-/// height.
-fn blank(size: (u32, u32), region: Option<Rect>) -> Result<(Vec<u8>, u32, u32), String> {
+/// Packed RGB pixels, a row after another.
+pub struct Pixels {
+    pub rgb: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Pixels {
+    pub fn png(&self) -> Vec<u8> {
+        png(self.width, self.height, &self.rgb)
+    }
+
+    pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let (Ok(width), Ok(height)) = (u16::try_from(self.width), u16::try_from(self.height))
+        else {
+            return Err("a JPEG is at most 65535 pixels either way".into());
+        };
+        jpeg_encoder::Encoder::new(&mut out, quality)
+            .encode(&self.rgb, width, height, jpeg_encoder::ColorType::Rgb)
+            .map_err(|err| format!("encoding a JPEG: {err}"))?;
+        Ok(out)
+    }
+}
+
+/// A black screen of `size`, or `region` of it.
+fn blank(size: (u32, u32), region: Option<Rect>) -> Result<Pixels, String> {
     let region = region.unwrap_or(Rect::new(0, 0, size.0, size.1));
     check_region(region, size)?;
-    let rgb = vec![0u8; region.width as usize * region.height as usize * 3];
-    Ok((
-        png(region.width, region.height, &rgb),
-        region.width,
-        region.height,
-    ))
+    Ok(Pixels {
+        rgb: vec![0u8; region.width as usize * region.height as usize * 3],
+        width: region.width,
+        height: region.height,
+    })
 }
 
 fn check_region(region: Rect, (width, height): (u32, u32)) -> Result<(), String> {
@@ -641,15 +665,15 @@ fn check_region(region: Rect, (width, height): (u32, u32)) -> Result<(), String>
     Ok(())
 }
 
-/// `frame`, or `region` of it, as a PNG with its width and height.
-pub fn screenshot(frame: &Frame, region: Option<Rect>) -> Result<(Vec<u8>, u32, u32), String> {
+/// `frame`, or `region` of it.
+fn pixels(frame: &Frame, region: Option<Rect>) -> Result<Pixels, String> {
     let mode = frame.mode();
     let Some(region) = region else {
-        return Ok((
-            png(mode.width, mode.height, &frame.to_rgb()),
-            mode.width,
-            mode.height,
-        ));
+        return Ok(Pixels {
+            rgb: frame.to_rgb(),
+            width: mode.width,
+            height: mode.height,
+        });
     };
     check_region(region, (mode.width, mode.height))?;
     let mut raw = Vec::new();
@@ -661,11 +685,11 @@ pub fn screenshot(frame: &Frame, region: Option<Rect>) -> Result<(Vec<u8>, u32, 
         .iter()
         .flat_map(|px| [px[r], px[g], px[b]])
         .collect();
-    Ok((
-        png(region.width, region.height, &rgb),
-        region.width,
-        region.height,
-    ))
+    Ok(Pixels {
+        rgb,
+        width: region.width,
+        height: region.height,
+    })
 }
 
 /// Each key pressed in order, then released in reverse.
@@ -713,10 +737,14 @@ pub fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     use std::io::Write as _;
 
     let row = width as usize * 3;
+    // Each row as PNG's Sub filter has it, the difference from the pixel to
+    // the left, which compresses a screen a third smaller than the pixels
+    // themselves, and faster.
     let mut raw = Vec::with_capacity((row + 1) * height as usize);
     for line in rgb.chunks(row) {
-        raw.push(0);
-        raw.extend_from_slice(line);
+        raw.push(1);
+        raw.extend_from_slice(&line[..line.len().min(3)]);
+        raw.extend(line.windows(4).map(|px| px[3].wrapping_sub(px[0])));
     }
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     z.write_all(&raw).expect("writing to memory");
@@ -920,6 +948,15 @@ pub(crate) mod tests {
         assert_eq!(&png[12..16], b"IHDR");
         assert_eq!(&png[16..24], &[0, 0, 0, 2, 0, 0, 0, 1]);
         assert_eq!(&png[png.len() - 12..], b"\0\0\0\0IEND\xae\x42\x60\x82");
+        let idat_len = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+        assert_eq!(&png[37..41], b"IDAT");
+        let mut rows = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::ZlibDecoder::new(&png[41..41 + idat_len]),
+            &mut rows,
+        )
+        .unwrap();
+        assert_eq!(rows, [1, 255, 0, 0, 1, 255, 0]);
     }
 
     /// A display device that greets each connection and records what the
@@ -992,11 +1029,15 @@ pub(crate) mod tests {
             .unwrap();
         assert!(settled.frame.is_none());
         assert!(settled.is_quiet);
-        let (png, width, height) = settled.screenshot(None).unwrap();
-        assert_eq!((width, height), (1280, 800));
-        assert_eq!(&png[16..24], &[0, 0, 5, 0, 0, 0, 3, 32]);
+        let shot = settled.screenshot(None).unwrap();
+        assert_eq!((shot.width, shot.height), (1280, 800));
+        assert_eq!(&shot.png()[16..24], &[0, 0, 5, 0, 0, 0, 3, 32]);
+        assert_eq!(&shot.jpeg(90).unwrap()[..2], &[0xff, 0xd8]);
         assert_eq!(
-            settled.screenshot(Some(Rect::new(0, 0, 64, 32))).unwrap().1,
+            settled
+                .screenshot(Some(Rect::new(0, 0, 64, 32)))
+                .unwrap()
+                .width,
             64
         );
         assert!(

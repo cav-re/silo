@@ -248,13 +248,17 @@ service Access {
   // A "display:view" token is sent frames and has its keyboard, pointer and
   // resize requests dropped; "display:control" adds them.
   rpc Display(stream DisplayInput) returns (stream DisplayOutput);
-  // The display as a PNG, whole or one region of it. Needs "display:view" or
+  // The display as an image, whole or one region of it, in pieces of at most
+  // 1 MiB: the first message carries the image's size and format, and the
+  // image is every message's `data` joined in order. Needs "display:view" or
   // "display:control".
-  rpc Screenshot(ScreenshotRequest) returns (ScreenshotResponse);
+  rpc Screenshot(ScreenshotRequest) returns (stream ScreenshotResponse);
   // Waits until the guest has drawn nothing for `quiet_ms`, and answers then,
   // with a screenshot if asked; DEADLINE_EXCEEDED once `timeout_ms` passes
-  // first. Needs "display:view" or "display:control".
-  rpc WaitForSettle(WaitForSettleRequest) returns (WaitForSettleResponse);
+  // first. The first message carries `waited_ms`, and a screenshot follows in
+  // pieces as Screenshot sends it, one a message. Needs "display:view" or
+  // "display:control".
+  rpc WaitForSettle(WaitForSettleRequest) returns (stream WaitForSettleResponse);
   // Drives the display's keyboard and tablet with one action: a pointer
   // move, a click, a button press or release, a drag, a scroll, typed text
   // or a key chord. The events are the ones a VNC client's input becomes, so
@@ -283,16 +287,29 @@ message DisplayRegion {
   uint32 height = 4;
 }
 
+enum ImageFormat {
+  // PNG.
+  IMAGE_FORMAT_UNSPECIFIED = 0;
+  IMAGE_FORMAT_PNG = 1;
+  // JPEG at quality 90: a fraction of a PNG's size for photographs and
+  // video, at the cost of exact pixels.
+  IMAGE_FORMAT_JPEG = 2;
+}
+
 message ScreenshotRequest {
   string sandbox_id = 1;
   // Unset for the whole display. INVALID_ARGUMENT unless it lies inside it.
   DisplayRegion region = 2;
+  ImageFormat format = 3;
 }
 
+// A piece of a screenshot. The first piece also carries the image's size
+// and format.
 message ScreenshotResponse {
-  bytes png = 1;
+  bytes data = 1;
   uint32 width = 2;
   uint32 height = 3;
+  ImageFormat format = 4;
 }
 
 message WaitForSettleRequest {
@@ -301,17 +318,19 @@ message WaitForSettleRequest {
   uint32 quiet_ms = 2;
   // How long to wait in all. 0 selects 30000; at most 600000.
   uint32 timeout_ms = 3;
-  // Whether to answer with the settled display as a PNG.
+  // Whether to answer with the settled display as an image.
   bool screenshot = 4;
   // With `screenshot`, the region to capture; unset for the whole display.
   // Changes anywhere on the display count, whatever the region.
   DisplayRegion region = 5;
+  // With `screenshot`, the image's format.
+  ImageFormat format = 6;
 }
 
 message WaitForSettleResponse {
-  // How long it took to settle, from the call.
+  // How long it took to settle, from the call. Set in the first message.
   uint32 waited_ms = 1;
-  // Set when the request asked for it.
+  // A piece of the screenshot, when the request asked for one.
   ScreenshotResponse screenshot = 2;
 }
 

@@ -621,9 +621,11 @@ class DisplayAccess:
 
 @dataclass
 class Screenshot:
-    """A sandbox's display, or a region of it, as a PNG."""
+    """A sandbox's display, or a region of it, as an image file's bytes."""
 
-    png: bytes
+    data: bytes
+    # "png" or "jpeg".
+    format: str
     width: int
     height: int
 

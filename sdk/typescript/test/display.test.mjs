@@ -44,29 +44,42 @@ function onNode(responses) {
           calls.push({ method, request, ops, timeoutMs });
           return responses[method];
         },
+        async *serverStream(method, request, timeoutMs) {
+          calls.push({ method, request, ops, timeoutMs });
+          yield* responses[method];
+        },
       };
     },
   };
   return { sandbox: fakeSandbox(transport), calls };
 }
 
-test("screenshots and settling go to the node on a view token", async () => {
-  const shot = { png: Buffer.from("PNG"), width: 640, height: 480 };
+test("screenshots and settling go to the node on a view token, in pieces", async () => {
+  const pieces = [
+    { data: Buffer.from("JP"), width: 640, height: 480, format: "IMAGE_FORMAT_JPEG" },
+    { data: Buffer.from("EG"), width: 0, height: 0, format: "IMAGE_FORMAT_UNSPECIFIED" },
+  ];
   const { sandbox, calls } = onNode({
-    Screenshot: shot,
-    WaitForSettle: { waitedMs: 700, screenshot: shot },
+    Screenshot: pieces,
+    WaitForSettle: [
+      { waitedMs: 700, screenshot: pieces[0] },
+      { waitedMs: 0, screenshot: pieces[1] },
+    ],
   });
   const region = { x: 10, y: 20, width: 640, height: 480 };
-  const got = await sandbox.screenshot({ region });
-  assert.equal(got.png.toString(), "PNG");
+  const got = await sandbox.screenshot({ region, format: "jpeg" });
+  assert.deepEqual(got, { data: Buffer.from("JPEG"), format: "jpeg", width: 640, height: 480 });
   assert.deepEqual(calls[0].ops, ["display:view"]);
-  assert.deepEqual(calls[0].request, { sandboxId: "sbx_test", region });
+  assert.deepEqual(calls[0].request, { sandboxId: "sbx_test", region, format: "IMAGE_FORMAT_JPEG" });
 
   const settled = await sandbox.waitForSettle({ quietMs: 1000, settleTimeoutMs: 5000, screenshot: true });
   assert.equal(settled.width, 640);
+  assert.equal(settled.data.toString(), "JPEG");
   assert.equal(calls[1].request.quietMs, 1000);
   assert.equal(calls[1].request.timeoutMs, 5000);
+  assert.equal(calls[1].request.format, "IMAGE_FORMAT_PNG");
   assert.equal(calls[1].timeoutMs, 35_000);
+  await assert.rejects(sandbox.screenshot({ format: "gif" }), TypeError);
 });
 
 test("a recording writes a file on a token that may write one", async () => {

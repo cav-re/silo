@@ -58,29 +58,51 @@ class Node:
                 node.calls.append((method, request, ops, timeout))
                 return node.responses[method]
 
+            def server_stream(self, method, request, timeout=None):
+                node.calls.append((method, request, ops, timeout))
+                return iter(node.responses[method])
+
         return Direct()
 
 
-def test_screenshots_and_settling_go_to_the_node_on_a_view_token(transport, sandbox):
-    shot = api_pb2.ScreenshotResponse(png=b"\x89PNG", width=640, height=480)
+def test_screenshots_and_settling_go_to_the_node_on_a_view_token_in_pieces(transport, sandbox):
+    pieces = [
+        api_pb2.ScreenshotResponse(
+            data=b"\xff\xd8", width=640, height=480, format=api_pb2.IMAGE_FORMAT_JPEG
+        ),
+        api_pb2.ScreenshotResponse(data=b"\xff\xd9"),
+    ]
     node = Node(
         {
-            "Screenshot": shot,
-            "WaitForSettle": api_pb2.WaitForSettleResponse(waited_ms=700, screenshot=shot),
+            "Screenshot": pieces,
+            "WaitForSettle": [
+                api_pb2.WaitForSettleResponse(waited_ms=700, screenshot=pieces[0]),
+                api_pb2.WaitForSettleResponse(screenshot=pieces[1]),
+            ],
         }
     )
     transport.direct = node.direct
-    got = sandbox.screenshot(region=(10, 20, 640, 480))
-    assert (got.png, got.width, got.height) == (b"\x89PNG", 640, 480)
+    got = sandbox.screenshot(region=(10, 20, 640, 480), format="jpeg")
+    assert (got.data, got.format, got.width, got.height) == (
+        b"\xff\xd8\xff\xd9",
+        "jpeg",
+        640,
+        480,
+    )
     method, request, ops, _ = node.calls[0]
     assert (method, ops) == ("Screenshot", ("display:view",))
     assert (request.region.x, request.region.y, request.region.width) == (10, 20, 640)
+    assert request.format == api_pb2.IMAGE_FORMAT_JPEG
 
-    assert sandbox.wait_for_settle(quiet_ms=1000, timeout_ms=5000, screenshot=True).width == 640
+    settled = sandbox.wait_for_settle(quiet_ms=1000, timeout_ms=5000, screenshot=True)
+    assert (settled.width, settled.data) == (640, b"\xff\xd8\xff\xd9")
     _, request, _, timeout = node.calls[1]
     assert (request.quiet_ms, request.timeout_ms, request.screenshot) == (1000, 5000, True)
+    assert request.format == api_pb2.IMAGE_FORMAT_PNG
     assert not request.HasField("region")
     assert timeout == 35
+    with pytest.raises(ValueError):
+        sandbox.screenshot(format="gif")
 
 
 def test_a_recording_writes_a_file_on_a_token_that_may_write_one(transport, sandbox):

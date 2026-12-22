@@ -3906,12 +3906,12 @@ class AccessStub:
                 request_serializer=api__pb2.DisplayInput.SerializeToString,
                 response_deserializer=api__pb2.DisplayOutput.FromString,
                 _registered_method=True)
-        self.Screenshot = channel.unary_unary(
+        self.Screenshot = channel.unary_stream(
                 '/burrow.api.v1.Access/Screenshot',
                 request_serializer=api__pb2.ScreenshotRequest.SerializeToString,
                 response_deserializer=api__pb2.ScreenshotResponse.FromString,
                 _registered_method=True)
-        self.WaitForSettle = channel.unary_unary(
+        self.WaitForSettle = channel.unary_stream(
                 '/burrow.api.v1.Access/WaitForSettle',
                 request_serializer=api__pb2.WaitForSettleRequest.SerializeToString,
                 response_deserializer=api__pb2.WaitForSettleResponse.FromString,
@@ -3995,7 +3995,9 @@ class AccessServicer:
         raise NotImplementedError('Method not implemented!')
 
     def Screenshot(self, request, context):
-        """The display as a PNG, whole or one region of it. Needs "display:view" or
+        """The display as an image, whole or one region of it, in pieces of at most
+        1 MiB: the first message carries the image's size and format, and the
+        image is every message's `data` joined in order. Needs "display:view" or
         "display:control".
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -4005,7 +4007,9 @@ class AccessServicer:
     def WaitForSettle(self, request, context):
         """Waits until the guest has drawn nothing for `quiet_ms`, and answers then,
         with a screenshot if asked; DEADLINE_EXCEEDED once `timeout_ms` passes
-        first. Needs "display:view" or "display:control".
+        first. The first message carries `waited_ms`, and a screenshot follows in
+        pieces as Screenshot sends it, one a message. Needs "display:view" or
+        "display:control".
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -4072,12 +4076,12 @@ def add_AccessServicer_to_server(servicer, server):
                     request_deserializer=api__pb2.DisplayInput.FromString,
                     response_serializer=api__pb2.DisplayOutput.SerializeToString,
             ),
-            'Screenshot': grpc.unary_unary_rpc_method_handler(
+            'Screenshot': grpc.unary_stream_rpc_method_handler(
                     servicer.Screenshot,
                     request_deserializer=api__pb2.ScreenshotRequest.FromString,
                     response_serializer=api__pb2.ScreenshotResponse.SerializeToString,
             ),
-            'WaitForSettle': grpc.unary_unary_rpc_method_handler(
+            'WaitForSettle': grpc.unary_stream_rpc_method_handler(
                     servicer.WaitForSettle,
                     request_deserializer=api__pb2.WaitForSettleRequest.FromString,
                     response_serializer=api__pb2.WaitForSettleResponse.SerializeToString,
@@ -4263,7 +4267,7 @@ class Access:
             wait_for_ready=None,
             timeout=None,
             metadata=None):
-        return grpc.experimental.unary_unary(
+        return grpc.experimental.unary_stream(
             request,
             target,
             '/burrow.api.v1.Access/Screenshot',
@@ -4290,7 +4294,7 @@ class Access:
             wait_for_ready=None,
             timeout=None,
             metadata=None):
-        return grpc.experimental.unary_unary(
+        return grpc.experimental.unary_stream(
             request,
             target,
             '/burrow.api.v1.Access/WaitForSettle',

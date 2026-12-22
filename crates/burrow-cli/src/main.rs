@@ -717,10 +717,11 @@ enum Command {
         #[arg(long)]
         listen: Option<std::net::SocketAddr>,
     },
-    /// Write a sandbox's screen, or a region of it, to a PNG.
+    /// Write a sandbox's screen, or a region of it, to a PNG, or to a JPEG
+    /// when the file is named .jpg or .jpeg.
     Screenshot {
         id: String,
-        /// Where the PNG goes.
+        /// Where the image goes.
         #[arg(short, long, default_value = "screenshot.png")]
         out: std::path::PathBuf,
         /// Only this part of the screen, as X,Y,WIDTH,HEIGHT in pixels.
@@ -728,7 +729,8 @@ enum Command {
         region: Option<api::DisplayRegion>,
     },
     /// Wait until a sandbox's screen has stopped changing, and optionally
-    /// write it to a PNG then. Fails if it is still changing at the timeout.
+    /// write it to an image then. Fails if it is still changing at the
+    /// timeout.
     Settle {
         id: String,
         /// How long the screen has to go without a change.
@@ -737,7 +739,8 @@ enum Command {
         /// How long to wait in all, at most 600000.
         #[arg(long, default_value_t = 30000)]
         timeout_ms: u32,
-        /// Write the settled screen here as a PNG.
+        /// Write the settled screen here: a JPEG when the file is named .jpg
+        /// or .jpeg, and a PNG otherwise.
         #[arg(short, long)]
         out: Option<std::path::PathBuf>,
         /// With --out, only this part of the screen, as X,Y,WIDTH,HEIGHT.
@@ -2981,6 +2984,23 @@ fn parse_region(text: &str) -> Result<api::DisplayRegion, String> {
     }
 }
 
+/// JPEG for a file named .jpg or .jpeg, and PNG for any other.
+fn image_format(path: &std::path::Path) -> api::ImageFormat {
+    let extension = path.extension().map(|e| e.to_ascii_lowercase());
+    match extension.as_ref().and_then(|e| e.to_str()) {
+        Some("jpg" | "jpeg") => api::ImageFormat::Jpeg,
+        _ => api::ImageFormat::Png,
+    }
+}
+
+/// Adds a piece of a screenshot to the pieces before it.
+fn add_piece(shot: &mut api::ScreenshotResponse, piece: api::ScreenshotResponse) {
+    if shot.data.is_empty() {
+        (shot.width, shot.height, shot.format) = (piece.width, piece.height, piece.format);
+    }
+    shot.data.extend_from_slice(&piece.data);
+}
+
 #[derive(Subcommand)]
 enum TokenCommand {
     /// Issue a token and print it with the endpoint it works at.
@@ -3888,11 +3908,19 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 sandbox_id,
                 ..
             } = direct(&client, &id, &["display:view"]).await?;
-            let shot = access
-                .screenshot(api::ScreenshotRequest { sandbox_id, region })
+            let mut pieces = access
+                .screenshot(api::ScreenshotRequest {
+                    sandbox_id,
+                    region,
+                    format: image_format(&out).into(),
+                })
                 .await?
                 .into_inner();
-            std::fs::write(&out, &shot.png)?;
+            let mut shot = api::ScreenshotResponse::default();
+            while let Some(piece) = pieces.message().await? {
+                add_piece(&mut shot, piece);
+            }
+            std::fs::write(&out, &shot.data)?;
             println!("{}x{} {}", shot.width, shot.height, out.display());
         }
         Command::Settle {
@@ -3907,28 +3935,36 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 sandbox_id,
                 ..
             } = direct(&client, &id, &["display:view"]).await?;
-            let settled = access
+            let mut messages = access
                 .wait_for_settle(api::WaitForSettleRequest {
                     sandbox_id,
                     quiet_ms,
                     timeout_ms,
                     screenshot: out.is_some(),
                     region,
+                    format: out.as_deref().map(image_format).unwrap_or_default().into(),
                 })
                 .await?
                 .into_inner();
-            match (out, settled.screenshot) {
+            let (mut waited_ms, mut screenshot) = (0, None);
+            while let Some(message) = messages.message().await? {
+                waited_ms = waited_ms.max(message.waited_ms);
+                if let Some(piece) = message.screenshot {
+                    add_piece(screenshot.get_or_insert_default(), piece);
+                }
+            }
+            match (out, screenshot) {
                 (Some(out), Some(shot)) => {
-                    std::fs::write(&out, &shot.png)?;
+                    std::fs::write(&out, &shot.data)?;
                     println!(
                         "settled after {} ms; {}x{} {}",
-                        settled.waited_ms,
+                        waited_ms,
                         shot.width,
                         shot.height,
                         out.display()
                     );
                 }
-                _ => println!("settled after {} ms", settled.waited_ms),
+                _ => println!("settled after {waited_ms} ms"),
             }
         }
         Command::Input { id, action } => {

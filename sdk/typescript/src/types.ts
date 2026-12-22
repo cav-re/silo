@@ -1302,9 +1302,13 @@ export interface DisplayRegion {
   height: number;
 }
 
-/** A sandbox's display, or a region of it, as a PNG. */
+/** The format of a screenshot. */
+export type ImageFormat = "png" | "jpeg";
+
+/** A sandbox's display, or a region of it, as an image file's bytes. */
 export interface Screenshot {
-  png: Buffer;
+  data: Buffer;
+  format: ImageFormat;
   width: number;
   height: number;
 }
@@ -1312,6 +1316,8 @@ export interface Screenshot {
 export interface ScreenshotOptions extends CallOptions {
   /** Only this part of the display. Omitted, the whole display. */
   region?: DisplayRegion;
+  /** Omitted is PNG. JPEG, at quality 90, is a fraction of the size for photographs and video. */
+  format?: ImageFormat;
 }
 
 export interface WaitForSettleOptions extends CallOptions {
@@ -1319,10 +1325,12 @@ export interface WaitForSettleOptions extends CallOptions {
   quietMs?: number;
   /** How long to wait in all, at most 600000. Omitted is 30000. */
   settleTimeoutMs?: number;
-  /** Resolve with the settled display as a PNG. */
+  /** Resolve with the settled display as an image. */
   screenshot?: boolean;
   /** With `screenshot`, only this part of the display. */
   region?: DisplayRegion;
+  /** With `screenshot`, the image's format. Omitted is PNG. */
+  format?: ImageFormat;
 }
 
 /** A pointer button. */

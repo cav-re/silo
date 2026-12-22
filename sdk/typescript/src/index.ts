@@ -76,6 +76,7 @@ export type {
   Recording,
   RecordingOptions,
   RecordingSummary,
+  ImageFormat,
   Screenshot,
   ScreenshotOptions,
   WaitForSettleOptions,

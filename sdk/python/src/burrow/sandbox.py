@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import threading
 from datetime import datetime
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 import grpc
 
@@ -1100,17 +1100,25 @@ class Sandbox(ShutilMixin, SubprocessMixin):
             view_only=view_only,
         )
 
-    def screenshot(self, *, region: Optional[Tuple[int, int, int, int]] = None) -> Screenshot:
-        """The sandbox's display as a PNG, or the `region` of it given as
-        (x, y, width, height). Uses a "display:view" token.
+    def screenshot(
+        self,
+        *,
+        region: Optional[Tuple[int, int, int, int]] = None,
+        format: str = "png",
+    ) -> Screenshot:
+        """The sandbox's display, or the `region` of it given as
+        (x, y, width, height), as a PNG, or as a JPEG at quality 90 with
+        `format="jpeg"`. Uses a "display:view" token.
 
         ```python
-        open("screen.png", "wb").write(sandbox.screenshot().png)
+        open("screen.png", "wb").write(sandbox.screenshot().data)
         ```
         """
         self._assert_live()
-        request = api_pb2.ScreenshotRequest(sandbox_id=self.id, region=_region(region))
-        return _to_screenshot(self._display().unary("Screenshot", request))
+        request = api_pb2.ScreenshotRequest(
+            sandbox_id=self.id, region=_region(region), format=_image_format(format)
+        )
+        return _to_screenshot(self._display().server_stream("Screenshot", request))
 
     def wait_for_settle(
         self,
@@ -1119,11 +1127,12 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         timeout_ms: int = 30_000,
         screenshot: bool = False,
         region: Optional[Tuple[int, int, int, int]] = None,
+        format: str = "png",
     ) -> Optional[Screenshot]:
         """Waits until the display has drawn nothing for `quiet_ms`, and
-        returns its screenshot then when `screenshot` is set. Raises
-        `deadline_exceeded` if it is still changing after `timeout_ms`, at most
-        600000. Uses a "display:view" token.
+        returns its screenshot then, in `format`, when `screenshot` is set.
+        Raises `deadline_exceeded` if it is still changing after `timeout_ms`,
+        at most 600000. Uses a "display:view" token.
 
         ```python
         sandbox.exec("xdg-open https://example.com")
@@ -1137,11 +1146,13 @@ class Sandbox(ShutilMixin, SubprocessMixin):
             timeout_ms=timeout_ms,
             screenshot=screenshot,
             region=_region(region),
+            format=_image_format(format),
         )
-        settled = self._display().unary(
+        settled = self._display().server_stream(
             "WaitForSettle", request, timeout=timeout_ms / 1000 + 30
         )
-        return _to_screenshot(settled.screenshot) if settled.HasField("screenshot") else None
+        pieces = [message.screenshot for message in settled if message.HasField("screenshot")]
+        return _to_screenshot(pieces) if screenshot else None
 
     def move_to(self, x: int, y: int) -> None:
         """Moves the pointer to pixel (x, y), in the coordinates of a
@@ -1928,5 +1939,21 @@ def _region(region: Optional[Tuple[int, int, int, int]]) -> Optional[api_pb2.Dis
     return api_pb2.DisplayRegion(x=x, y=y, width=width, height=height)
 
 
-def _to_screenshot(raw: api_pb2.ScreenshotResponse) -> Screenshot:
-    return Screenshot(png=raw.png, width=raw.width, height=raw.height)
+_IMAGE_FORMATS = {"png": api_pb2.IMAGE_FORMAT_PNG, "jpeg": api_pb2.IMAGE_FORMAT_JPEG}
+
+
+def _image_format(format: str) -> int:
+    if format not in _IMAGE_FORMATS:
+        raise ValueError(f"format is png or jpeg, not {format!r}")
+    return _IMAGE_FORMATS[format]
+
+
+def _to_screenshot(pieces: Iterable[api_pb2.ScreenshotResponse]) -> Screenshot:
+    pieces = list(pieces)
+    first = pieces[0] if pieces else api_pb2.ScreenshotResponse()
+    return Screenshot(
+        data=b"".join(piece.data for piece in pieces),
+        format="jpeg" if first.format == api_pb2.IMAGE_FORMAT_JPEG else "png",
+        width=first.width,
+        height=first.height,
+    )

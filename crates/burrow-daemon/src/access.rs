@@ -439,14 +439,59 @@ fn region(region: Option<api::DisplayRegion>) -> Option<burrow_display::Rect> {
     region.map(|r| burrow_display::Rect::new(r.x, r.y, r.width, r.height))
 }
 
-fn screenshot(
-    settled: &crate::display::Settled,
+/// The most image data a Screenshot or WaitForSettle message carries, well
+/// under any client's message limit.
+const SCREENSHOT_PIECE: usize = 1 << 20;
+
+const JPEG_QUALITY: u8 = 90;
+
+/// What `settled` shows, or `region` of it, as `format`, in pieces: the
+/// first carries the size and format.
+async fn screenshot(
+    settled: crate::display::Settled,
     region: Option<burrow_display::Rect>,
-) -> Result<api::ScreenshotResponse, Status> {
-    let (png, width, height) = settled
-        .screenshot(region)
-        .map_err(Status::invalid_argument)?;
-    Ok(api::ScreenshotResponse { png, width, height })
+    format: api::ImageFormat,
+) -> Result<Vec<api::ScreenshotResponse>, Status> {
+    let format = match format {
+        api::ImageFormat::Jpeg => api::ImageFormat::Jpeg,
+        api::ImageFormat::Unspecified | api::ImageFormat::Png => api::ImageFormat::Png,
+    };
+    let encoded = tokio::task::spawn_blocking(move || {
+        let pixels = settled
+            .screenshot(region)
+            .map_err(Status::invalid_argument)?;
+        let data = match format {
+            api::ImageFormat::Jpeg => pixels.jpeg(JPEG_QUALITY).map_err(Status::internal)?,
+            _ => pixels.png(),
+        };
+        Ok::<_, Status>((data, pixels.width, pixels.height))
+    })
+    .await
+    .map_err(|err| Status::internal(format!("encoding the screenshot: {err}")))?;
+    let (data, width, height) = encoded?;
+    Ok(pieces(&data, width, height, format))
+}
+
+/// An image cut into Screenshot messages, the first with its size and format.
+fn pieces(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    format: api::ImageFormat,
+) -> Vec<api::ScreenshotResponse> {
+    let mut pieces: Vec<_> = data
+        .chunks(SCREENSHOT_PIECE)
+        .map(|piece| api::ScreenshotResponse {
+            data: piece.to_vec(),
+            ..Default::default()
+        })
+        .collect();
+    if let Some(first) = pieces.first_mut() {
+        first.width = width;
+        first.height = height;
+        first.format = format.into();
+    }
+    pieces
 }
 
 /// The size of the screen `viewer` shows, once it shows one, and the
@@ -825,11 +870,13 @@ impl Access for AccessApi {
         ))))
     }
 
+    type ScreenshotStream = BoxStream<api::ScreenshotResponse>;
+
     #[tracing::instrument(skip_all)]
     async fn screenshot(
         &self,
         req: Request<api::ScreenshotRequest>,
-    ) -> Result<Response<api::ScreenshotResponse>, Status> {
+    ) -> Result<Response<Self::ScreenshotStream>, Status> {
         let claims = self.claims(&req)?;
         let req = req.into_inner();
         let _held = self
@@ -845,14 +892,19 @@ impl Access for AccessApi {
                 req.sandbox_id
             )));
         }
-        screenshot(&settled, region(req.region)).map(Response::new)
+        let pieces = screenshot(settled, region(req.region), req.format()).await?;
+        Ok(Response::new(Box::pin(tokio_stream::iter(
+            pieces.into_iter().map(Ok),
+        ))))
     }
+
+    type WaitForSettleStream = BoxStream<api::WaitForSettleResponse>;
 
     #[tracing::instrument(skip_all)]
     async fn wait_for_settle(
         &self,
         req: Request<api::WaitForSettleRequest>,
-    ) -> Result<Response<api::WaitForSettleResponse>, Status> {
+    ) -> Result<Response<Self::WaitForSettleStream>, Status> {
         let claims = self.claims(&req)?;
         let req = req.into_inner();
         let held = self
@@ -884,14 +936,28 @@ impl Access for AccessApi {
                 timeout.as_millis()
             )));
         }
-        let screenshot = match req.screenshot {
-            true => Some(screenshot(&settled, region)?),
-            false => None,
+        let waited_ms = started.elapsed().as_millis() as u32;
+        let pieces = match req.screenshot {
+            true => screenshot(settled, region, req.format()).await?,
+            false => Vec::new(),
         };
-        Ok(Response::new(api::WaitForSettleResponse {
-            waited_ms: started.elapsed().as_millis() as u32,
-            screenshot,
-        }))
+        let mut messages: Vec<_> = pieces
+            .into_iter()
+            .map(|piece| api::WaitForSettleResponse {
+                waited_ms: 0,
+                screenshot: Some(piece),
+            })
+            .collect();
+        match messages.first_mut() {
+            Some(first) => first.waited_ms = waited_ms,
+            None => messages.push(api::WaitForSettleResponse {
+                waited_ms,
+                screenshot: None,
+            }),
+        }
+        Ok(Response::new(Box::pin(tokio_stream::iter(
+            messages.into_iter().map(Ok),
+        ))))
     }
 
     #[tracing::instrument(skip_all)]
@@ -1050,6 +1116,31 @@ fn relay_rfb(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_4k_screenshot_of_noise_goes_in_pieces_under_any_message_limit() {
+        use prost::Message as _;
+
+        let (width, height) = (3840, 2160);
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let rgb: Vec<u8> = (0..width * height * 3)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        let png = crate::display::png(width, height, &rgb);
+        assert!(png.len() > burrow_proto::MAX_MESSAGE_BYTES);
+        let pieces = pieces(&png, width, height, api::ImageFormat::Png);
+        assert!(pieces.iter().all(|piece| piece.encoded_len() < 4 << 20));
+        assert_eq!((pieces[0].width, pieces[0].height), (width, height));
+        assert_eq!(pieces[0].format(), api::ImageFormat::Png);
+        assert!(pieces[1..].iter().all(|piece| piece.width == 0));
+        let joined: Vec<u8> = pieces.iter().flat_map(|piece| piece.data.clone()).collect();
+        assert_eq!(joined, png);
+    }
+
     /// Answers Fs as a guest would, so the service's message limits are what
     /// a test meets.
     struct Echo;
@@ -1084,16 +1175,18 @@ mod tests {
         ) -> Result<Response<Self::DisplayStream>, Status> {
             Err(Status::unimplemented("display"))
         }
+        type ScreenshotStream = BoxStream<api::ScreenshotResponse>;
         async fn screenshot(
             &self,
             _: Request<api::ScreenshotRequest>,
-        ) -> Result<Response<api::ScreenshotResponse>, Status> {
+        ) -> Result<Response<Self::ScreenshotStream>, Status> {
             Err(Status::unimplemented("screenshot"))
         }
+        type WaitForSettleStream = BoxStream<api::WaitForSettleResponse>;
         async fn wait_for_settle(
             &self,
             _: Request<api::WaitForSettleRequest>,
-        ) -> Result<Response<api::WaitForSettleResponse>, Status> {
+        ) -> Result<Response<Self::WaitForSettleStream>, Status> {
             Err(Status::unimplemented("wait_for_settle"))
         }
         async fn input(
