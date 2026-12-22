@@ -14,6 +14,7 @@
 //! restarts the display device, which starts the driver again with the
 //! offered mode as its first.
 
+use std::fs::File;
 use std::io::Read as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::time::{Duration, Instant};
@@ -32,23 +33,21 @@ use windows_sys::Win32::Devices::Display::{
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_ALLOW_CHANGES,
     SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
 };
-use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::Graphics::Gdi::{
     CDS_GLOBAL, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
     DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
-    TOKEN_ALL_ACCESS, TokenPrimary, TokenSessionId,
+    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TokenPrimary,
+    TokenSessionId,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, SetThreadDesktop,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    CREATE_NO_WINDOW, CreateProcessAsUserW, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    OpenProcessToken, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 use crate::windows::{process, win};
@@ -138,6 +137,11 @@ pub fn follow() {
     }
 }
 
+/// Whether the guest has Burrow's display.
+pub fn has_device() -> bool {
+    Adapter::find().is_some()
+}
+
 /// The viogpudo adapter, opened through the kernel thunks, which work from
 /// session 0 where GDI does not.
 struct Adapter(u32);
@@ -210,64 +214,97 @@ impl std::fmt::Display for Unset {
 
 /// Runs the helper in the console session and waits for it.
 fn launch(width: u32, height: u32) -> Result<(), Unset> {
-    let internal = |what: &str, err: std::io::Error| Unset::Failed(format!("{what}: {err}"));
-    // SAFETY: no arguments.
-    let session = unsafe { WTSGetActiveConsoleSessionId() };
-    if session == u32::MAX {
-        return Err(Unset::Failed(
-            "no session is attached to the console".into(),
-        ));
-    }
-    let token = console_token(session).map_err(|err| internal("console token", err))?;
-    let exe = std::env::current_exe().map_err(|err| internal("current_exe", err))?;
-    let mut command_line = win::wide(&format!("\"{}\" {HELPER} {width} {height}", exe.display()));
-    let (output, child_output) = pipe().map_err(|err| internal("pipe", err))?;
-    let mut desktop = win::wide("winsta0\\default");
-    // SAFETY: zeroed is a valid STARTUPINFOW.
-    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    startup.lpDesktop = desktop.as_mut_ptr();
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdOutput = child_output.as_raw_handle();
-    startup.hStdError = child_output.as_raw_handle();
-    // SAFETY: zeroed is a valid PROCESS_INFORMATION.
-    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: every pointer is to a live local that outlives the call.
-    let ok = unsafe {
-        CreateProcessAsUserW(
-            token.as_raw_handle(),
-            std::ptr::null(),
-            command_line.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-            CREATE_NO_WINDOW,
-            std::ptr::null(),
-            std::ptr::null(),
-            &startup,
-            &mut info,
-        )
-    };
-    if ok == 0 {
-        return Err(internal(
-            "starting the display helper",
-            win::last_io_error(),
-        ));
-    }
-    drop(child_output);
-    // SAFETY: handles CreateProcessAsUserW returned to us.
-    let (child, _thread) = unsafe {
-        (
-            OwnedHandle::from_raw_handle(info.hProcess),
-            OwnedHandle::from_raw_handle(info.hThread),
-        )
-    };
+    let helper = Helper::start(&format!("{HELPER} {width} {height}"), false)
+        .map_err(|err| Unset::Failed(err.to_string()))?;
     let mut said = String::new();
-    let _ = std::fs::File::from(output).read_to_string(&mut said);
-    match process::wait(&child) {
+    let _ = { helper.output }.read_to_string(&mut said);
+    match process::wait(&helper.process) {
         0 => Ok(()),
         NOT_LISTED => Err(Unset::NotListed),
         _ => Err(Unset::Failed(said.trim().to_string())),
+    }
+}
+
+/// This agent run with other arguments in the console session, as
+/// LocalSystem, on `winsta0`, where it attaches to whichever desktop has
+/// input.
+pub struct Helper {
+    pub process: OwnedHandle,
+    /// Its stdout and stderr.
+    pub output: File,
+    /// Its stdin, when asked for.
+    pub input: Option<File>,
+}
+
+impl Helper {
+    pub fn start(args: &str, has_input: bool) -> std::io::Result<Self> {
+        let context = |what: &'static str| {
+            move |err: std::io::Error| std::io::Error::other(format!("{what}: {err}"))
+        };
+        // SAFETY: no arguments.
+        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        if session == u32::MAX {
+            return Err(std::io::Error::other(
+                "no session is attached to the console",
+            ));
+        }
+        let token = console_token(session).map_err(context("console token"))?;
+        let exe = std::env::current_exe()?;
+        let mut command_line = win::wide(&format!("\"{}\" {args}", exe.display()));
+        let (output, child_output) = process::pipe(false).map_err(context("pipe"))?;
+        let input = match has_input {
+            true => Some(process::pipe(true).map_err(context("pipe"))?),
+            false => None,
+        };
+        let mut desktop = win::wide("winsta0\\default");
+        // SAFETY: zeroed is a valid STARTUPINFOEXW.
+        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdOutput = child_output.as_raw_handle();
+        startup.StartupInfo.hStdError = child_output.as_raw_handle();
+        let mut handles = vec![child_output.as_raw_handle()];
+        if let Some((_, child_input)) = &input {
+            startup.StartupInfo.hStdInput = child_input.as_raw_handle();
+            handles.push(child_input.as_raw_handle());
+        }
+        // Only its own pipe ends, never another helper's or a command's.
+        let mut attributes = process::Attributes::new(handles, None)?;
+        startup.lpAttributeList = attributes.list();
+        // SAFETY: zeroed is a valid PROCESS_INFORMATION.
+        let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: every pointer is to a live local that outlives the call.
+        let ok = unsafe {
+            CreateProcessAsUserW(
+                token.as_raw_handle(),
+                std::ptr::null(),
+                command_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        };
+        if ok == 0 {
+            return Err(context("starting the helper")(win::last_io_error()));
+        }
+        // SAFETY: handles CreateProcessAsUserW returned to us.
+        let (process, _thread) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(info.hProcess),
+                OwnedHandle::from_raw_handle(info.hThread),
+            )
+        };
+        Ok(Self {
+            process,
+            output,
+            input: input.map(|(ours, _)| ours),
+        })
     }
 }
 
@@ -354,28 +391,6 @@ fn console_token(session: u32) -> std::io::Result<OwnedHandle> {
     Ok(primary)
 }
 
-/// A pipe whose write end the child inherits.
-fn pipe() -> std::io::Result<(OwnedHandle, OwnedHandle)> {
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: std::ptr::null_mut(),
-        bInheritHandle: 1,
-    };
-    let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
-    // SAFETY: the outputs are written.
-    win::check(unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) })?;
-    // SAFETY: CreatePipe returned two open handles.
-    let (read, write) = unsafe {
-        (
-            OwnedHandle::from_raw_handle(read),
-            OwnedHandle::from_raw_handle(write),
-        )
-    };
-    // SAFETY: `read` is open.
-    win::check(unsafe { SetHandleInformation(read.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) })?;
-    Ok((read, write))
-}
-
 /// The helper: `display-mode WIDTH HEIGHT`, in the console session.
 pub fn helper(args: &[String]) -> i32 {
     let (Some(width), Some(height)) = (
@@ -422,7 +437,7 @@ fn apply(width: u32, height: u32) -> Result<(), Unset> {
 
 /// Moves this thread to the desktop that has input. Display changes from
 /// any other desktop fail.
-fn attach_to_input_desktop() -> Result<(), String> {
+pub(super) fn attach_to_input_desktop() -> Result<(), String> {
     const GENERIC_ALL: u32 = 0x1000_0000;
     // SAFETY: plain flags.
     let desktop = unsafe { OpenInputDesktop(0, 0, GENERIC_ALL) };

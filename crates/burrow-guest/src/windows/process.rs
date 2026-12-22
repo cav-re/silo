@@ -278,7 +278,7 @@ pub fn ctrl_event_helper(pid: u32, event: &str) -> i32 {
 }
 
 /// An anonymous pipe, with the end the child gets made inheritable.
-fn pipe(child_reads: bool) -> std::io::Result<(File, OwnedHandle)> {
+pub(super) fn pipe(child_reads: bool) -> std::io::Result<(File, OwnedHandle)> {
     let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: both handles are owned below.
     win::check(unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) })?;
@@ -339,14 +339,14 @@ fn environment_block(env: &[(String, String)]) -> Vec<u16> {
 
 /// A `PROC_THREAD_ATTRIBUTE_LIST` and the values it points at, which must
 /// outlive the CreateProcess call.
-struct Attributes {
+pub(super) struct Attributes {
     buf: Vec<usize>,
     _handles: Box<[HANDLE]>,
     _hpc: Box<HPCON>,
 }
 
 impl Attributes {
-    fn new(handles: Vec<HANDLE>, hpc: Option<HPCON>) -> std::io::Result<Self> {
+    pub(super) fn new(handles: Vec<HANDLE>, hpc: Option<HPCON>) -> std::io::Result<Self> {
         let count = u32::from(!handles.is_empty()) + u32::from(hpc.is_some());
         let mut size = 0usize;
         // SAFETY: a size query.
@@ -391,7 +391,7 @@ impl Attributes {
         Ok(attributes)
     }
 
-    fn list(&mut self) -> *mut std::ffi::c_void {
+    pub(super) fn list(&mut self) -> *mut std::ffi::c_void {
         self.buf.as_mut_ptr().cast()
     }
 }

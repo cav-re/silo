@@ -35,9 +35,10 @@
 //! - `0x89` scroll: horizontal i16, vertical i16 in frame pixels, positive
 //!   right and down, then a phase u8: 1 when a gesture begins, 2 as it goes
 //!   on and 3 when it ends. A browser sends one a display frame at most,
-//!   and ends the gesture a short while after its last scroll. A macOS
-//!   guest scrolls by exactly that distance, as with a trackpad; other
-//!   guests turn a hi-res wheel a notch per 50 pixels.
+//!   and ends the gesture a short while after its last scroll. The agent of
+//!   a macOS guest scrolls by exactly that distance, as a trackpad does, and
+//!   a Windows guest's agent turns the wheel by fractions of a notch; other
+//!   guests turn a hi-res wheel. Either wheel turns a notch per 50 pixels.
 //!
 //! Frames are encoded only when part of the display changed, at most 60 a
 //! second, and only while few enough are unacknowledged, so a slow link or a

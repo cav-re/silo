@@ -77,6 +77,7 @@ pub fn main() {
             _ => usage(),
         },
         Some(crate::windows::display::HELPER) => crate::windows::display::helper(&args[1..]),
+        Some(crate::windows::scroll::HELPER) => crate::windows::scroll::helper(),
         None => match dispatch() {
             0 => 0,
             _ => run(false),

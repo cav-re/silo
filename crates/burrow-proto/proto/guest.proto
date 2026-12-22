@@ -33,9 +33,11 @@ service Guest {
   // sandbox can grow to and `maxcpus=` keeping those above its count
   // offline, where they stay parked in the hypervisor. Linux guests only.
   rpc SetCpus(SetCpusRequest) returns (SetCpusResponse);
-  // Scrolls the console user's desktop as a trackpad does, one event per
-  // message, until the stream ends. macOS guests whose agent may post events
-  // only; such an agent lists "scroll" in its health response.
+  // Scrolls the console's desktop by the pixel, one event per message, until
+  // the stream ends: as a trackpad does on macOS, and as wheel turns in
+  // fractions of a notch on Windows. macOS guests whose agent may post events
+  // and Windows guests with a display only; such an agent lists "scroll" in
+  // its health response.
   rpc Scroll(stream ScrollEvent) returns (ScrollResponse);
   // Mirrors the public Exec RPC. Deliberately a separate message set from
   // burrow.api.v1 so the guest protocol can version independently of the

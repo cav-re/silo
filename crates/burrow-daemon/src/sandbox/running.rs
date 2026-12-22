@@ -609,13 +609,17 @@ impl RunningSandbox {
         }
     }
 
-    /// A stream of scroll events to a macOS guest whose agent may post
-    /// them, as a trackpad's. The sender closes when the stream fails.
+    /// A stream of scroll events to a macOS or Windows guest whose agent
+    /// scrolls its desktop itself, by the pixel. The sender closes when the
+    /// stream fails.
     pub(super) async fn scroller(
         &self,
     ) -> Option<tokio::sync::mpsc::Sender<burrow_proto::guest::v1::ScrollEvent>> {
-        if self.guest_os().os() != burrow_vmm::GuestOs::MacOs
-            || *self.handshake.borrow() != Handshake::Done
+        let os = self.guest_os().os();
+        if !matches!(
+            os,
+            burrow_vmm::GuestOs::MacOs | burrow_vmm::GuestOs::Windows
+        ) || *self.handshake.borrow() != Handshake::Done
         {
             return None;
         }
