@@ -24,7 +24,7 @@ pub fn serve(args: &[String]) -> ! {
 
 fn run(args: &[String]) -> std::io::Result<()> {
     let limits = crate::Limits::from_args(args)?;
-    confine(&limits)?;
+    confine(&limits, None)?;
     // SAFETY: the parent hands these descriptors over open, and nothing
     // else in this process owns them.
     let (image, input, output) = unsafe {
@@ -38,13 +38,45 @@ fn run(args: &[String]) -> std::io::Result<()> {
     answer(image, input, output)
 }
 
+/// Names the Windows disk on descriptor 3, of the length and with the host
+/// name its arguments give after the limits, answers with what it did on
+/// descriptor 1 as JSON, and exits.
+pub fn name(args: &[String]) -> ! {
+    let named = (|| {
+        let limits = crate::Limits::from_args(args).map_err(|err| err.to_string())?;
+        let (Some(len), Some(host)) = (args.get(2).and_then(|len| len.parse().ok()), args.get(3))
+        else {
+            return Err("usage: disk-namer <memory-mib> <cpu-secs> <image-bytes> <host>".into());
+        };
+        confine(&limits, Some(len)).map_err(|err| format!("confining the namer: {err}"))?;
+        // SAFETY: the parent hands the image over open, and nothing else in
+        // this process owns it.
+        let image = unsafe { std::fs::File::from_raw_fd(IMAGE_FD) };
+        crate::winname::name(&image, len, host)
+    })();
+    let code = match named {
+        Ok(named) => {
+            let json = serde_json::to_vec(&named).expect("a result serializes");
+            match std::io::stdout().write_all(&json) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "{err}");
+            1
+        }
+    };
+    std::process::exit(code)
+}
+
 #[cfg(target_os = "linux")]
-fn confine(limits: &crate::Limits) -> std::io::Result<()> {
-    crate::confine::confine(limits)
+fn confine(limits: &crate::Limits, writes: Option<u64>) -> std::io::Result<()> {
+    crate::confine::confine(limits, writes)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn confine(_: &crate::Limits) -> std::io::Result<()> {
+fn confine(_: &crate::Limits, _: Option<u64>) -> std::io::Result<()> {
     Err(std::io::Error::other(
         "a disk reader confines itself with Linux facilities, and runs only on Linux",
     ))

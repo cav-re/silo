@@ -14,16 +14,24 @@
 //! link counts and extended attributes (`vendor/ext4-view`). It replays a
 //! journal in memory rather than ignoring it, so a disk whose guest was
 //! stopped mid-transaction reads as the guest would see it on its next boot.
+//!
+//! One thing is written rather than read: a Windows disk's computer name,
+//! set in its registry before the first boot ([`name_windows`]). The namer
+//! is confined the same way, and may write only to the image it is handed.
 
 mod client;
 #[cfg(target_os = "linux")]
 mod confine;
+mod gpt;
+mod hive;
 mod image;
 pub mod protocol;
 mod server;
+mod winname;
 
-pub use client::{Limits, Reader};
+pub use client::{Limits, Reader, name_windows};
 pub use image::Image;
+pub use winname::{Named, Names};
 
 /// Why a tar stopped when whoever took its chunks stopped taking them.
 pub const RECEIVER_GONE: &str = "the archive's receiver went away";
@@ -31,12 +39,17 @@ pub const RECEIVER_GONE: &str = "the archive's receiver went away";
 /// The argument burrowd is started with to be a reader.
 pub const SUBCOMMAND: &str = "disk-reader";
 
+/// The argument burrowd is started with to name a Windows disk.
+pub const NAMER: &str = "disk-namer";
+
 /// Becomes a reader and never returns when this process was started as one.
 /// Called first thing in `main`, before any thread exists: the seccomp
 /// filter a reader installs holds only the thread that installs it.
 pub fn run_if_reader() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some(SUBCOMMAND) {
-        server::serve(&args[2..]);
+    match args.get(1).map(String::as_str) {
+        Some(SUBCOMMAND) => server::serve(&args[2..]),
+        Some(NAMER) => server::name(&args[2..]),
+        _ => {}
     }
 }

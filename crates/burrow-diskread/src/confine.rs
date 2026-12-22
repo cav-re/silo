@@ -56,7 +56,9 @@ fn close_others() -> io::Result<()> {
     Ok(())
 }
 
-pub fn confine(limits: &Limits) -> io::Result<()> {
+/// Confines this process to its descriptors. `writes` is the image's length
+/// when the process may write to it, within that length.
+pub fn confine(limits: &Limits, writes: Option<u64>) -> io::Result<()> {
     close_others()?;
     let memory = limits.memory_mib << 20;
     limit(libc::RLIMIT_AS, memory, memory)?;
@@ -66,7 +68,8 @@ pub fn confine(limits: &Limits) -> io::Result<()> {
         (IMAGE_FD + 1) as u64,
         (IMAGE_FD + 1) as u64,
     )?;
-    limit(libc::RLIMIT_FSIZE, 0, 0)?;
+    let size = writes.unwrap_or(0);
+    limit(libc::RLIMIT_FSIZE, size, size)?;
     limit(libc::RLIMIT_CORE, 0, 0)?;
     // SAFETY: plain syscalls with no pointers but the null group list.
     unsafe {
@@ -80,7 +83,7 @@ pub fn confine(limits: &Limits) -> io::Result<()> {
         }
         check(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0))?;
     }
-    let filter = filter()
+    let filter = filter(writes.is_some())
         .and_then(BpfProgram::try_from)
         .map_err(io::Error::other)?;
     seccompiler::apply_filter(&filter).map_err(io::Error::other)
@@ -100,12 +103,16 @@ fn on_fd(fds: &[i32]) -> Result<Vec<SeccompRule>, seccompiler::BackendError> {
 }
 
 /// Reading requests and the image, writing answers and errors, and the
-/// memory, signal and exit calls the runtime makes. Anything else kills the
-/// process.
-fn filter() -> Result<SeccompFilter, seccompiler::BackendError> {
+/// memory, signal and exit calls the runtime makes; writing to the image,
+/// and flushing it, when `is_writer`. Anything else kills the process.
+fn filter(is_writer: bool) -> Result<SeccompFilter, seccompiler::BackendError> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     rules.insert(libc::SYS_read, on_fd(&[0])?);
     rules.insert(libc::SYS_pread64, on_fd(&[IMAGE_FD])?);
+    if is_writer {
+        rules.insert(libc::SYS_pwrite64, on_fd(&[IMAGE_FD])?);
+        rules.insert(libc::SYS_fdatasync, on_fd(&[IMAGE_FD])?);
+    }
     rules.insert(libc::SYS_write, on_fd(&[1, 2])?);
     // What a debug build's descriptor drop asks before closing.
     rules.insert(
@@ -151,7 +158,12 @@ mod tests {
     /// Runs `then` in a child under the filter and returns the signal that
     /// ended it, or 0 for a clean exit.
     fn under_filter(then: fn()) -> i32 {
-        let program = BpfProgram::try_from(filter().unwrap()).unwrap();
+        under(false, then)
+    }
+
+    /// [`under_filter`], for a writer when `is_writer`.
+    fn under(is_writer: bool, then: fn()) -> i32 {
+        let program = BpfProgram::try_from(filter(is_writer).unwrap()).unwrap();
         // SAFETY: the child makes only raw syscalls before it exits.
         unsafe {
             let pid = libc::fork();
@@ -205,6 +217,21 @@ mod tests {
         assert_eq!(
             under_filter(|| unsafe {
                 libc::read(IMAGE_FD, std::ptr::null_mut(), 0);
+            }),
+            libc::SIGSYS
+        );
+    }
+
+    #[test]
+    fn only_a_writer_may_write_to_the_image() {
+        let write = || unsafe {
+            libc::pwrite(IMAGE_FD, std::ptr::null(), 0, 0);
+        };
+        assert_eq!(under(false, write), libc::SIGSYS);
+        assert_eq!(under(true, write), 0);
+        assert_eq!(
+            under(true, || unsafe {
+                libc::pwrite(5, std::ptr::null(), 0, 0);
             }),
             libc::SIGSYS
         );

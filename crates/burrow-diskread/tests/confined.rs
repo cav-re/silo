@@ -116,8 +116,25 @@ mod linux {
             let err = starved.list("/").await.unwrap_err();
             assert!(err.contains("the disk reader"), "{err}");
             let _ = std::fs::remove_file(junk);
+
+            let windows = fixture("windows.img");
+            let named =
+                burrow_diskread::name_windows(&exe, &windows, "sbx-confined", Limits::default())
+                    .await
+                    .unwrap();
+            assert_eq!(named.was, "WIN-TEMPLATE");
+            let named =
+                burrow_diskread::name_windows(&exe, &windows, "sbx-again", Limits::default())
+                    .await
+                    .unwrap();
+            assert_eq!(named.was, "SBX-CONFINED");
+            let err = burrow_diskread::name_windows(&exe, &image, "sbx-x", Limits::default())
+                .await
+                .unwrap_err();
+            assert!(err.contains("no GPT"), "{err}");
+            let _ = std::fs::remove_file(windows);
         });
         let _ = std::fs::remove_file(image);
-        println!("confined reader: ok");
+        println!("confined reader and namer: ok");
     }
 }

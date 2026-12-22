@@ -43,6 +43,74 @@ impl Limits {
     }
 }
 
+/// Gives the Windows installation on the disk image at `image` the computer
+/// name `host` from its first boot, in a namer started from `exe` and
+/// confined as a reader is, handed the image open for writing.
+pub async fn name_windows(
+    exe: &Path,
+    image: &Path,
+    host: &str,
+    limits: Limits,
+) -> Result<crate::Named, String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(image)
+        .map_err(|err| format!("opening the disk: {err}"))?;
+    let len = file
+        .metadata()
+        .map_err(|err| format!("reading the disk: {err}"))?
+        .len();
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .arg(crate::NAMER)
+        .args(limits.to_args())
+        .arg(len.to_string())
+        .arg(host)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    hand_over(&mut command, &file);
+    let output = command
+        .spawn()
+        .map_err(|err| format!("starting the disk namer: {err}"))?
+        .wait_with_output()
+        .await
+        .map_err(|err| format!("running the disk namer: {err}"))?;
+    drop(file);
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(4096)])
+            .trim()
+            .to_string();
+        return Err(match said.is_empty() {
+            true => format!("the disk namer {}", describe(output.status)),
+            false => said,
+        });
+    }
+    serde_json::from_slice(&output.stdout).map_err(|err| format!("the disk namer answered: {err}"))
+}
+
+/// Has `command`'s child find `file` at the image's descriptor.
+fn hand_over(command: &mut tokio::process::Command, file: &std::fs::File) {
+    let fd = file.as_raw_fd();
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            let target = crate::server::IMAGE_FD;
+            let rc = match fd == target {
+                true => libc::fcntl(fd, libc::F_SETFD, 0),
+                false => libc::dup2(fd, target),
+            };
+            match rc < 0 {
+                true => Err(std::io::Error::last_os_error()),
+                false => Ok(()),
+            }
+        });
+    }
+}
+
 /// A running reader, which goes when this is dropped.
 pub struct Reader {
     child: tokio::process::Child,
@@ -55,7 +123,6 @@ impl Reader {
     /// open read-only.
     pub fn spawn(exe: &Path, image: &Path, limits: Limits) -> std::io::Result<Self> {
         let image = std::fs::File::open(image)?;
-        let fd = image.as_raw_fd();
         let mut command = tokio::process::Command::new(exe);
         command
             .arg(crate::SUBCOMMAND)
@@ -65,20 +132,7 @@ impl Reader {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // SAFETY: only async-signal-safe calls between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                let target = crate::server::IMAGE_FD;
-                let rc = match fd == target {
-                    true => libc::fcntl(fd, libc::F_SETFD, 0),
-                    false => libc::dup2(fd, target),
-                };
-                match rc < 0 {
-                    true => Err(std::io::Error::last_os_error()),
-                    false => Ok(()),
-                }
-            });
-        }
+        hand_over(&mut command, &image);
         let mut child = command.spawn()?;
         drop(image);
         let requests = child.stdin.take().expect("stdin is piped");
