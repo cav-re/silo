@@ -11,7 +11,14 @@ pub async fn run(mut client: Client, command: TemplatesCommand) -> anyhow::Resul
         TemplatesCommand::Ls { warm: false } => list_templates(&mut client).await?,
         TemplatesCommand::Ls { warm: true } => list_warm_shapes(&mut client).await?,
         TemplatesCommand::Show { name } => show_template(&mut client, name).await?,
-        TemplatesCommand::Build(args) => build_template(&mut client, args.request()?).await?,
+        TemplatesCommand::Build(args) => {
+            let (request, migration) = args.request()?;
+            let request = match migration {
+                Some(from) => crate::migrate::prepare(&mut client, request, from).await?,
+                None => request,
+            };
+            build_template(&mut client, request).await?
+        }
         TemplatesCommand::Rm { name } => {
             client
                 .delete_template(api::DeleteTemplateRequest { name: name.clone() })
@@ -35,9 +42,9 @@ pub enum TemplatesCommand {
     /// build.
     Show { name: String },
     /// Build a template from a source: an OCI image, an installed operating
-    /// system's disk, another template with steps, a macOS restore image or
-    /// Microsoft's Windows installer. Each source takes only the options
-    /// that apply to it.
+    /// system's disk, a libvirt or KubeVirt VM, another template with steps,
+    /// a macOS restore image or Microsoft's Windows installer. Each source
+    /// takes only the options that apply to it.
     Build(Box<BuildArgs>),
     /// Remove a template, or one tag of it as `name:tag`. Builds no tag
     /// keeps are dropped once nothing uses them.
@@ -59,10 +66,15 @@ enum BuildSource {
     Ipsw(String),
     /// `windows:EDITION`.
     Windows(String),
+    /// `libvirt:DOMAIN`: a libvirt domain, migrated as a disk template.
+    Libvirt(String),
+    /// `kubevirt:NAMESPACE/VM`: a KubeVirt VirtualMachine, migrated as a disk
+    /// template.
+    Kubevirt(String),
 }
 
-const SOURCE_KINDS: &str =
-    "image:REF, disk:FILE|URL, template:NAME[:TAG], ipsw:PATH|latest or windows:EDITION";
+const SOURCE_KINDS: &str = "image:REF, disk:FILE|URL, template:NAME[:TAG], ipsw:PATH|latest, \
+                            windows:EDITION, libvirt:DOMAIN or kubevirt:NAMESPACE/VM";
 
 fn parse_build_source(text: &str) -> Result<BuildSource, String> {
     let (kind, reference) = text.split_once(':').unwrap_or(("", text));
@@ -72,6 +84,8 @@ fn parse_build_source(text: &str) -> Result<BuildSource, String> {
         "template" => BuildSource::Template,
         "ipsw" => BuildSource::Ipsw,
         "windows" => BuildSource::Windows,
+        "libvirt" => BuildSource::Libvirt,
+        "kubevirt" => BuildSource::Kubevirt,
         _ => {
             return Err(format!(
                 "{text:?} names no source kind; give one of {SOURCE_KINDS} (an OCI image is \
@@ -94,8 +108,11 @@ pub struct BuildArgs {
     /// and a Kit set to a name derived from its digests.
     name: Option<String>,
     /// What the template is made from: image:REF, disk:FILE|URL,
-    /// template:NAME[:TAG], ipsw:PATH|latest or windows:EDITION. Repeat
-    /// image: sources to compose a Docker Sandbox Kit set.
+    /// template:NAME[:TAG], ipsw:PATH|latest, windows:EDITION,
+    /// libvirt:DOMAIN or kubevirt:NAMESPACE/VM. Repeat image: sources to
+    /// compose a Docker Sandbox Kit set. A libvirt or KubeVirt VM is
+    /// migrated: its boot disk becomes a disk template, named after the VM
+    /// unless NAME is given.
     #[arg(long = "from", required = true, value_parser = parse_build_source)]
     sources: Vec<BuildSource>,
     /// Shell command to run in the build, in order, on an image or template
@@ -111,12 +128,13 @@ pub struct BuildArgs {
     /// it without this.
     #[arg(long)]
     systemd: bool,
-    /// Pull an image source with the registry credential in this secret,
-    /// stored with `burrow secret set-registry` for the build's lessee.
-    /// Repeatable, one per registry.
+    /// Pull an image source, or a KubeVirt VM's containerDisk, with the
+    /// registry credential in this secret, stored with `burrow secret
+    /// set-registry` for the build's lessee. Repeatable, one per registry.
     #[arg(long = "registry-secret")]
     registry_secrets: Vec<String>,
-    /// The operating system on a disk source. Required with one.
+    /// The operating system on a disk source. Required with one; a
+    /// migrated VM's is taken from its metadata where it names one.
     #[arg(long = "os", value_enum)]
     os: Option<DiskOs>,
     /// How a disk template boots. `kernel`, the default for Linux, boots the
@@ -126,10 +144,10 @@ pub struct BuildArgs {
     /// Hypervisor; it is the only boot method for Windows.
     #[arg(long, value_enum)]
     boot: Option<DiskBoot>,
-    /// The disk source already runs the agent as a service, so the node
-    /// leaves it as it is. Without it the node installs its agent into a
-    /// Linux disk's root filesystem and disables the image's cloud-init. A
-    /// Windows disk has to run the agent already.
+    /// The disk source or migrated VM already runs the agent as a service,
+    /// so the node leaves its disk as it is. Without it the node installs
+    /// its agent into a Linux disk's root filesystem and disables the
+    /// image's cloud-init. A Windows disk has to run the agent already.
     #[arg(long = "agent-installed")]
     agent_installed: bool,
     /// SHA-256 of the disk source or of the Windows --iso. The node checks
@@ -137,9 +155,22 @@ pub struct BuildArgs {
     #[arg(long)]
     sha256: Option<String>,
     /// The node holding a disk or --iso file in its imports directory
-    /// (`<data-dir>/imports`), which runs the build.
+    /// (`<data-dir>/imports`), which runs the build, or the node a migrated
+    /// VM's disk is sent to.
     #[arg(long)]
     node: Option<String>,
+    /// The libvirt connection a libvirt: domain is read from, as virsh takes
+    /// it: qemu:///system, the default, or qemu+ssh://HOST/system.
+    #[arg(long)]
+    connect: Option<String>,
+    /// The kubeconfig a kubevirt: VM is read with, as kubectl takes it.
+    /// Defaults to kubectl's own.
+    #[arg(long)]
+    kubeconfig: Option<String>,
+    /// The kubeconfig context a kubevirt: VM is read with. Defaults to the
+    /// current one.
+    #[arg(long)]
+    context: Option<String>,
     /// Windows installer ISO in place of the edition's evaluation media: an
     /// https URL, or a file name in --node's imports directory.
     #[arg(long)]
@@ -215,10 +246,11 @@ pub struct BuildArgs {
 }
 
 impl BuildArgs {
-    /// The request these arguments describe. A flag the source does not take
-    /// is refused here, naming the source; the rest is checked by the
-    /// orchestrator.
-    fn request(self) -> anyhow::Result<api::BuildTemplateRequest> {
+    /// The request these arguments describe, and the VM it migrates, whose
+    /// disk the request's disk source does not name yet. A flag the source
+    /// does not take is refused here, naming the source; the rest is checked
+    /// by the orchestrator.
+    fn request(self) -> anyhow::Result<(api::BuildTemplateRequest, Option<crate::migrate::From>)> {
         use api::build_template_request::Source;
         let refuse = |flag: &str, kinds: &str| -> anyhow::Result<()> {
             anyhow::bail!("{flag} goes with {kinds} source")
@@ -237,13 +269,26 @@ impl BuildArgs {
         let is_disk = matches!(source, BuildSource::Disk(_));
         let is_windows = matches!(source, BuildSource::Windows(_));
         let is_image = matches!(source, BuildSource::Image(_));
+        let is_libvirt = matches!(source, BuildSource::Libvirt(_));
+        let is_kubevirt = matches!(source, BuildSource::Kubevirt(_));
         for (set, flag) in [
             (self.os.is_some(), "--os"),
             (self.boot.is_some(), "--boot"),
             (self.agent_installed, "--agent-installed"),
         ] {
-            if set && !is_disk {
-                refuse(flag, "a disk:")?;
+            if set && !is_disk && !is_libvirt && !is_kubevirt {
+                refuse(flag, "a disk:, libvirt: or kubevirt:")?;
+            }
+        }
+        if self.connect.is_some() && !is_libvirt {
+            refuse("--connect", "a libvirt:")?;
+        }
+        for (set, flag) in [
+            (self.kubeconfig.is_some(), "--kubeconfig"),
+            (self.context.is_some(), "--context"),
+        ] {
+            if set && !is_kubevirt {
+                refuse(flag, "a kubevirt:")?;
             }
         }
         for (set, flag) in [
@@ -258,8 +303,8 @@ impl BuildArgs {
                 refuse(flag, "a windows:")?;
             }
         }
-        if !self.registry_secrets.is_empty() && !is_image {
-            refuse("--registry-secret", "an image:")?;
+        if !self.registry_secrets.is_empty() && !is_image && !is_kubevirt {
+            refuse("--registry-secret", "an image: or kubevirt:")?;
         }
         if self.sha256.is_some() && !is_disk && !is_windows {
             refuse("--sha256", "a disk: or windows:")?;
@@ -269,6 +314,15 @@ impl BuildArgs {
             false => (String::new(), reference),
         };
         let mut name = self.name;
+        let mut migration = None;
+        let migrated = |os: Option<DiskOs>, boot: Option<DiskBoot>| {
+            Source::Disk(api::DiskSource {
+                guest_os: os.map(DiskOs::as_str).unwrap_or_default().to_string(),
+                boot: boot.map(DiskBoot::as_str).unwrap_or_default().to_string(),
+                is_agent_installed: self.agent_installed,
+                ..Default::default()
+            })
+        };
         let source = match source {
             BuildSource::Image(_) if sources.len() > 1 => Source::Image(api::ImageSource {
                 refs: sources
@@ -303,10 +357,39 @@ impl BuildArgs {
                         .unwrap_or_default()
                         .to_string(),
                     is_agent_installed: self.agent_installed,
+                    ..Default::default()
                 })
             }
             BuildSource::Template(reference) => {
                 Source::Template(api::TemplateSource { name: reference })
+            }
+            BuildSource::Libvirt(domain) => {
+                migration = Some(crate::migrate::From::Libvirt {
+                    domain,
+                    uri: self
+                        .connect
+                        .unwrap_or_else(|| crate::migrate::libvirt::DEFAULT_URI.into()),
+                });
+                migrated(self.os, self.boot)
+            }
+            BuildSource::Kubevirt(reference) => {
+                let Some((namespace, vm)) = reference
+                    .split_once('/')
+                    .filter(|(namespace, vm)| !namespace.is_empty() && !vm.is_empty())
+                else {
+                    anyhow::bail!("name the VM as kubevirt:NAMESPACE/VM, not {reference:?}");
+                };
+                migration = Some(crate::migrate::From::Kubevirt {
+                    namespace: namespace.into(),
+                    name: vm.into(),
+                    kubeconfig: self.kubeconfig,
+                    context: self.context,
+                });
+                let mut source = migrated(self.os, self.boot);
+                if let Source::Disk(disk) = &mut source {
+                    disk.registry_secrets = self.registry_secrets;
+                }
+                source
             }
             BuildSource::Ipsw(reference) => Source::Ipsw(match reference.as_str() {
                 "latest" => api::IpswSource {
@@ -334,10 +417,10 @@ impl BuildArgs {
             }
         };
         let is_kit_set = matches!(&source, Source::Image(image) if image.refs.len() > 1);
-        if name.is_none() && !is_kit_set {
+        if name.is_none() && !is_kit_set && migration.is_none() {
             anyhow::bail!("name the template: burrow templates build NAME --from ...");
         }
-        Ok(api::BuildTemplateRequest {
+        let request = api::BuildTemplateRequest {
             name: name.unwrap_or_default(),
             source: Some(source),
             steps: self
@@ -358,7 +441,8 @@ impl BuildArgs {
             lessee: self.lessee.unwrap_or_default(),
             node_labels: parse_pairs("--node-label", &self.node_labels)?,
             node_id: self.node.unwrap_or_default(),
-        })
+        };
+        Ok((request, migration))
     }
 }
 
@@ -721,8 +805,11 @@ mod tests {
         assert_eq!(warm_column(&[shape(2, Ready), shape(2, Queued)]), "2x4096");
     }
 
-    /// The request `templates build ARGS...` sends, or why it is refused.
-    fn build(args: &[&str]) -> anyhow::Result<api::BuildTemplateRequest> {
+    /// The request `templates build ARGS...` sends, and the VM it migrates,
+    /// or why it is refused.
+    fn prepared(
+        args: &[&str],
+    ) -> anyhow::Result<(api::BuildTemplateRequest, Option<crate::migrate::From>)> {
         let argv = ["burrow", "templates", "build"].iter().chain(args);
         let Command::Templates(TemplatesCommand::Build(build)) = Args::try_parse_from(argv)
             .map_err(anyhow::Error::from)?
@@ -731,6 +818,99 @@ mod tests {
             panic!("not a build");
         };
         build.request()
+    }
+
+    fn build(args: &[&str]) -> anyhow::Result<api::BuildTemplateRequest> {
+        prepared(args).map(|(request, _)| request)
+    }
+
+    /// A VM is named with its connection, and the request carries what the
+    /// command line says about its disk; the VM fills in the rest.
+    #[test]
+    fn a_vm_is_migrated_with_its_connection_and_disk_flags() {
+        use api::build_template_request::Source;
+        let (request, from) = prepared(&[
+            "--from",
+            "libvirt:web01",
+            "--connect",
+            "qemu+ssh://kvm1/system",
+            "--boot",
+            "firmware",
+        ])
+        .unwrap();
+        assert_eq!(
+            from,
+            Some(crate::migrate::From::Libvirt {
+                domain: "web01".into(),
+                uri: "qemu+ssh://kvm1/system".into(),
+            })
+        );
+        assert!(request.name.is_empty());
+        let Some(Source::Disk(disk)) = request.source else {
+            panic!("not a disk");
+        };
+        assert_eq!(
+            (disk.guest_os.as_str(), disk.boot.as_str()),
+            ("", "firmware")
+        );
+        let (_, from) = prepared(&["--from", "libvirt:web01"]).unwrap();
+        assert!(
+            matches!(from, Some(crate::migrate::From::Libvirt { uri, .. }) if uri == "qemu:///system")
+        );
+
+        let (request, from) = prepared(&[
+            "fedora",
+            "--from",
+            "kubevirt:apps/fedora",
+            "--context",
+            "prod",
+            "--registry-secret",
+            "quay",
+            "--os",
+            "linux",
+            "--agent-installed",
+        ])
+        .unwrap();
+        assert_eq!(
+            from,
+            Some(crate::migrate::From::Kubevirt {
+                namespace: "apps".into(),
+                name: "fedora".into(),
+                kubeconfig: None,
+                context: Some("prod".into()),
+            })
+        );
+        assert_eq!(request.name, "fedora");
+        let Some(Source::Disk(disk)) = request.source else {
+            panic!("not a disk");
+        };
+        assert_eq!(disk.registry_secrets, ["quay"]);
+        assert_eq!(disk.guest_os, "linux");
+        assert!(disk.is_agent_installed);
+
+        for args in [
+            &["--from", "kubevirt:fedora"][..],
+            &["--from", "kubevirt:apps/"],
+            &["--from", "libvirt:web01", "--context", "prod"],
+            &[
+                "--from",
+                "kubevirt:apps/fedora",
+                "--connect",
+                "qemu:///system",
+            ],
+            &["--from", "libvirt:web01", "--registry-secret", "quay"],
+            &[
+                "t",
+                "--from",
+                "disk:noble.raw",
+                "--os",
+                "linux",
+                "--kubeconfig",
+                "k",
+            ],
+        ] {
+            assert!(prepared(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

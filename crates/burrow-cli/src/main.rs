@@ -20,6 +20,7 @@ mod cmd;
 mod display;
 mod exit;
 mod format;
+mod migrate;
 mod parse;
 mod term;
 mod timing;

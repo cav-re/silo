@@ -1,0 +1,543 @@
+//! Migrating a VM from libvirt or KubeVirt into a disk template.
+//!
+//! Each source reads its VM's definition with the tool its operators already
+//! use, `virsh` or `kubectl`, so every connection and credential they have
+//! configured works unchanged, and maps it to a [`Vm`]. The boot disk then
+//! becomes a disk source: a containerDisk image the node pulls, or the disk's
+//! contents streamed to the node, flattened from its qcow2 backing chain and
+//! without its zeros. What does not carry over is reported, never dropped
+//! silently.
+
+use std::fmt::Write as _;
+
+use burrow_proto::api::v1 as api;
+
+use crate::client::Client;
+
+use api::build_template_request::Source;
+
+pub mod kubevirt;
+pub mod libvirt;
+mod upload;
+
+pub use upload::{Feed, import};
+
+/// The operating system on a VM's disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Linux,
+    Windows,
+}
+
+impl Os {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+/// How a template boots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boot {
+    Kernel,
+    Firmware,
+}
+
+impl Boot {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Kernel => "kernel",
+            Self::Firmware => "firmware",
+        }
+    }
+}
+
+/// The firmware a VM boots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Firmware {
+    Bios,
+    Uefi { is_secure_boot: bool },
+}
+
+/// A source VM, as far as a template takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vm {
+    /// Where the VM is, for the summary: `libvirt domain web01`.
+    pub what: String,
+    /// The VM's name, the template's when none is given.
+    pub name: String,
+    /// The OS the VM's metadata names, and where that came from.
+    pub os: Option<(Os, String)>,
+    pub firmware: Firmware,
+    pub is_tpm: bool,
+    pub vcpus: u32,
+    pub mem_mib: u64,
+    /// The VM runs, so its disk is in use.
+    pub is_running: bool,
+    /// The boot disk, for the summary, and the bus the guest sees it on.
+    pub boot_disk: String,
+    pub boot_bus: String,
+    /// Whether every network interface is virtio, if the VM has any.
+    pub is_virtio_net: Option<bool>,
+    /// What the template does not carry over, one line each.
+    pub dropped: Vec<String>,
+}
+
+/// What the command line says about the template, over what the VM says.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Choices {
+    pub os: Option<Os>,
+    pub boot: Option<Boot>,
+    pub is_agent_installed: bool,
+    pub is_tpm: bool,
+}
+
+/// What the template is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decided {
+    pub os: Os,
+    pub boot: Boot,
+    pub is_tpm: bool,
+    pub is_agent_installed: bool,
+    /// What a sandbox of the template may need done, one line each.
+    pub warnings: Vec<String>,
+}
+
+/// Decides the template `vm` makes with `choices`, refusing a VM that could
+/// not boot as one.
+pub fn decide(vm: &Vm, choices: Choices) -> anyhow::Result<Decided> {
+    let Some(os) = choices.os.or(vm.os.as_ref().map(|(os, _)| *os)) else {
+        anyhow::bail!(
+            "the {} names no operating system; give it with --os linux|windows",
+            vm.what
+        );
+    };
+    let boot = choices.boot.unwrap_or(match os {
+        Os::Linux => Boot::Kernel,
+        Os::Windows => Boot::Firmware,
+    });
+    let mut warnings = Vec::new();
+    match (os, boot, vm.firmware) {
+        (Os::Windows, Boot::Kernel, _) => {
+            anyhow::bail!("a Windows template boots by firmware; --boot kernel is for Linux")
+        }
+        (Os::Windows, Boot::Firmware, Firmware::Bios) => anyhow::bail!(
+            "the {} boots Windows by BIOS, and a Windows template boots by UEFI firmware; \
+             convert its disk to GPT with mbr2gpt and boot it by UEFI first",
+            vm.what
+        ),
+        (Os::Linux, Boot::Firmware, Firmware::Bios) => anyhow::bail!(
+            "the {} boots by BIOS, and firmware boot is UEFI; boot it by kernel, the default, \
+             which needs no bootloader",
+            vm.what
+        ),
+        (
+            _,
+            Boot::Firmware,
+            Firmware::Uefi {
+                is_secure_boot: true,
+            },
+        ) => warnings
+            .push("the VM boots with Secure Boot; sandboxes boot its bootloader without it".into()),
+        _ => {}
+    }
+    if os == Os::Windows {
+        if !choices.is_agent_installed {
+            anyhow::bail!(
+                "a Windows disk has to run the agent already: install the Cav Silo agent as a \
+                 service in the VM, shut it down, and migrate it with --agent-installed"
+            );
+        }
+        if vm.boot_bus != "virtio" {
+            anyhow::bail!(
+                "the {} boots Windows from a {} disk, and a sandbox's disk is virtio; install the \
+                 virtio-win drivers in the VM, move its boot disk to the virtio bus, and \
+                 migrate it again",
+                vm.what,
+                vm.boot_bus
+            );
+        }
+        if vm.is_virtio_net == Some(false) {
+            warnings.push(
+                "the VM's network interfaces are not virtio; sandboxes have no network until \
+                 the virtio-win network driver is installed"
+                    .into(),
+            );
+        }
+    }
+    Ok(Decided {
+        os,
+        boot,
+        is_tpm: vm.is_tpm || choices.is_tpm,
+        is_agent_installed: choices.is_agent_installed,
+        warnings,
+    })
+}
+
+/// What the migration maps and what it leaves behind, for the operator to
+/// read before anything is copied.
+pub fn summary(vm: &Vm, decided: &Decided) -> String {
+    let mut text = format!("migrating the {}\n", vm.what);
+    let mut line = |key: &str, value: String| {
+        let _ = writeln!(text, "  {key:<9} {value}");
+    };
+    line(
+        "os",
+        match &vm.os {
+            Some((os, from)) if *os == decided.os => format!("{} ({from})", os.as_str()),
+            _ => format!("{} (as given)", decided.os.as_str()),
+        },
+    );
+    let firmware = match vm.firmware {
+        Firmware::Bios => "BIOS",
+        Firmware::Uefi {
+            is_secure_boot: false,
+        } => "UEFI",
+        Firmware::Uefi {
+            is_secure_boot: true,
+        } => "UEFI with Secure Boot",
+    };
+    line(
+        "boot",
+        match decided.boot {
+            Boot::Kernel => format!("{firmware} VM, booted by the node's kernel"),
+            Boot::Firmware => format!("{firmware} VM, booted by UEFI firmware"),
+        },
+    );
+    line("disk", format!("{} on {}", vm.boot_disk, vm.boot_bus));
+    line(
+        "agent",
+        match decided.is_agent_installed {
+            true => "already installed in the disk".into(),
+            false => "installed by the build, which disables cloud-init".into(),
+        },
+    );
+    if decided.is_tpm {
+        line("tpm", "a TPM 2.0 for each sandbox".into());
+    }
+    line(
+        "shape",
+        format!(
+            "{} vCPUs, {} MiB; templates have no shape, so create with --vcpus {} --mem-mib {}",
+            vm.vcpus, vm.mem_mib, vm.vcpus, vm.mem_mib
+        ),
+    );
+    for warning in &decided.warnings {
+        let _ = writeln!(text, "  warning: {warning}");
+    }
+    if !vm.dropped.is_empty() {
+        text.push_str("not migrated:\n");
+        for dropped in &vm.dropped {
+            let _ = writeln!(text, "  - {dropped}");
+        }
+    }
+    text
+}
+
+/// The disk source `decided` describes, naming no disk yet.
+pub fn disk_source(decided: &Decided) -> api::DiskSource {
+    api::DiskSource {
+        guest_os: decided.os.as_str().into(),
+        boot: decided.boot.as_str().into(),
+        is_agent_installed: decided.is_agent_installed,
+        ..Default::default()
+    }
+}
+
+/// The VM a migration reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum From {
+    Libvirt {
+        domain: String,
+        uri: String,
+    },
+    Kubevirt {
+        namespace: String,
+        name: String,
+        kubeconfig: Option<String>,
+        context: Option<String>,
+    },
+}
+
+/// Reads the VM `from` names, prints what it maps to, and returns
+/// `request`, whose disk source names no disk, building a template of it:
+/// its disk streamed to a node, or a containerDisk image any node pulls.
+pub async fn prepare(
+    client: &mut Client,
+    mut request: api::BuildTemplateRequest,
+    from: From,
+) -> anyhow::Result<api::BuildTemplateRequest> {
+    let Some(Source::Disk(given)) = request.source.clone() else {
+        anyhow::bail!("a migration builds a disk template");
+    };
+    let choices = Choices {
+        os: match given.guest_os.as_str() {
+            "linux" => Some(Os::Linux),
+            "windows" => Some(Os::Windows),
+            _ => None,
+        },
+        boot: match given.boot.as_str() {
+            "kernel" => Some(Boot::Kernel),
+            "firmware" => Some(Boot::Firmware),
+            _ => None,
+        },
+        is_agent_installed: given.is_agent_installed,
+        is_tpm: request.is_tpm,
+    };
+    match from {
+        From::Libvirt { domain, uri } => {
+            let virsh = libvirt::Virsh::new(&uri);
+            let (xml, is_running) = virsh.domain(&domain)?;
+            let (vm, disk) = libvirt::parse(&xml, is_running)?;
+            let decided = decide(&vm, choices)?;
+            print!("{}", summary(&vm, &decided));
+            if vm.is_running {
+                anyhow::bail!(
+                    "the {} is running, so its disk is in use; shut it down (virsh -c {uri} \
+                     shutdown {domain}) and migrate it again",
+                    vm.what
+                );
+            }
+            fill(&mut request, &vm, &decided, disk_source(&decided));
+            let scratch =
+                std::env::temp_dir().join(format!("cav-silo-migrate-{}", uuid::Uuid::new_v4()));
+            let opened = {
+                let scratch = scratch.clone();
+                tokio::task::spawn_blocking(move || libvirt::open_disk(&virsh, &disk, &scratch))
+                    .await?
+            };
+            let imported = match opened {
+                Ok(image) => import(client, &request, Feed::Image(image)).await,
+                Err(err) => Err(err),
+            };
+            let _ = std::fs::remove_dir_all(&scratch);
+            uploaded(request, imported?)
+        }
+        From::Kubevirt {
+            namespace,
+            name,
+            kubeconfig,
+            context,
+        } => {
+            let kubectl = kubevirt::Kubectl::new(kubeconfig, context);
+            let (vm, disk) = kubevirt::parse(&kubevirt::read_vm(&kubectl, &namespace, &name)?)?;
+            let decided = decide(&vm, choices)?;
+            print!("{}", summary(&vm, &decided));
+            match disk {
+                kubevirt::BootDisk::Image(image) => {
+                    if !request.node_id.is_empty() {
+                        anyhow::bail!(
+                            "--node names the node holding a disk, and a containerDisk is pulled \
+                             by the node the build is placed on; use --node-label"
+                        );
+                    }
+                    fill(
+                        &mut request,
+                        &vm,
+                        &decided,
+                        api::DiskSource {
+                            image,
+                            registry_secrets: given.registry_secrets,
+                            ..disk_source(&decided)
+                        },
+                    );
+                    Ok(request)
+                }
+                kubevirt::BootDisk::Claim(claim) => {
+                    if vm.is_running {
+                        anyhow::bail!(
+                            "the {} is running, so its disk is in use; stop it (virtctl stop \
+                             {name} -n {namespace}) and migrate it again",
+                            vm.what
+                        );
+                    }
+                    if !given.registry_secrets.is_empty() {
+                        anyhow::bail!(
+                            "--registry-secret is for a containerDisk, and the {} boots from \
+                             claim {claim}",
+                            vm.what
+                        );
+                    }
+                    fill(&mut request, &vm, &decided, disk_source(&decided));
+                    let size = kubevirt::claim_bytes(&kubectl, &namespace, &claim);
+                    eprintln!("exporting claim {claim}");
+                    let export = kubevirt::Export::create(&kubectl, &namespace, &claim)?;
+                    let body = export.open(std::time::Duration::from_secs(2))?;
+                    let imported = import(client, &request, Feed::Stream(body, size)).await;
+                    drop(export);
+                    uploaded(request, imported?)
+                }
+            }
+        }
+    }
+}
+
+/// Names the template after the VM unless it is named, and gives it
+/// `disk` and the TPM decided.
+fn fill(
+    request: &mut api::BuildTemplateRequest,
+    vm: &Vm,
+    decided: &Decided,
+    disk: api::DiskSource,
+) {
+    if request.name.is_empty() {
+        request.name = template_name(&vm.name);
+    }
+    request.is_tpm = decided.is_tpm;
+    request.source = Some(Source::Disk(disk));
+}
+
+/// `request` building from the disk `imported` names.
+fn uploaded(
+    mut request: api::BuildTemplateRequest,
+    imported: api::ImportDiskResponse,
+) -> anyhow::Result<api::BuildTemplateRequest> {
+    if let Some(Source::Disk(disk)) = &mut request.source {
+        disk.upload = imported.upload;
+    }
+    request.node_id = imported.node_id;
+    Ok(request)
+}
+
+/// A template name made from a VM's, whose other characters become dashes.
+pub fn template_name(vm: &str) -> String {
+    let name: String = vm
+        .chars()
+        .map(
+            |c| match c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                true => c,
+                false => '-',
+            },
+        )
+        .collect();
+    name.trim_start_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn vm() -> Vm {
+        Vm {
+            what: "libvirt domain web01".into(),
+            name: "web01".into(),
+            os: Some((Os::Linux, "libosinfo http://ubuntu.com/ubuntu/24.04".into())),
+            firmware: Firmware::Bios,
+            is_tpm: false,
+            vcpus: 2,
+            mem_mib: 4096,
+            is_running: false,
+            boot_disk: "vda".into(),
+            boot_bus: "virtio".into(),
+            is_virtio_net: Some(true),
+            dropped: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_linux_vm_boots_by_kernel_whatever_its_firmware() {
+        let decided = decide(&vm(), Choices::default()).unwrap();
+        assert_eq!((decided.os, decided.boot), (Os::Linux, Boot::Kernel));
+        assert!(!decided.is_agent_installed);
+        let uefi = Vm {
+            firmware: Firmware::Uefi {
+                is_secure_boot: true,
+            },
+            ..vm()
+        };
+        assert_eq!(
+            decide(&uefi, Choices::default()).unwrap().boot,
+            Boot::Kernel
+        );
+        let firmware = Choices {
+            boot: Some(Boot::Firmware),
+            ..Default::default()
+        };
+        let decided = decide(&uefi, firmware).unwrap();
+        assert_eq!(decided.boot, Boot::Firmware);
+        assert_eq!(decided.warnings.len(), 1);
+        assert!(decide(&vm(), firmware).is_err());
+    }
+
+    #[test]
+    fn a_vm_naming_no_os_needs_one_given() {
+        let unknown = Vm { os: None, ..vm() };
+        assert!(decide(&unknown, Choices::default()).is_err());
+        let given = Choices {
+            os: Some(Os::Linux),
+            ..Default::default()
+        };
+        assert_eq!(decide(&unknown, given).unwrap().os, Os::Linux);
+    }
+
+    #[test]
+    fn a_windows_vm_needs_uefi_virtio_and_the_agent() {
+        let windows = Vm {
+            os: Some((Os::Windows, "libosinfo http://microsoft.com/win/11".into())),
+            firmware: Firmware::Uefi {
+                is_secure_boot: false,
+            },
+            is_tpm: true,
+            is_virtio_net: Some(false),
+            ..vm()
+        };
+        let agent = Choices {
+            is_agent_installed: true,
+            ..Default::default()
+        };
+        let decided = decide(&windows, agent).unwrap();
+        assert_eq!((decided.os, decided.boot), (Os::Windows, Boot::Firmware));
+        assert!(decided.is_tpm);
+        assert_eq!(decided.warnings.len(), 1, "{:?}", decided.warnings);
+        for refused in [
+            (windows.clone(), Choices::default()),
+            (
+                Vm {
+                    firmware: Firmware::Bios,
+                    ..windows.clone()
+                },
+                agent,
+            ),
+            (
+                Vm {
+                    boot_bus: "sata".into(),
+                    ..windows.clone()
+                },
+                agent,
+            ),
+            (
+                windows.clone(),
+                Choices {
+                    boot: Some(Boot::Kernel),
+                    ..agent
+                },
+            ),
+        ] {
+            assert!(decide(&refused.0, refused.1).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn the_summary_names_what_is_mapped_and_what_is_not() {
+        let vm = Vm {
+            dropped: vec!["disk vdb (/var/lib/libvirt/images/data.qcow2)".into()],
+            ..vm()
+        };
+        let text = summary(&vm, &decide(&vm, Choices::default()).unwrap());
+        assert!(
+            text.contains("libosinfo http://ubuntu.com/ubuntu/24.04"),
+            "{text}"
+        );
+        assert!(text.contains("--vcpus 2 --mem-mib 4096"), "{text}");
+        assert!(text.contains("not migrated:\n  - disk vdb"), "{text}");
+    }
+
+    #[test]
+    fn a_template_is_named_after_its_vm() {
+        assert_eq!(template_name("Web01_Prod"), "Web01_Prod");
+        assert_eq!(template_name("my vm/1"), "my-vm-1");
+        assert_eq!(template_name(".hidden"), "hidden");
+    }
+}

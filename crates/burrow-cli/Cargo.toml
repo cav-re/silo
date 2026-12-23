@@ -25,6 +25,11 @@ nix = { workspace = true }
 # comparators, and any flag grammar that expressed it would be a language
 # nobody could read back.
 serde_json = { workspace = true }
+# Migrating a VM: a qcow2 disk and its backing chain read as the guest sees
+# them, a libvirt domain's XML, and a KubeVirt export's gzip stream.
+burrow-qcow2 = { workspace = true }
+roxmltree = { workspace = true }
+flate2 = { workspace = true }
 # The WebSocket handshake `burrow display` answers for browser VNC clients.
 sha1 = { workspace = true }
 base64 = { workspace = true }
@@ -32,3 +37,6 @@ base64 = { workspace = true }
 [target.'cfg(target_env = "musl")'.dependencies]
 # musl's allocator made building the command line alone take 4 to 7 ms.
 mimalloc = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+tempfile = { workspace = true }
