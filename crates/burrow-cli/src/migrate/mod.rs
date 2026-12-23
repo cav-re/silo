@@ -177,8 +177,9 @@ pub fn decide(vm: &Vm, choices: Choices) -> anyhow::Result<Decided> {
 }
 
 /// What the migration maps and what it leaves behind, for the operator to
-/// read before anything is copied.
-pub fn summary(vm: &Vm, decided: &Decided) -> String {
+/// read before anything is copied. `sandbox` is the shape, vCPUs and MiB,
+/// of the sandbox created from the template, if one is.
+pub fn summary(vm: &Vm, decided: &Decided, sandbox: Option<(u32, u32)>) -> String {
     let mut text = format!("migrating the {}\n", vm.what);
     let mut line = |key: &str, value: String| {
         let _ = writeln!(text, "  {key:<9} {value}");
@@ -219,10 +220,16 @@ pub fn summary(vm: &Vm, decided: &Decided) -> String {
     }
     line(
         "shape",
-        format!(
-            "{} vCPUs, {} MiB; templates have no shape, so create with --vcpus {} --mem-mib {}",
-            vm.vcpus, vm.mem_mib, vm.vcpus, vm.mem_mib
-        ),
+        match sandbox {
+            None => format!(
+                "{} vCPUs, {} MiB; templates have no shape, so create with --vcpus {} --mem-mib {}",
+                vm.vcpus, vm.mem_mib, vm.vcpus, vm.mem_mib
+            ),
+            Some((vcpus, mem_mib)) => format!(
+                "{} vCPUs, {} MiB; the sandbox gets {vcpus} vCPUs, {mem_mib} MiB",
+                vm.vcpus, vm.mem_mib
+            ),
+        },
     );
     for warning in &decided.warnings {
         let _ = writeln!(text, "  warning: {warning}");
@@ -261,15 +268,32 @@ pub enum From {
     },
 }
 
-/// Reads the VM `from` names, prints what it maps to, and returns
-/// `request`, whose disk source names no disk, building a template of it:
-/// its disk streamed to a node, or a containerDisk image any node pulls.
-pub async fn prepare(
-    client: &mut Client,
-    mut request: api::BuildTemplateRequest,
-    from: From,
-) -> anyhow::Result<api::BuildTemplateRequest> {
-    let Some(Source::Disk(given)) = request.source.clone() else {
+/// A VM read and decided, its disk not copied yet.
+pub struct Migration {
+    pub vm: Vm,
+    pub decided: Decided,
+    disk: Disk,
+}
+
+enum Disk {
+    Libvirt {
+        virsh: libvirt::Virsh,
+        disk: libvirt::BootDisk,
+        domain: String,
+        uri: String,
+    },
+    Kubevirt {
+        kubectl: kubevirt::Kubectl,
+        disk: kubevirt::BootDisk,
+        namespace: String,
+        name: String,
+    },
+}
+
+/// Reads the VM `from` names and decides the template it makes with what
+/// `request`, a disk template naming no disk, says.
+pub fn read(request: &api::BuildTemplateRequest, from: From) -> anyhow::Result<Migration> {
+    let Some(Source::Disk(given)) = &request.source else {
         anyhow::bail!("a migration builds a disk template");
     };
     let choices = Choices {
@@ -286,34 +310,18 @@ pub async fn prepare(
         is_agent_installed: given.is_agent_installed,
         is_tpm: request.is_tpm,
     };
-    match from {
+    let (vm, disk) = match from {
         From::Libvirt { domain, uri } => {
             let virsh = libvirt::Virsh::new(&uri);
             let (xml, is_running) = virsh.domain(&domain)?;
             let (vm, disk) = libvirt::parse(&xml, is_running)?;
-            let decided = decide(&vm, choices)?;
-            print!("{}", summary(&vm, &decided));
-            if vm.is_running {
-                anyhow::bail!(
-                    "the {} is running, so its disk is in use; shut it down (virsh -c {uri} \
-                     shutdown {domain}) and migrate it again",
-                    vm.what
-                );
-            }
-            fill(&mut request, &vm, &decided, disk_source(&decided));
-            let scratch =
-                std::env::temp_dir().join(format!("cav-silo-migrate-{}", uuid::Uuid::new_v4()));
-            let opened = {
-                let scratch = scratch.clone();
-                tokio::task::spawn_blocking(move || libvirt::open_disk(&virsh, &disk, &scratch))
-                    .await?
+            let disk = Disk::Libvirt {
+                virsh,
+                disk,
+                domain,
+                uri,
             };
-            let imported = match opened {
-                Ok(image) => import(client, &request, Feed::Image(image)).await,
-                Err(err) => Err(err),
-            };
-            let _ = std::fs::remove_dir_all(&scratch);
-            uploaded(request, imported?)
+            (vm, disk)
         }
         From::Kubevirt {
             namespace,
@@ -323,52 +331,123 @@ pub async fn prepare(
         } => {
             let kubectl = kubevirt::Kubectl::new(kubeconfig, context);
             let (vm, disk) = kubevirt::parse(&kubevirt::read_vm(&kubectl, &namespace, &name)?)?;
-            let decided = decide(&vm, choices)?;
-            print!("{}", summary(&vm, &decided));
-            match disk {
-                kubevirt::BootDisk::Image(image) => {
-                    if !request.node_id.is_empty() {
-                        anyhow::bail!(
-                            "--node names the node holding a disk, and a containerDisk is pulled \
-                             by the node the build is placed on; use --node-label"
-                        );
-                    }
-                    fill(
-                        &mut request,
-                        &vm,
-                        &decided,
-                        api::DiskSource {
-                            image,
-                            registry_secrets: given.registry_secrets,
-                            ..disk_source(&decided)
-                        },
+            let disk = Disk::Kubevirt {
+                kubectl,
+                disk,
+                namespace,
+                name,
+            };
+            (vm, disk)
+        }
+    };
+    let decided = decide(&vm, choices)?;
+    Ok(Migration { vm, decided, disk })
+}
+
+/// Reads the VM `from` names, prints what it maps to, and returns
+/// `request`, whose disk source names no disk, building a template of it.
+pub async fn prepare(
+    client: &mut Client,
+    request: api::BuildTemplateRequest,
+    from: From,
+) -> anyhow::Result<api::BuildTemplateRequest> {
+    let migration = read(&request, from)?;
+    print!("{}", summary(&migration.vm, &migration.decided, None));
+    migration.send(client, request).await
+}
+
+impl Migration {
+    /// `request`, whose disk source names no disk, building a template of
+    /// the VM: its disk streamed to a node, or a containerDisk image any
+    /// node pulls.
+    pub async fn send(
+        self,
+        client: &mut Client,
+        mut request: api::BuildTemplateRequest,
+    ) -> anyhow::Result<api::BuildTemplateRequest> {
+        let Some(Source::Disk(given)) = request.source.clone() else {
+            anyhow::bail!("a migration builds a disk template");
+        };
+        let Self { vm, decided, disk } = self;
+        match disk {
+            Disk::Libvirt {
+                virsh,
+                disk,
+                domain,
+                uri,
+            } => {
+                if vm.is_running {
+                    anyhow::bail!(
+                        "the {} is running, so its disk is in use; shut it down (virsh -c {uri} \
+                         shutdown {domain}) and migrate it again",
+                        vm.what
                     );
-                    Ok(request)
                 }
-                kubevirt::BootDisk::Claim(claim) => {
-                    if vm.is_running {
-                        anyhow::bail!(
-                            "the {} is running, so its disk is in use; stop it (virtctl stop \
-                             {name} -n {namespace}) and migrate it again",
-                            vm.what
-                        );
-                    }
-                    if !given.registry_secrets.is_empty() {
-                        anyhow::bail!(
-                            "--registry-secret is for a containerDisk, and the {} boots from \
-                             claim {claim}",
-                            vm.what
-                        );
-                    }
-                    fill(&mut request, &vm, &decided, disk_source(&decided));
-                    let size = kubevirt::claim_bytes(&kubectl, &namespace, &claim);
-                    eprintln!("exporting claim {claim}");
-                    let export = kubevirt::Export::create(&kubectl, &namespace, &claim)?;
-                    let body = export.open(std::time::Duration::from_secs(2))?;
-                    let imported = import(client, &request, Feed::Stream(body, size)).await;
-                    drop(export);
-                    uploaded(request, imported?)
+                fill(&mut request, &vm, &decided, disk_source(&decided));
+                let scratch =
+                    std::env::temp_dir().join(format!("cav-silo-migrate-{}", uuid::Uuid::new_v4()));
+                let opened = {
+                    let scratch = scratch.clone();
+                    tokio::task::spawn_blocking(move || libvirt::open_disk(&virsh, &disk, &scratch))
+                        .await?
+                };
+                let imported = match opened {
+                    Ok(image) => import(client, &request, Feed::Image(image)).await,
+                    Err(err) => Err(err),
+                };
+                let _ = std::fs::remove_dir_all(&scratch);
+                uploaded(request, imported?)
+            }
+            Disk::Kubevirt {
+                disk: kubevirt::BootDisk::Image(image),
+                ..
+            } => {
+                if !request.node_id.is_empty() {
+                    anyhow::bail!(
+                        "--node names the node holding a disk, and a containerDisk is pulled by \
+                         the node the build is placed on; use --node-label"
+                    );
                 }
+                fill(
+                    &mut request,
+                    &vm,
+                    &decided,
+                    api::DiskSource {
+                        image,
+                        registry_secrets: given.registry_secrets,
+                        ..disk_source(&decided)
+                    },
+                );
+                Ok(request)
+            }
+            Disk::Kubevirt {
+                kubectl,
+                disk: kubevirt::BootDisk::Claim(claim),
+                namespace,
+                name,
+            } => {
+                if vm.is_running {
+                    anyhow::bail!(
+                        "the {} is running, so its disk is in use; stop it (virtctl stop {name} \
+                         -n {namespace}) and migrate it again",
+                        vm.what
+                    );
+                }
+                if !given.registry_secrets.is_empty() {
+                    anyhow::bail!(
+                        "--registry-secret is for a containerDisk, and the {} boots from claim \
+                         {claim}",
+                        vm.what
+                    );
+                }
+                fill(&mut request, &vm, &decided, disk_source(&decided));
+                let size = kubevirt::claim_bytes(&kubectl, &namespace, &claim);
+                eprintln!("exporting claim {claim}");
+                let export = kubevirt::Export::create(&kubectl, &namespace, &claim)?;
+                let body = export.open(std::time::Duration::from_secs(2))?;
+                let imported = import(client, &request, Feed::Stream(body, size)).await;
+                drop(export);
+                uploaded(request, imported?)
             }
         }
     }
@@ -413,6 +492,41 @@ pub fn template_name(vm: &str) -> String {
         )
         .collect();
     name.trim_start_matches('.').to_string()
+}
+
+/// A sandbox name made from a VM's: lowercased, its other characters
+/// dashes, at most 63 of them.
+pub fn sandbox_name(vm: &str) -> String {
+    let name: String = vm
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| match c.is_ascii_alphanumeric() {
+            true => c,
+            false => '-',
+        })
+        .collect();
+    let name = name.trim_matches('-');
+    name[..name.len().min(63)].trim_end_matches('-').to_string()
+}
+
+/// Gives `request` the VM's name, vCPUs and memory where it names none, and
+/// returns the shape it then has.
+pub fn take_vm_defaults(vm: &Vm, request: &mut api::CreateSandboxRequest) -> (u32, u32) {
+    if request.name.is_empty() {
+        request.name = sandbox_name(&vm.name);
+    }
+    let resources = request
+        .policy
+        .get_or_insert_default()
+        .resources
+        .get_or_insert_default();
+    if resources.vcpus == 0 {
+        resources.vcpus = vm.vcpus;
+    }
+    if resources.mem_mib == 0 {
+        resources.mem_mib = u32::try_from(vm.mem_mib).unwrap_or(u32::MAX);
+    }
+    (resources.vcpus, resources.mem_mib)
 }
 
 #[cfg(test)]
@@ -525,13 +639,56 @@ mod tests {
             dropped: vec!["disk vdb (/var/lib/libvirt/images/data.qcow2)".into()],
             ..vm()
         };
-        let text = summary(&vm, &decide(&vm, Choices::default()).unwrap());
+        let decided = decide(&vm, Choices::default()).unwrap();
+        let text = summary(&vm, &decided, None);
         assert!(
             text.contains("libosinfo http://ubuntu.com/ubuntu/24.04"),
             "{text}"
         );
         assert!(text.contains("--vcpus 2 --mem-mib 4096"), "{text}");
         assert!(text.contains("not migrated:\n  - disk vdb"), "{text}");
+        let text = summary(&vm, &decided, Some((4, 4096)));
+        assert!(
+            text.contains("2 vCPUs, 4096 MiB; the sandbox gets 4 vCPUs, 4096 MiB"),
+            "{text}"
+        );
+        assert!(text.contains("not migrated:\n  - disk vdb"), "{text}");
+    }
+
+    #[test]
+    fn a_sandbox_takes_the_vms_name_and_shape_unless_given() {
+        let mut request = api::CreateSandboxRequest::default();
+        assert_eq!(take_vm_defaults(&vm(), &mut request), (2, 4096));
+        assert_eq!(request.name, "web01");
+        let resources = |vcpus, mem_mib| {
+            Some(burrow_proto::common::v1::Policy {
+                resources: Some(burrow_proto::common::v1::ResourcePolicy {
+                    vcpus,
+                    mem_mib,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let mut request = api::CreateSandboxRequest {
+            name: "web".into(),
+            policy: resources(8, 0),
+            ..Default::default()
+        };
+        assert_eq!(take_vm_defaults(&vm(), &mut request), (8, 4096));
+        assert_eq!(request.name, "web");
+        let mut request = api::CreateSandboxRequest {
+            policy: resources(0, 1024),
+            ..Default::default()
+        };
+        assert_eq!(take_vm_defaults(&vm(), &mut request), (2, 1024));
+    }
+
+    #[test]
+    fn a_sandbox_name_is_made_from_the_vms() {
+        assert_eq!(sandbox_name("Web01_Prod"), "web01-prod");
+        assert_eq!(sandbox_name("_my vm/1."), "my-vm-1");
+        assert_eq!(sandbox_name(&"a".repeat(70)).len(), 63);
     }
 
     #[test]

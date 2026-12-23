@@ -17,7 +17,7 @@ pub async fn run(mut client: Client, command: TemplatesCommand) -> anyhow::Resul
                 Some(from) => crate::migrate::prepare(&mut client, request, from).await?,
                 None => request,
             };
-            build_template(&mut client, request).await?
+            build_template(&mut client, request).await?;
         }
         TemplatesCommand::Rm { name } => {
             client
@@ -53,7 +53,7 @@ pub enum TemplatesCommand {
 
 /// What `templates build` makes a template from, as `--from KIND:REFERENCE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum BuildSource {
+pub enum BuildSource {
     /// `image:REF`: an OCI image, `[registry/]repository[:tag|@digest]`.
     Image(String),
     /// `disk:FILE|URL`: a raw or qcow2 GPT disk, a file in `--node`'s imports
@@ -113,7 +113,7 @@ pub struct BuildArgs {
     /// compose a Docker Sandbox Kit set. A libvirt or KubeVirt VM is
     /// migrated: its boot disk becomes a disk template, named after the VM
     /// unless NAME is given.
-    #[arg(long = "from", required = true, value_parser = parse_build_source)]
+    #[arg(id = "from", long = "from", required = true, value_parser = parse_build_source)]
     sources: Vec<BuildSource>,
     /// Shell command to run in the build, in order, on an image or template
     /// source. Repeatable.
@@ -128,49 +128,12 @@ pub struct BuildArgs {
     /// it without this.
     #[arg(long)]
     systemd: bool,
-    /// Pull an image source, or a KubeVirt VM's containerDisk, with the
-    /// registry credential in this secret, stored with `burrow secret
-    /// set-registry` for the build's lessee. Repeatable, one per registry.
-    #[arg(long = "registry-secret")]
-    registry_secrets: Vec<String>,
-    /// The operating system on a disk source. Required with one; a
-    /// migrated VM's is taken from its metadata where it names one.
-    #[arg(long = "os", value_enum)]
-    os: Option<DiskOs>,
-    /// How a disk template boots. `kernel`, the default for Linux, boots the
-    /// node's kernel on the disk's root partition, the largest ext4
-    /// partition, with the image's own init. `firmware` boots UEFI firmware,
-    /// which starts the disk's own bootloader and kernel, and needs Cloud
-    /// Hypervisor; it is the only boot method for Windows.
-    #[arg(long, value_enum)]
-    boot: Option<DiskBoot>,
-    /// The disk source or migrated VM already runs the agent as a service,
-    /// so the node leaves its disk as it is. Without it the node installs
-    /// its agent into a Linux disk's root filesystem and disables the
-    /// image's cloud-init. A Windows disk has to run the agent already.
-    #[arg(long = "agent-installed")]
-    agent_installed: bool,
+    #[command(flatten)]
+    disk: DiskFlags,
     /// SHA-256 of the disk source or of the Windows --iso. The node checks
     /// the file against it, and keeps a download for later builds naming it.
     #[arg(long)]
     sha256: Option<String>,
-    /// The node holding a disk or --iso file in its imports directory
-    /// (`<data-dir>/imports`), which runs the build, or the node a migrated
-    /// VM's disk is sent to.
-    #[arg(long)]
-    node: Option<String>,
-    /// The libvirt connection a libvirt: domain is read from, as virsh takes
-    /// it: qemu:///system, the default, or qemu+ssh://HOST/system.
-    #[arg(long)]
-    connect: Option<String>,
-    /// The kubeconfig a kubevirt: VM is read with, as kubectl takes it.
-    /// Defaults to kubectl's own.
-    #[arg(long)]
-    kubeconfig: Option<String>,
-    /// The kubeconfig context a kubevirt: VM is read with. Defaults to the
-    /// current one.
-    #[arg(long)]
-    context: Option<String>,
     /// Windows installer ISO in place of the edition's evaluation media: an
     /// https URL, or a file name in --node's imports directory.
     #[arg(long)]
@@ -209,10 +172,6 @@ pub struct BuildArgs {
     /// source's display.
     #[arg(long, value_parser = parse_resolution)]
     display: Option<common::Display>,
-    /// Give each sandbox of a disk or Windows template a TPM 2.0 of its own,
-    /// as Windows 11 expects.
-    #[arg(long)]
-    tpm: bool,
     /// The CPU the template's sandboxes are shown: `auto`, their pool's CPU
     /// baseline, or `host`, their node's own CPU. A build on a `host`
     /// template stays `host`.
@@ -266,31 +225,9 @@ impl BuildArgs {
             }
             _ => anyhow::bail!("a build has one source; only image: sources combine, as a Kit set"),
         };
+        self.disk.check(&source)?;
         let is_disk = matches!(source, BuildSource::Disk(_));
         let is_windows = matches!(source, BuildSource::Windows(_));
-        let is_image = matches!(source, BuildSource::Image(_));
-        let is_libvirt = matches!(source, BuildSource::Libvirt(_));
-        let is_kubevirt = matches!(source, BuildSource::Kubevirt(_));
-        for (set, flag) in [
-            (self.os.is_some(), "--os"),
-            (self.boot.is_some(), "--boot"),
-            (self.agent_installed, "--agent-installed"),
-        ] {
-            if set && !is_disk && !is_libvirt && !is_kubevirt {
-                refuse(flag, "a disk:, libvirt: or kubevirt:")?;
-            }
-        }
-        if self.connect.is_some() && !is_libvirt {
-            refuse("--connect", "a libvirt:")?;
-        }
-        for (set, flag) in [
-            (self.kubeconfig.is_some(), "--kubeconfig"),
-            (self.context.is_some(), "--context"),
-        ] {
-            if set && !is_kubevirt {
-                refuse(flag, "a kubevirt:")?;
-            }
-        }
         for (set, flag) in [
             (self.iso.is_some(), "--iso"),
             (self.install_image.is_some(), "--install-image"),
@@ -303,9 +240,6 @@ impl BuildArgs {
                 refuse(flag, "a windows:")?;
             }
         }
-        if !self.registry_secrets.is_empty() && !is_image && !is_kubevirt {
-            refuse("--registry-secret", "an image: or kubevirt:")?;
-        }
         if self.sha256.is_some() && !is_disk && !is_windows {
             refuse("--sha256", "a disk: or windows:")?;
         }
@@ -315,14 +249,6 @@ impl BuildArgs {
         };
         let mut name = self.name;
         let mut migration = None;
-        let migrated = |os: Option<DiskOs>, boot: Option<DiskBoot>| {
-            Source::Disk(api::DiskSource {
-                guest_os: os.map(DiskOs::as_str).unwrap_or_default().to_string(),
-                boot: boot.map(DiskBoot::as_str).unwrap_or_default().to_string(),
-                is_agent_installed: self.agent_installed,
-                ..Default::default()
-            })
-        };
         let source = match source {
             BuildSource::Image(_) if sources.len() > 1 => Source::Image(api::ImageSource {
                 refs: sources
@@ -332,17 +258,17 @@ impl BuildArgs {
                         _ => unreachable!("checked to be images"),
                     })
                     .collect(),
-                registry_secrets: self.registry_secrets,
+                registry_secrets: self.disk.registry_secrets,
             }),
             BuildSource::Image(reference) => {
                 name.get_or_insert_with(|| template_name_for(&reference));
                 Source::Image(api::ImageSource {
                     refs: vec![reference],
-                    registry_secrets: self.registry_secrets,
+                    registry_secrets: self.disk.registry_secrets,
                 })
             }
             BuildSource::Disk(reference) => {
-                let Some(os) = self.os else {
+                let Some(os) = self.disk.os else {
                     anyhow::bail!("a disk: source names the OS on it with --os linux|windows");
                 };
                 let (url, file) = split(reference);
@@ -352,43 +278,21 @@ impl BuildArgs {
                     sha256: self.sha256.unwrap_or_default(),
                     guest_os: os.as_str().to_string(),
                     boot: self
+                        .disk
                         .boot
                         .map(DiskBoot::as_str)
                         .unwrap_or_default()
                         .to_string(),
-                    is_agent_installed: self.agent_installed,
+                    is_agent_installed: self.disk.agent_installed,
                     ..Default::default()
                 })
             }
             BuildSource::Template(reference) => {
                 Source::Template(api::TemplateSource { name: reference })
             }
-            BuildSource::Libvirt(domain) => {
-                migration = Some(crate::migrate::From::Libvirt {
-                    domain,
-                    uri: self
-                        .connect
-                        .unwrap_or_else(|| crate::migrate::libvirt::DEFAULT_URI.into()),
-                });
-                migrated(self.os, self.boot)
-            }
-            BuildSource::Kubevirt(reference) => {
-                let Some((namespace, vm)) = reference
-                    .split_once('/')
-                    .filter(|(namespace, vm)| !namespace.is_empty() && !vm.is_empty())
-                else {
-                    anyhow::bail!("name the VM as kubevirt:NAMESPACE/VM, not {reference:?}");
-                };
-                migration = Some(crate::migrate::From::Kubevirt {
-                    namespace: namespace.into(),
-                    name: vm.into(),
-                    kubeconfig: self.kubeconfig,
-                    context: self.context,
-                });
-                let mut source = migrated(self.os, self.boot);
-                if let Source::Disk(disk) = &mut source {
-                    disk.registry_secrets = self.registry_secrets;
-                }
+            vm @ (BuildSource::Libvirt(_) | BuildSource::Kubevirt(_)) => {
+                let (source, from) = self.disk.migrated(vm)?;
+                migration = Some(from);
                 source
             }
             BuildSource::Ipsw(reference) => Source::Ipsw(match reference.as_str() {
@@ -435,14 +339,177 @@ impl BuildArgs {
             hypervisor: self.hypervisor.unwrap_or_default(),
             kernel: self.kernel.unwrap_or_default(),
             display: self.display,
-            is_tpm: self.tpm,
+            is_tpm: self.disk.tpm,
             is_systemd: self.systemd,
             is_host_cpu: self.cpu_baseline == CpuBaselineChoice::Host,
             lessee: self.lessee.unwrap_or_default(),
             node_labels: parse_pairs("--node-label", &self.node_labels)?,
-            node_id: self.node.unwrap_or_default(),
+            node_id: self.disk.node.unwrap_or_default(),
         };
         Ok((request, migration))
+    }
+}
+
+/// The flags of a disk source and of a migrated VM, which `create --from`
+/// takes too.
+#[derive(clap::Args)]
+pub struct DiskFlags {
+    /// Pull an image source, or a KubeVirt VM's containerDisk, with the
+    /// registry credential in this secret, stored with `burrow secret
+    /// set-registry` for the build's lessee. Repeatable, one per registry.
+    #[arg(long = "registry-secret", requires = "from")]
+    registry_secrets: Vec<String>,
+    /// The operating system on a disk source. Required with one; a
+    /// migrated VM's is taken from its metadata where it names one.
+    #[arg(long = "os", value_enum, requires = "from")]
+    os: Option<DiskOs>,
+    /// How a disk template boots. `kernel`, the default for Linux, boots the
+    /// node's kernel on the disk's root partition, the largest ext4
+    /// partition, with the image's own init. `firmware` boots UEFI firmware,
+    /// which starts the disk's own bootloader and kernel, and needs Cloud
+    /// Hypervisor; it is the only boot method for Windows.
+    #[arg(long, value_enum, requires = "from")]
+    boot: Option<DiskBoot>,
+    /// The disk already has the Cav Silo guest agent installed and running
+    /// as a service, so the build does not modify it. Every sandbox needs
+    /// the agent. Without this flag the build installs it into a Linux
+    /// disk's root filesystem and disables the image's cloud-init. The build
+    /// cannot install it into a Windows disk, so a Windows disk must have
+    /// the agent installed beforehand, and a migrated Windows VM requires
+    /// this flag.
+    #[arg(long = "agent-installed", requires = "from")]
+    agent_installed: bool,
+    /// Give each sandbox of a disk or Windows template a TPM 2.0 of its own,
+    /// as Windows 11 expects.
+    #[arg(long, requires = "from")]
+    tpm: bool,
+    /// The node holding a disk or --iso file in its imports directory
+    /// (`<data-dir>/imports`), which runs the build, or the node a migrated
+    /// VM's disk is sent to.
+    #[arg(long, requires = "from")]
+    node: Option<String>,
+    /// The libvirt connection a libvirt: domain is read from, as virsh takes
+    /// it: qemu:///system, the default, or qemu+ssh://HOST/system.
+    #[arg(long = "libvirt-uri", requires = "from")]
+    libvirt_uri: Option<String>,
+    /// The kubeconfig a kubevirt: VM is read with, as kubectl takes it.
+    /// Defaults to kubectl's own.
+    #[arg(long, requires = "from")]
+    kubeconfig: Option<String>,
+    /// The kubeconfig context a kubevirt: VM is read with. Defaults to the
+    /// current one.
+    #[arg(long, requires = "from")]
+    context: Option<String>,
+}
+
+impl DiskFlags {
+    /// Refuses a flag `source` does not take, naming the source.
+    fn check(&self, source: &BuildSource) -> anyhow::Result<()> {
+        let refuse = |flag: &str, kinds: &str| -> anyhow::Result<()> {
+            anyhow::bail!("{flag} goes with {kinds} source")
+        };
+        let is_disk = matches!(source, BuildSource::Disk(_));
+        let is_libvirt = matches!(source, BuildSource::Libvirt(_));
+        let is_kubevirt = matches!(source, BuildSource::Kubevirt(_));
+        for (set, flag) in [
+            (self.os.is_some(), "--os"),
+            (self.boot.is_some(), "--boot"),
+            (self.agent_installed, "--agent-installed"),
+        ] {
+            if set && !is_disk && !is_libvirt && !is_kubevirt {
+                refuse(flag, "a disk:, libvirt: or kubevirt:")?;
+            }
+        }
+        if self.libvirt_uri.is_some() && !is_libvirt {
+            refuse("--libvirt-uri", "a libvirt:")?;
+        }
+        for (set, flag) in [
+            (self.kubeconfig.is_some(), "--kubeconfig"),
+            (self.context.is_some(), "--context"),
+        ] {
+            if set && !is_kubevirt {
+                refuse(flag, "a kubevirt:")?;
+            }
+        }
+        if !self.registry_secrets.is_empty()
+            && !matches!(source, BuildSource::Image(_))
+            && !is_kubevirt
+        {
+            refuse("--registry-secret", "an image: or kubevirt:")?;
+        }
+        Ok(())
+    }
+
+    /// The disk source migrating the libvirt: or kubevirt: VM `source`
+    /// names, which names no disk yet, and the VM.
+    fn migrated(
+        &self,
+        source: BuildSource,
+    ) -> anyhow::Result<(api::build_template_request::Source, crate::migrate::From)> {
+        let from = match source {
+            BuildSource::Libvirt(domain) => crate::migrate::From::Libvirt {
+                domain,
+                uri: self
+                    .libvirt_uri
+                    .clone()
+                    .unwrap_or_else(|| crate::migrate::libvirt::DEFAULT_URI.into()),
+            },
+            BuildSource::Kubevirt(reference) => {
+                let Some((namespace, vm)) = reference
+                    .split_once('/')
+                    .filter(|(namespace, vm)| !namespace.is_empty() && !vm.is_empty())
+                else {
+                    anyhow::bail!("name the VM as kubevirt:NAMESPACE/VM, not {reference:?}");
+                };
+                crate::migrate::From::Kubevirt {
+                    namespace: namespace.into(),
+                    name: vm.into(),
+                    kubeconfig: self.kubeconfig.clone(),
+                    context: self.context.clone(),
+                }
+            }
+            _ => anyhow::bail!("only a libvirt: or kubevirt: VM is migrated"),
+        };
+        let source = api::build_template_request::Source::Disk(api::DiskSource {
+            guest_os: self.os.map(DiskOs::as_str).unwrap_or_default().into(),
+            boot: self.boot.map(DiskBoot::as_str).unwrap_or_default().into(),
+            is_agent_installed: self.agent_installed,
+            registry_secrets: self.registry_secrets.clone(),
+            ..Default::default()
+        });
+        Ok((source, from))
+    }
+
+    /// The request building a template of the VM `source` names, for
+    /// `create --from`, placed as the sandbox is, and the VM.
+    pub fn migration(
+        self,
+        source: BuildSource,
+        sandbox: &api::CreateSandboxRequest,
+    ) -> anyhow::Result<(api::BuildTemplateRequest, crate::migrate::From)> {
+        self.check(&source)?;
+        let (source, from) = self.migrated(source)?;
+        let request = api::BuildTemplateRequest {
+            source: Some(source),
+            is_tpm: self.tpm,
+            lessee: sandbox.lessee.clone(),
+            node_labels: sandbox.node_labels.clone(),
+            node_id: self.node.unwrap_or_default(),
+            ..Default::default()
+        };
+        Ok((request, from))
+    }
+}
+
+/// `create --from`: a libvirt: or kubevirt: VM, the only sources a sandbox
+/// is migrated from.
+pub fn parse_vm_source(text: &str) -> Result<BuildSource, String> {
+    match parse_build_source(text)? {
+        source @ (BuildSource::Libvirt(_) | BuildSource::Kubevirt(_)) => Ok(source),
+        _ => Err(format!(
+            "{text:?} is not a VM; give libvirt:DOMAIN or kubevirt:NAMESPACE/VM, or build a \
+             template of it with `burrow templates build` and create with --template"
+        )),
     }
 }
 
@@ -725,12 +792,15 @@ fn template_name_for(image: &str) -> String {
     }
 }
 
-async fn build_template(
+/// Builds the template `request` describes, printing its log, and returns
+/// the template's name.
+pub async fn build_template(
     client: &mut Client,
     request: api::BuildTemplateRequest,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let started = std::time::Instant::now();
     let mut stream = client.build_template(request).await?.into_inner();
+    let mut template = None;
     while let Some(log) = stream.message().await? {
         match log.event {
             Some(api::build_log::Event::Step(step)) => println!("==> {step}"),
@@ -739,17 +809,20 @@ async fn build_template(
                 print!("{}", String::from_utf8_lossy(&bytes));
             }
             Some(api::build_log::Event::Layer(layer)) => println!("==> kept {}", layer.digest),
-            Some(api::build_log::Event::Done(done)) => println!(
-                "built template {} ({}MiB) in {}s\n{}",
-                done.template,
-                done.size_bytes / (1024 * 1024),
-                started.elapsed().as_secs(),
-                done.digest
-            ),
+            Some(api::build_log::Event::Done(done)) => {
+                println!(
+                    "built template {} ({}MiB) in {}s\n{}",
+                    done.template,
+                    done.size_bytes / (1024 * 1024),
+                    started.elapsed().as_secs(),
+                    done.digest
+                );
+                template = Some(done.template);
+            }
             None => {}
         }
     }
-    Ok(())
+    template.ok_or_else(|| anyhow::anyhow!("the build ended without a template"))
 }
 
 #[cfg(test)]
@@ -832,7 +905,7 @@ mod tests {
         let (request, from) = prepared(&[
             "--from",
             "libvirt:web01",
-            "--connect",
+            "--libvirt-uri",
             "qemu+ssh://kvm1/system",
             "--boot",
             "firmware",
@@ -895,7 +968,7 @@ mod tests {
             &[
                 "--from",
                 "kubevirt:apps/fedora",
-                "--connect",
+                "--libvirt-uri",
                 "qemu:///system",
             ],
             &["--from", "libvirt:web01", "--registry-secret", "quay"],

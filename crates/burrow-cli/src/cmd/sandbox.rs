@@ -14,6 +14,7 @@ use crate::cmd::network::{
 };
 use crate::cmd::ports::publish_ports;
 use crate::cmd::stats::usage_line;
+use crate::cmd::templates::{BuildSource, DiskFlags};
 use crate::cmd::volumes::parse_mounts;
 use crate::exit::exit_status;
 use crate::format::{
@@ -27,6 +28,18 @@ use crate::timing;
 pub struct CreateArgs {
     #[command(flatten)]
     create: CreateFlags,
+    /// A VM to migrate into the sandbox: libvirt:DOMAIN or
+    /// kubevirt:NAMESPACE/VM. Its boot disk becomes a disk template, named
+    /// after the VM, and the sandbox is created from it with the VM's name,
+    /// vCPUs and memory unless --name, --vcpus or --mem-mib is given.
+    #[arg(
+        long,
+        value_parser = crate::cmd::templates::parse_vm_source,
+        conflicts_with_all = ["template", "snapshot"],
+    )]
+    from: Option<BuildSource>,
+    #[command(flatten)]
+    disk: DiskFlags,
     /// Open an interactive shell in the sandbox once it is running.
     #[arg(long = "connect")]
     is_connecting: bool,
@@ -138,11 +151,16 @@ pub async fn create(
     mut client: Client,
     CreateArgs {
         create,
+        from,
+        disk,
         is_connecting: connect,
     }: CreateArgs,
 ) -> anyhow::Result<()> {
     let publish = create.publish.clone();
-    let request = create_request(create)?;
+    let mut request = create_request(create)?;
+    if let Some(vm) = from {
+        request.template = migrate_vm(&mut client, &mut request, vm, disk).await?;
+    }
     let request = match connect {
         true => issuing_access(request),
         false => request,
@@ -169,6 +187,41 @@ pub async fn create(
         }
     }
     Ok(())
+}
+
+/// Builds a disk template of the VM `vm` names, after giving `request` the
+/// VM's name and shape where it names none and checking the name is free,
+/// and returns the template's name.
+async fn migrate_vm(
+    client: &mut Client,
+    request: &mut api::CreateSandboxRequest,
+    vm: BuildSource,
+    disk: DiskFlags,
+) -> anyhow::Result<String> {
+    let (build, from) = disk.migration(vm, request)?;
+    let migration = crate::migrate::read(&build, from)?;
+    let shape = crate::migrate::take_vm_defaults(&migration.vm, request);
+    print!(
+        "{}",
+        crate::migrate::summary(&migration.vm, &migration.decided, Some(shape))
+    );
+    if !request.name.is_empty() {
+        match client
+            .get_sandbox(api::SandboxRef {
+                sandbox_id: request.name.clone(),
+            })
+            .await
+        {
+            Ok(_) => anyhow::bail!(
+                "a sandbox named {} exists; name this one with --name",
+                request.name
+            ),
+            Err(status) if status.code() == tonic::Code::NotFound => {}
+            Err(status) => return Err(status.into()),
+        }
+    }
+    let build = migration.send(client, build).await?;
+    crate::cmd::templates::build_template(client, build).await
 }
 
 pub async fn ps(
@@ -1439,6 +1492,109 @@ mod tests {
             parse(&["burrow", "top", "sbx_1"]).command,
             Command::Top { .. }
         ));
+    }
+
+    /// The template build and sandbox create `create --from ARGS...` makes,
+    /// and the VM it migrates, or why it is refused.
+    fn migrated(
+        args: &[&str],
+    ) -> anyhow::Result<(
+        api::BuildTemplateRequest,
+        crate::migrate::From,
+        api::CreateSandboxRequest,
+    )> {
+        let argv = ["burrow", "create"].iter().chain(args);
+        let Command::Create(CreateArgs {
+            create, from, disk, ..
+        }) = Args::try_parse_from(argv)?.command
+        else {
+            panic!("expected create");
+        };
+        let request = create_request(create)?;
+        let Some(vm) = from else {
+            anyhow::bail!("no --from");
+        };
+        let (build, from) = disk.migration(vm, &request)?;
+        Ok((build, from, request))
+    }
+
+    #[test]
+    fn create_from_migrates_a_vm_with_the_build_flags() {
+        use api::build_template_request::Source;
+        let (build, from, request) = migrated(&[
+            "--from",
+            "kubevirt:apps/fedora",
+            "--context",
+            "prod",
+            "--os",
+            "linux",
+            "--agent-installed",
+            "--tpm",
+            "--lessee",
+            "acme",
+            "--node-label",
+            "pool=gpu",
+            "--vcpus",
+            "4",
+            "--name",
+            "fedora-1",
+        ])
+        .unwrap();
+        assert_eq!(
+            from,
+            crate::migrate::From::Kubevirt {
+                namespace: "apps".into(),
+                name: "fedora".into(),
+                kubeconfig: None,
+                context: Some("prod".into()),
+            }
+        );
+        assert!(build.name.is_empty());
+        assert!(build.is_tpm);
+        assert_eq!(build.lessee, "acme");
+        assert_eq!(build.node_labels["pool"], "gpu");
+        let Some(Source::Disk(disk)) = build.source else {
+            panic!("not a disk");
+        };
+        assert_eq!(disk.guest_os, "linux");
+        assert!(disk.is_agent_installed);
+        assert_eq!(request.name, "fedora-1");
+        assert!(request.template.is_empty());
+
+        let (_, from, _) = migrated(&[
+            "--from",
+            "libvirt:web01",
+            "--libvirt-uri",
+            "qemu+ssh://kvm1/system",
+        ])
+        .unwrap();
+        assert_eq!(
+            from,
+            crate::migrate::From::Libvirt {
+                domain: "web01".into(),
+                uri: "qemu+ssh://kvm1/system".into(),
+            }
+        );
+
+        for args in [
+            &["--from", "libvirt:web01", "--template", "python"][..],
+            &["--from", "libvirt:web01", "--snapshot", "snap_1"],
+            &["--from", "image:python:3.12"],
+            &["--from", "disk:noble.raw", "--os", "linux"],
+            &["--from", "kubevirt:fedora"],
+            &["--from", "libvirt:web01", "--kubeconfig", "k"],
+            &[
+                "--from",
+                "kubevirt:apps/fedora",
+                "--libvirt-uri",
+                "qemu:///system",
+            ],
+            &["--from", "libvirt:web01", "--registry-secret", "quay"],
+            &["--template", "python", "--os", "linux"],
+            &["--template", "python", "--agent-installed"],
+        ] {
+            assert!(migrated(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
