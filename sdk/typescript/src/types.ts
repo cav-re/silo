@@ -1513,6 +1513,25 @@ export interface NodeInfo {
   notReadyReasons: string[];
   /** The Burrow release the node runs. */
   version: string;
+  /** Absent on a node that does not report it, as on a Mac. */
+  hardening?: HostHardening;
+}
+
+/**
+ * A Linux node's SMT, KSM and CPU vulnerability state, as read at its
+ * startup. A value the kernel does not expose is absent.
+ */
+export interface HostHardening {
+  /** `on`, `off`, `forceoff`, `notsupported` or `notimplemented`. */
+  smtControl?: string;
+  smtActive?: boolean;
+  ksm?: "off" | "running" | "unmerging";
+  /** Each CPU vulnerability the kernel names, with its status line. */
+  vulnerabilities: Record<string, string>;
+  /** The kernel command line has `mitigations=off`. */
+  mitigationsOff: boolean;
+  /** Every kernel parameter that turns a mitigation off. */
+  mitigationsDisabled: string[];
 }
 
 /** One check of whether a process can take new work. */

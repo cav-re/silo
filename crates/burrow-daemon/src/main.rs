@@ -28,6 +28,8 @@ mod edge;
 mod fsync;
 mod guestconn;
 mod h264;
+#[cfg(any(target_os = "linux", test))]
+mod hardening;
 mod health;
 mod hostkeys;
 mod initramfs;

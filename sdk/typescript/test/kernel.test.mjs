@@ -86,3 +86,38 @@ test("a node says whether it supports nested virtualization", async () => {
   assert.equal(nested.nestedVirtSupported, true);
   assert.equal(plain.nestedVirtSupported, false);
 });
+
+test("a node reports its host hardening", async () => {
+  const burrow = fakeBurrow({
+    async unary() {
+      return {
+        nodes: [
+          {
+            info: {
+              id: "a",
+              hardening: {
+                smtControl: "off",
+                isSmtActive: false,
+                ksm: "KSM_RUNNING",
+                vulnerabilities: { meltdown: "Not affected" },
+                isMitigationsOff: false,
+                mitigationsDisabled: ["nopti"],
+              },
+            },
+          },
+          { info: { id: "b", hardening: null } },
+        ],
+      };
+    },
+  });
+  const [linux, mac] = await burrow.nodes();
+  assert.deepEqual(linux.hardening, {
+    smtControl: "off",
+    smtActive: false,
+    ksm: "running",
+    vulnerabilities: { meltdown: "Not affected" },
+    mitigationsOff: false,
+    mitigationsDisabled: ["nopti"],
+  });
+  assert.equal(mac.hardening, undefined);
+});

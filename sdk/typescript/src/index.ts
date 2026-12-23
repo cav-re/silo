@@ -124,6 +124,7 @@ export type {
   NetworkPolicy,
   NetworkPolicyOptions,
   NodeInfo,
+  HostHardening,
   ClusterNode,
   ClusterStatus,
   Migration,

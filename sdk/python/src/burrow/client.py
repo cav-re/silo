@@ -36,6 +36,7 @@ from .types import (
     DrainResult,
     ImportedDisk,
     Health,
+    HostHardening,
     Lease,
     LeaseEvent,
     LifecycleEvent,
@@ -889,6 +890,9 @@ class Burrow:
                     f"{c.name}: {c.reason}" for c in n.status.readiness if not c.is_passing
                 ],
                 version=n.info.version,
+                hardening=(
+                    _host_hardening(n.info.hardening) if n.info.HasField("hardening") else None
+                ),
             )
             for n in res.nodes
         ]
@@ -951,6 +955,17 @@ class Burrow:
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+
+def _host_hardening(raw: Any) -> HostHardening:
+    return HostHardening(
+        smt_control=raw.smt_control or None,
+        smt_active=raw.is_smt_active if raw.HasField("is_smt_active") else None,
+        ksm=label(common_pb2.Ksm, raw.ksm, "KSM_") or None,
+        vulnerabilities=dict(raw.vulnerabilities),
+        mitigations_off=raw.is_mitigations_off,
+        mitigations_disabled=list(raw.mitigations_disabled),
+    )
 
 
 def _migration(m: Any) -> Migration:

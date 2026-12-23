@@ -712,6 +712,24 @@ class DiskCapacity:
 
 
 @dataclass
+class HostHardening:
+    """A Linux node's SMT, KSM and CPU vulnerability state, as read at its
+    startup. None where the kernel does not expose a value."""
+
+    # "on", "off", "forceoff", "notsupported" or "notimplemented".
+    smt_control: Optional[str] = None
+    smt_active: Optional[bool] = None
+    # "off", "running" or "unmerging".
+    ksm: Optional[str] = None
+    # Each CPU vulnerability the kernel names, with its status line.
+    vulnerabilities: Dict[str, str] = field(default_factory=dict)
+    # The kernel command line has `mitigations=off`.
+    mitigations_off: bool = False
+    # Every kernel parameter that turns a mitigation off.
+    mitigations_disabled: List[str] = field(default_factory=list)
+
+
+@dataclass
 class NodeInfo:
     id: str
     address: str
@@ -750,6 +768,8 @@ class NodeInfo:
     not_ready_reasons: List[str] = field(default_factory=list)
     # The Burrow release the node runs.
     version: str = ""
+    # None on a node that does not report it, as on a Mac.
+    hardening: Optional[HostHardening] = None
 
 
 @dataclass

@@ -339,12 +339,16 @@ fn nested_column(info: &common::NodeInfo) -> String {
 ///
 /// ASLEEP is the CPU charged to suspended, stopped and failed sandboxes. CPUS
 /// includes it unless the node runs with `--cpu-suspend-release`.
+///
+/// SMT and KSM are the host's SMT control and KSM state, `-` on a node that
+/// does not report them. `--json` adds its CPU vulnerabilities and any
+/// mitigations its kernel command line turns off.
 fn node_table(nodes: &[api::Node]) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<38} {:<22} {:>13} {:>6} {:>9} {:>9} {:>16} {:>5} {:<9} {:<24} {:<24} HOSTNAME",
+        "{:<38} {:<22} {:>13} {:>6} {:>9} {:>9} {:>16} {:>5} {:<9} {:<24} {:<8} {:<9} {:<24} HOSTNAME",
         "NODE",
         "ADDRESS",
         "CPUS",
@@ -355,6 +359,8 @@ fn node_table(nodes: &[api::Node]) -> String {
         "SBX",
         "STATE",
         "NESTED",
+        "SMT",
+        "KSM",
         "LABELS"
     );
     for node in nodes {
@@ -362,7 +368,7 @@ fn node_table(nodes: &[api::Node]) -> String {
         let status = node.status.clone().unwrap_or_default();
         let _ = writeln!(
             out,
-            "{:<38} {:<22} {:>13} {:>6} {:>9} {:>9} {:>16} {:>5} {:<9} {:<24} {:<24} {}",
+            "{:<38} {:<22} {:>13} {:>6} {:>9} {:>9} {:>16} {:>5} {:<9} {:<24} {:<8} {:<9} {:<24} {}",
             info.id,
             info.address,
             cpus_column(&info, &status),
@@ -373,11 +379,31 @@ fn node_table(nodes: &[api::Node]) -> String {
             status.running_sandboxes,
             node_state(node),
             truncate(&nested_column(&info), 24),
+            smt_column(&info),
+            ksm_text(&info).unwrap_or("-"),
             truncate(&format_tags(&info.labels), 24),
             info.hostname,
         );
     }
     out
+}
+
+/// The node's SMT control, `n/a` on a CPU without SMT, `-` when unreported.
+fn smt_column(info: &common::NodeInfo) -> &str {
+    match info.hardening.as_ref().map(|h| h.smt_control.as_str()) {
+        None | Some("") => "-",
+        Some("notsupported" | "notimplemented") => "n/a",
+        Some(control) => control,
+    }
+}
+
+fn ksm_text(info: &common::NodeInfo) -> Option<&'static str> {
+    match info.hardening.as_ref()?.ksm() {
+        common::Ksm::Unspecified => None,
+        common::Ksm::Off => Some("off"),
+        common::Ksm::Running => Some("running"),
+        common::Ksm::Unmerging => Some("unmerging"),
+    }
 }
 
 /// Committed CPUs over the node's cores, with `xN` after a node that
@@ -550,6 +576,20 @@ fn nodes_json(nodes: &[api::Node]) -> String {
                 "nested_virt_supported": info.is_nested_virt_supported,
                 "kernels": kernels,
                 "labels": pairs_json(&info.labels),
+                "hardening": info.hardening.as_ref().map(|hardening| serde_json::json!({
+                    "smt_control": match hardening.smt_control.as_str() {
+                        "" => serde_json::Value::Null,
+                        control => control.into(),
+                    },
+                    "smt_active": hardening.is_smt_active,
+                    "ksm": ksm_text(&info),
+                    "vulnerabilities": hardening
+                        .vulnerabilities
+                        .iter()
+                        .collect::<std::collections::BTreeMap<_, _>>(),
+                    "mitigations_off": hardening.is_mitigations_off,
+                    "mitigations_disabled": hardening.mitigations_disabled,
+                })),
             })
         })
         .collect();
@@ -758,5 +798,37 @@ mod tests {
         );
         assert_eq!(json[0]["gc_succeeded_at"], "2026-10-01T00:00:00Z");
         assert!(json[1]["gc_error"].is_null());
+    }
+
+    /// `node ls` shows each node's SMT control and KSM state, and `--json`
+    /// adds its CPU vulnerabilities and the mitigations turned off.
+    #[test]
+    fn node_ls_shows_host_hardening() {
+        use burrow_proto::common::v1::{HostHardening, Ksm, NodeStatus};
+        let mut hardened = node("node-a", NodeStatus::default());
+        hardened.info.as_mut().unwrap().hardening = Some(HostHardening {
+            smt_control: "forceoff".into(),
+            is_smt_active: Some(false),
+            ksm: Ksm::Running.into(),
+            vulnerabilities: [("meltdown".to_string(), "Not affected".to_string())].into(),
+            is_mitigations_off: true,
+            mitigations_disabled: vec!["mitigations=off".into()],
+        });
+        let nodes = [hardened, node("node-b", NodeStatus::default())];
+        let table = node_table(&nodes);
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(lines[0].contains(" SMT      KSM "), "{table}");
+        assert!(lines[1].contains(" forceoff running "), "{table}");
+        assert!(lines[2].contains(" -        -  "), "{table}");
+
+        let json: serde_json::Value = serde_json::from_str(&super::nodes_json(&nodes)).unwrap();
+        let hardening = &json[0]["hardening"];
+        assert_eq!(hardening["smt_control"], "forceoff");
+        assert_eq!(hardening["smt_active"], false);
+        assert_eq!(hardening["ksm"], "running");
+        assert_eq!(hardening["vulnerabilities"]["meltdown"], "Not affected");
+        assert_eq!(hardening["mitigations_off"], true);
+        assert_eq!(hardening["mitigations_disabled"][0], "mitigations=off");
+        assert!(json[1]["hardening"].is_null());
     }
 }

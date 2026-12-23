@@ -1,6 +1,6 @@
 """Nodes, as the control plane lists them."""
 
-from burrow import Burrow, DiskCapacity
+from burrow import Burrow, DiskCapacity, HostHardening
 from burrow._pb import api_pb2, common_pb2
 from burrow._transport import _DEFAULT
 
@@ -143,3 +143,37 @@ def test_cluster_status_and_upgrade_check():
     check = burrow.upgrade_check()
     assert not check.ready
     assert check.blockers[0].subject == "node-3"
+
+
+def test_a_node_reports_its_host_hardening():
+    burrow = Burrow(endpoint="localhost:1")
+    burrow.close()
+    burrow._transport = _Unary(
+        api_pb2.ListNodesResponse(
+            nodes=[
+                api_pb2.Node(
+                    info=common_pb2.NodeInfo(
+                        id="n1",
+                        hardening=common_pb2.HostHardening(
+                            smt_control="off",
+                            is_smt_active=False,
+                            ksm=common_pb2.KSM_RUNNING,
+                            vulnerabilities={"meltdown": "Not affected"},
+                            mitigations_disabled=["nopti"],
+                        ),
+                    )
+                ),
+                api_pb2.Node(info=common_pb2.NodeInfo(id="n2")),
+            ]
+        )
+    )
+    linux, mac = burrow.nodes()
+    assert linux.hardening == HostHardening(
+        smt_control="off",
+        smt_active=False,
+        ksm="running",
+        vulnerabilities={"meltdown": "Not affected"},
+        mitigations_off=False,
+        mitigations_disabled=["nopti"],
+    )
+    assert mac.hardening is None

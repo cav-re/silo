@@ -1092,6 +1092,8 @@ fn local_node_info(args: &ServeArgs) -> anyhow::Result<NodeInfo> {
         // Filled in once the kernels have been read.
         kernels: Vec::new(),
         version: burrow_common::VERSION.to_string(),
+        // Filled in on Linux at startup.
+        hardening: None,
     })
 }
 
@@ -2497,6 +2499,12 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         None => &args.data_dir,
     }));
     warn_if_buffered_loop(&args.data_dir);
+    #[cfg(target_os = "linux")]
+    {
+        let hardening = crate::hardening::read(std::path::Path::new("/"));
+        crate::hardening::warn_if_ksm_running(&hardening);
+        node_info.hardening = Some(hardening);
+    }
     if args.jailer.is_some() {
         warn_if_unlinkable(&args.data_dir, &args.chroot_base);
     }

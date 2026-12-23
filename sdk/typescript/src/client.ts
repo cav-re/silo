@@ -29,6 +29,7 @@ import type {
   EventsOptions,
   GetOptions,
   GetOrCreateOptions,
+  HostHardening,
   Lease,
   LeaseEvent,
   LeaseEventsQuery,
@@ -902,6 +903,7 @@ export class Burrow {
           .filter((c: any) => !c.isPassing)
           .map((c: any) => `${c.name ?? ""}: ${c.reason ?? ""}`),
         version: n.info?.version ?? "",
+        hardening: n.info?.hardening ? toHostHardening(n.info.hardening) : undefined,
       };
     });
   }
@@ -969,6 +971,20 @@ export class Burrow {
   [Symbol.dispose](): void {
     this.close();
   }
+}
+
+const KSM_STATES = ["off", "running", "unmerging"] as const;
+
+function toHostHardening(raw: any): HostHardening {
+  const ksm = enumOf(raw.ksm, "KSM_", KSM_STATES);
+  return {
+    smtControl: raw.smtControl || undefined,
+    smtActive: raw.isSmtActive ?? undefined,
+    ksm: ksm === "unknown" ? undefined : ksm,
+    vulnerabilities: raw.vulnerabilities ?? {},
+    mitigationsOff: Boolean(raw.isMitigationsOff),
+    mitigationsDisabled: raw.mitigationsDisabled ?? [],
+  };
 }
 
 function toMigration(m: any): Migration {

@@ -1041,6 +1041,40 @@ message NodeInfo {
   map<string, uint32> max_sandboxes_by_hypervisor = 32;
   // The Burrow release the node runs, e.g. "0.4.0".
   string version = 33;
+  // How the host is hardened against guests reading each other's memory
+  // through shared CPU or memory state, as read at startup. Informational
+  // only: placement does not consult it. Absent on a node that is not Linux.
+  HostHardening hardening = 34;
+}
+
+// A Linux host's SMT, KSM and CPU vulnerability state. A value the kernel
+// does not expose is left unset.
+message HostHardening {
+  // /sys/devices/system/cpu/smt/control: "on", "off", "forceoff",
+  // "notsupported" or "notimplemented".
+  string smt_control = 1;
+  // /sys/devices/system/cpu/smt/active: whether sibling threads are online.
+  optional bool is_smt_active = 2;
+  Ksm ksm = 3;
+  // Each file in /sys/devices/system/cpu/vulnerabilities, by name, e.g.
+  // {"spectre_v2": "Mitigation: Enhanced / Automatic IBRS"}.
+  map<string, string> vulnerabilities = 4;
+  // The kernel command line has `mitigations=off`.
+  bool is_mitigations_off = 5;
+  // Every kernel parameter that turns a mitigation off, e.g.
+  // ["mitigations=off", "nopti"].
+  repeated string mitigations_disabled = 6;
+}
+
+// /sys/kernel/mm/ksm/run.
+enum Ksm {
+  KSM_UNSPECIFIED = 0;
+  // 0: not merging.
+  KSM_OFF = 1;
+  // 1: merging identical pages, across guests too.
+  KSM_RUNNING = 2;
+  // 2: unmerging every merged page.
+  KSM_UNMERGING = 3;
 }
 
 // A guest kernel, named on a node and identified by content.
