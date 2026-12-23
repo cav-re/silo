@@ -84,9 +84,11 @@ fn has_partition_table(head: &[u8]) -> bool {
 
 /// Reads `feed` and sends what it holds to `tx` as chunks, then its end.
 /// Returns the disk's size, or `None` if the import ended first, which its
-/// response explains.
+/// response explains. A boot disk has to start with a partition table; a
+/// data disk is the guest's to lay out.
 fn produce(
     mut feed: Feed,
+    is_boot: bool,
     tx: &mpsc::Sender<api::ImportDiskInput>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> anyhow::Result<Option<u64>> {
@@ -95,7 +97,7 @@ fn produce(
     let mut offset = 0u64;
     loop {
         let length = feed.read(&mut chunk, offset)?;
-        if offset == 0 && !has_partition_table(&chunk[..length]) {
+        if is_boot && offset == 0 && !has_partition_table(&chunk[..length]) {
             anyhow::bail!(
                 "the boot disk has no GPT or MBR partition table, so it is not a whole disk"
             );
@@ -158,12 +160,14 @@ fn progress_printer() -> impl FnMut(u64, u64) {
     }
 }
 
-/// Streams `feed` to the node `build` is placed on, as the disk of that
-/// build, whose disk source names none.
+/// Streams `feed` to the node `build` is placed on, as the boot disk of
+/// that build, whose disk source names none, or with `is_boot` false as one
+/// of its data disks.
 pub async fn import(
     client: &mut Client,
     build: &api::BuildTemplateRequest,
     feed: Feed,
+    is_boot: bool,
 ) -> anyhow::Result<api::ImportDiskResponse> {
     let (tx, rx) = mpsc::channel(8);
     let start = api::ImportDiskInput {
@@ -175,7 +179,7 @@ pub async fn import(
     tx.send(start).await?;
     let producer = tokio::task::spawn_blocking(move || {
         let mut progress = progress_printer();
-        produce(feed, &tx, &mut progress)
+        produce(feed, is_boot, &tx, &mut progress)
     });
     let response = client
         .import_disk(tokio_stream::wrappers::ReceiverStream::new(rx))
@@ -191,8 +195,12 @@ pub async fn import(
         anyhow::bail!("the import ended before the disk was sent");
     };
     eprintln!(
-        "sent a {} MiB disk to node {}",
+        "sent a {} MiB {} to node {}",
         size >> 20,
+        match is_boot {
+            true => "boot disk",
+            false => "data disk",
+        },
         response.node_id
     );
     Ok(response)
@@ -240,6 +248,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(64);
         let size = produce(
             Feed::Stream(Box::new(std::io::Cursor::new(bytes.clone())), None),
+            true,
             &tx,
             &mut |_, _| {},
         )
@@ -252,7 +261,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let image = burrow_qcow2::Image::open(&path).unwrap();
         let (tx, mut rx) = mpsc::channel(64);
-        produce(Feed::Image(image), &tx, &mut |_, _| {}).unwrap();
+        produce(Feed::Image(image), true, &tx, &mut |_, _| {}).unwrap();
         assert_eq!(
             received(&mut rx),
             (bytes, 3),
@@ -266,17 +275,30 @@ mod tests {
         let blank = vec![0u8; 4096];
         assert!(
             produce(
-                Feed::Stream(Box::new(std::io::Cursor::new(blank)), None),
+                Feed::Stream(Box::new(std::io::Cursor::new(blank.clone())), None),
+                true,
                 &tx,
                 &mut |_, _| {}
             )
             .is_err()
+        );
+        // A data disk may be a bare filesystem, or nothing yet.
+        assert_eq!(
+            produce(
+                Feed::Stream(Box::new(std::io::Cursor::new(blank)), None),
+                false,
+                &tx,
+                &mut |_, _| {}
+            )
+            .unwrap(),
+            Some(4096)
         );
         let mut odd = vec![0u8; CHUNK + 1000];
         odd[510..512].copy_from_slice(&[0x55, 0xaa]);
         assert!(
             produce(
                 Feed::Stream(Box::new(std::io::Cursor::new(odd)), None),
+                true,
                 &tx,
                 &mut |_, _| {}
             )

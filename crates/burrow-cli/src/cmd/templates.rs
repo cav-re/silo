@@ -15,7 +15,7 @@ pub async fn run(mut client: Client, command: TemplatesCommand) -> anyhow::Resul
             let (request, migration) = args.request()?;
             let request = match migration {
                 Some(from) => crate::migrate::prepare(&mut client, request, from).await?,
-                None => request,
+                None => send_local_data_disks(&mut client, request).await?,
             };
             build_template(&mut client, request).await?;
         }
@@ -134,6 +134,16 @@ pub struct BuildArgs {
     /// the file against it, and keeps a download for later builds naming it.
     #[arg(long)]
     sha256: Option<String>,
+    /// A data disk of a disk: source, after its boot disk, as
+    /// `[SERIAL=]SOURCE`. SOURCE is a file name in --node's imports
+    /// directory, an https URL, `image:REF` for a containerDisk image,
+    /// `empty:SIZE` for an empty disk of a size like 20g, or `local:PATH`
+    /// for a raw or qcow2 file here, which is streamed to the node. SERIAL
+    /// is what the guest finds the disk by: lowercase letters, digits and
+    /// `_`, at most 20, `data<N>` when not given. Repeatable, at most 8, in
+    /// the order the guest finds them.
+    #[arg(long = "data-disk", value_parser = parse_data_disk)]
+    data_disks: Vec<api::DataDiskSource>,
     /// Windows installer ISO in place of the edition's evaluation media: an
     /// https URL, or a file name in --node's imports directory.
     #[arg(long)]
@@ -228,6 +238,9 @@ impl BuildArgs {
         self.disk.check(&source)?;
         let is_disk = matches!(source, BuildSource::Disk(_));
         let is_windows = matches!(source, BuildSource::Windows(_));
+        if !self.data_disks.is_empty() && !is_disk {
+            refuse("--data-disk", "a disk:")?;
+        }
         for (set, flag) in [
             (self.iso.is_some(), "--iso"),
             (self.install_image.is_some(), "--install-image"),
@@ -284,6 +297,8 @@ impl BuildArgs {
                         .unwrap_or_default()
                         .to_string(),
                     is_agent_installed: self.disk.agent_installed,
+                    registry_secrets: self.disk.registry_secrets,
+                    data_disks: self.data_disks,
                     ..Default::default()
                 })
             }
@@ -378,6 +393,11 @@ pub struct DiskFlags {
     /// installed as the burrow-guest service, replacing the agent it runs.
     #[arg(long = "agent-installed", requires = "from")]
     agent_installed: bool,
+    /// Leave a migrated VM's disks other than its boot disk behind, as a
+    /// template of the boot disk alone. Without it each becomes a data disk
+    /// of the template.
+    #[arg(long = "no-data-disks", requires = "from")]
+    no_data_disks: bool,
     /// Give each sandbox of a disk or Windows template a TPM 2.0 of its own,
     /// as Windows 11 expects.
     #[arg(long, requires = "from")]
@@ -422,6 +442,9 @@ impl DiskFlags {
         if self.libvirt_uri.is_some() && !is_libvirt {
             refuse("--libvirt-uri", "a libvirt:")?;
         }
+        if self.no_data_disks && !is_libvirt && !is_kubevirt {
+            refuse("--no-data-disks", "a libvirt: or kubevirt:")?;
+        }
         for (set, flag) in [
             (self.kubeconfig.is_some(), "--kubeconfig"),
             (self.context.is_some(), "--context"),
@@ -433,8 +456,9 @@ impl DiskFlags {
         if !self.registry_secrets.is_empty()
             && !matches!(source, BuildSource::Image(_))
             && !is_kubevirt
+            && !is_disk
         {
-            refuse("--registry-secret", "an image: or kubevirt:")?;
+            refuse("--registry-secret", "an image:, disk: or kubevirt:")?;
         }
         Ok(())
     }
@@ -452,6 +476,7 @@ impl DiskFlags {
                     .libvirt_uri
                     .clone()
                     .unwrap_or_else(|| crate::migrate::libvirt::DEFAULT_URI.into()),
+                is_data_skipped: self.no_data_disks,
             },
             BuildSource::Kubevirt(reference) => {
                 let Some((namespace, vm)) = reference
@@ -465,6 +490,7 @@ impl DiskFlags {
                     name: vm.into(),
                     kubeconfig: self.kubeconfig.clone(),
                     context: self.context.clone(),
+                    is_data_skipped: self.no_data_disks,
                 }
             }
             _ => anyhow::bail!("only a libvirt: or kubevirt: VM is migrated"),
@@ -510,6 +536,100 @@ pub fn parse_vm_source(text: &str) -> Result<BuildSource, String> {
              template of it with `burrow templates build` and create with --template"
         )),
     }
+}
+
+/// A `--data-disk` value, `[SERIAL=]SOURCE`. A `local:PATH` disk is named
+/// by its path as its upload until it is streamed to the node.
+fn parse_data_disk(text: &str) -> Result<api::DataDiskSource, String> {
+    let (serial, source) = match text.split_once('=') {
+        Some((serial, source))
+            if !serial.is_empty()
+                && serial
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') =>
+        {
+            (serial.to_string(), source)
+        }
+        _ => (String::new(), text),
+    };
+    let disk = if source.starts_with("https://") {
+        api::DataDiskSource {
+            url: source.into(),
+            ..Default::default()
+        }
+    } else if let Some(image) = source.strip_prefix("image:") {
+        api::DataDiskSource {
+            image: image.into(),
+            ..Default::default()
+        }
+    } else if let Some(size) = source.strip_prefix("empty:") {
+        api::DataDiskSource {
+            size_mib: parse_size_mib(size)?,
+            ..Default::default()
+        }
+    } else if let Some(path) = source.strip_prefix("local:") {
+        api::DataDiskSource {
+            upload: format!("{LOCAL}{path}"),
+            ..Default::default()
+        }
+    } else if source.is_empty() || source.contains(':') {
+        return Err(format!(
+            "{text:?} is not [SERIAL=]FILE, an https URL, image:REF, empty:SIZE or local:PATH"
+        ));
+    } else {
+        api::DataDiskSource {
+            file: source.into(),
+            ..Default::default()
+        }
+    };
+    Ok(api::DataDiskSource { serial, ..disk })
+}
+
+/// How a `local:PATH` data disk is named until it is streamed.
+const LOCAL: &str = "local:";
+
+/// Streams each `local:PATH` data disk of `request` to the node the build
+/// is placed on, or that it names, and names it by its upload.
+async fn send_local_data_disks(
+    client: &mut Client,
+    mut request: api::BuildTemplateRequest,
+) -> anyhow::Result<api::BuildTemplateRequest> {
+    use api::build_template_request::Source;
+    let Some(Source::Disk(disk)) = &request.source else {
+        return Ok(request);
+    };
+    let locals: Vec<(usize, String)> = disk
+        .data_disks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, data)| {
+            data.upload
+                .strip_prefix(LOCAL)
+                .map(|path| (index, path.to_string()))
+        })
+        .collect();
+    for (index, path) in locals {
+        let image = burrow_qcow2::Image::open_chain(
+            std::path::Path::new(&path),
+            None,
+            &mut |from, backing| {
+                Ok(from
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .join(&backing.name))
+            },
+        )
+        .map_err(|err| anyhow::anyhow!("opening data disk {path}: {err}"))?;
+        let build = crate::migrate::import_build(&request);
+        let imported =
+            crate::migrate::import(client, &build, crate::migrate::Feed::Image(image), false)
+                .await?;
+        request.node_id = imported.node_id;
+        if let Some(Source::Disk(disk)) = &mut request.source {
+            disk.data_disks[index].upload = imported.upload;
+        }
+    }
+    Ok(request)
 }
 
 /// The operating system on a disk to import.
@@ -915,6 +1035,7 @@ mod tests {
             Some(crate::migrate::From::Libvirt {
                 domain: "web01".into(),
                 uri: "qemu+ssh://kvm1/system".into(),
+                is_data_skipped: false,
             })
         );
         assert!(request.name.is_empty());
@@ -950,6 +1071,7 @@ mod tests {
                 name: "fedora".into(),
                 kubeconfig: None,
                 context: Some("prod".into()),
+                is_data_skipped: false,
             })
         );
         assert_eq!(request.name, "fedora");
@@ -983,6 +1105,96 @@ mod tests {
         ] {
             assert!(prepared(args).is_err(), "{args:?}");
         }
+    }
+
+    /// Each --data-disk is a data disk of the disk source, in order, under
+    /// the serial it is given; a local one is named by its path until it is
+    /// sent; another source refuses them, and a migration skips its VM's
+    /// with --no-data-disks.
+    #[test]
+    fn data_disks_are_given_in_order_with_their_serials() {
+        use api::build_template_request::Source;
+        let request = build(&[
+            "noble",
+            "--from",
+            "disk:noble.raw",
+            "--os",
+            "linux",
+            "--node",
+            "n1",
+            "--data-disk",
+            "db=empty:20g",
+            "--data-disk",
+            "logs.raw",
+            "--data-disk",
+            "https://example.com/seed.qcow2",
+            "--data-disk",
+            "tools=image:quay.io/acme/tools:1",
+            "--data-disk",
+            "local:/tmp/a=b.qcow2",
+            "--registry-secret",
+            "quay",
+        ])
+        .unwrap();
+        let Some(Source::Disk(disk)) = request.source else {
+            panic!("not a disk");
+        };
+        let disks: Vec<_> = disk
+            .data_disks
+            .iter()
+            .map(|d| {
+                (
+                    d.serial.as_str(),
+                    d.file.as_str(),
+                    d.url.as_str(),
+                    d.image.as_str(),
+                    d.upload.as_str(),
+                    d.size_mib,
+                )
+            })
+            .collect();
+        assert_eq!(
+            disks,
+            [
+                ("db", "", "", "", "", 20 * 1024),
+                ("", "logs.raw", "", "", "", 0),
+                ("", "", "https://example.com/seed.qcow2", "", "", 0),
+                ("tools", "", "", "quay.io/acme/tools:1", "", 0),
+                ("", "", "", "", "local:/tmp/a=b.qcow2", 0),
+            ]
+        );
+        assert_eq!(disk.registry_secrets, ["quay"]);
+        for args in [
+            &["t", "--from", "image:alpine", "--data-disk", "empty:1g"][..],
+            &["--from", "libvirt:web01", "--data-disk", "empty:1g"],
+            &[
+                "t",
+                "--from",
+                "disk:noble.raw",
+                "--os",
+                "linux",
+                "--data-disk",
+                "ftp:x",
+            ],
+            &[
+                "t",
+                "--from",
+                "disk:noble.raw",
+                "--os",
+                "linux",
+                "--no-data-disks",
+            ],
+        ] {
+            assert!(prepared(args).is_err(), "{args:?}");
+        }
+        let (_, from) = prepared(&["--from", "libvirt:web01", "--no-data-disks"]).unwrap();
+        assert!(matches!(
+            from,
+            Some(crate::migrate::From::Libvirt {
+                is_data_skipped: true,
+                ..
+            })
+        ));
     }
 
     #[test]

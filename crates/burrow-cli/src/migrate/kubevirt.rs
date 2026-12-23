@@ -27,6 +27,17 @@ pub enum BootDisk {
     Claim(String),
 }
 
+/// A data disk's contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataDisk {
+    /// A containerDisk image.
+    Image(String),
+    /// A PersistentVolumeClaim, or the claim of a DataVolume.
+    Claim(String),
+    /// An emptyDisk of this many bytes.
+    Empty(u64),
+}
+
 /// A quantity as Kubernetes writes one, in bytes.
 fn quantity(text: &str) -> Option<u64> {
     let split = text
@@ -90,8 +101,12 @@ fn os_hint(vm: &Value) -> Option<(Os, String)> {
         .map(|_| (Os::Windows, "Hyper-V enlightenments".into()))
 }
 
-/// Maps a VirtualMachine, as the API returns it.
-pub fn parse(vm: &Value) -> anyhow::Result<(Vm, BootDisk)> {
+/// The buses a data disk may be on. Each becomes virtio in a sandbox.
+const DATA_BUSES: [&str; 3] = ["virtio", "scsi", "sata"];
+
+/// Maps a VirtualMachine, as the API returns it: the VM, its boot disk and
+/// the disks carried over as data disks, in the VM's order.
+pub fn parse(vm: &Value) -> anyhow::Result<(Vm, BootDisk, Vec<DataDisk>)> {
     let namespace = text(vm, "/metadata/namespace").unwrap_or("default");
     let name = text(vm, "/metadata/name").unwrap_or_default().to_string();
     let what = format!("KubeVirt VM {namespace}/{name}");
@@ -157,11 +172,57 @@ pub fn parse(vm: &Value) -> anyhow::Result<(Vm, BootDisk)> {
             .to_string()
     };
     let mut dropped = Vec::new();
+    let mut data = Vec::new();
+    let mut data_disks: Vec<(String, String)> = Vec::new();
     for disk in disks {
         let disk_name = disk["name"].as_str().unwrap_or_default();
         if disk_name == boot_name {
             continue;
         }
+        let contents = volume(disk_name).and_then(|volume| {
+            match (
+                text(volume, "/containerDisk/image"),
+                claim(volume),
+                text(volume, "/emptyDisk/capacity").and_then(quantity),
+            ) {
+                (Some(image), _, _) => Some(DataDisk::Image(image.to_string())),
+                (None, Some(claim), _) => Some(DataDisk::Claim(claim)),
+                (None, None, Some(bytes)) => Some(DataDisk::Empty(bytes)),
+                (None, None, None) => None,
+            }
+        });
+        let refused = match contents {
+            _ if is_cdrom(disk) => Some("a cdrom is not carried over".to_string()),
+            _ if disk.get("lun").is_some() => Some("a lun is not carried over".to_string()),
+            Some(_) if !DATA_BUSES.contains(&bus(disk).as_str()) => {
+                Some(format!("it is on the {} bus", bus(disk)))
+            }
+            Some(_) if data.len() == super::MAX_DATA_DISKS => Some(format!(
+                "a template has at most {} data disks",
+                super::MAX_DATA_DISKS
+            )),
+            Some(contents) => {
+                let taken: Vec<String> = data_disks
+                    .iter()
+                    .map(|(serial, _)| serial.clone())
+                    .collect();
+                let names = [disk["serial"].as_str().unwrap_or_default(), disk_name];
+                data_disks.push((
+                    super::serial_for(&names, &taken),
+                    format!(
+                        "{disk_name}: {}",
+                        match &contents {
+                            DataDisk::Image(image) => format!("containerDisk {image}"),
+                            DataDisk::Claim(claim) => format!("claim {claim}"),
+                            DataDisk::Empty(bytes) => format!("emptyDisk of {} MiB", bytes >> 20),
+                        }
+                    ),
+                ));
+                data.push(contents);
+                continue;
+            }
+            None => None,
+        };
         let what = volume(disk_name).map_or_else(
             || "no volume".to_string(),
             |volume| {
@@ -200,11 +261,13 @@ pub fn parse(vm: &Value) -> anyhow::Result<(Vm, BootDisk)> {
         );
         let device = match is_cdrom(disk) {
             true => "cdrom",
+            false if disk.get("lun").is_some() => "lun",
             false => "disk",
         };
+        let why = refused.map_or_else(String::new, |why| format!(": {why}"));
         dropped.push(match what.starts_with("cloudInit") {
             true => what,
-            false => format!("{device} {disk_name} ({what}); attach a volume for its data"),
+            false => format!("{device} {disk_name} ({what}){why}; attach a volume for its data"),
         });
     }
     let interfaces = domain["devices"]["interfaces"].as_array().unwrap_or(&empty);
@@ -269,9 +332,11 @@ pub fn parse(vm: &Value) -> anyhow::Result<(Vm, BootDisk)> {
             },
             boot_bus: bus(boot),
             is_virtio_net,
+            data_disks,
             dropped,
         },
         boot_disk,
+        data,
     ))
 }
 
@@ -650,7 +715,7 @@ mod tests {
 
     #[test]
     fn a_container_disk_vm_maps_its_shape_and_reports_cloud_init() {
-        let (vm, disk) = parse(&container_disk_vm()).unwrap();
+        let (vm, disk, _) = parse(&container_disk_vm()).unwrap();
         assert_eq!(
             disk,
             BootDisk::Image("quay.io/containerdisks/fedora:40".into())
@@ -677,8 +742,10 @@ mod tests {
 
     #[test]
     fn a_data_volume_vm_maps_its_claim_firmware_and_windows() {
-        let (vm, disk) = parse(&data_volume_vm()).unwrap();
+        let (vm, disk, data) = parse(&data_volume_vm()).unwrap();
         assert_eq!(disk, BootDisk::Claim("win2022-root".into()));
+        assert_eq!(data, [DataDisk::Claim("win2022-data".into())]);
+        assert_eq!(vm.data_disks[0].0, "data");
         assert_eq!((vm.vcpus, vm.mem_mib), (4, 8192));
         assert_eq!(
             vm.firmware,
@@ -691,8 +758,78 @@ mod tests {
         assert!(!vm.is_running);
         assert_eq!(vm.boot_bus, "sata");
         assert_eq!(vm.is_virtio_net, Some(false));
-        assert!(vm.dropped[0].starts_with("cdrom installer (claim win-iso)"));
-        assert!(vm.dropped[1].starts_with("disk data (claim win2022-data)"));
+        assert!(
+            vm.dropped[0]
+                .starts_with("cdrom installer (claim win-iso): a cdrom is not carried over")
+        );
+        assert!(!vm.dropped.iter().any(|line| line.contains("win2022-data")));
+    }
+
+    /// A containerDisk, a claim and an emptyDisk beside the boot disk are
+    /// each a data disk, in order; one on a bus a sandbox has no
+    /// counterpart of, and a LUN, are left behind.
+    #[test]
+    fn other_disks_are_carried_over_unless_a_sandbox_cannot_attach_them() {
+        let mut vm = container_disk_vm();
+        let spec = &mut vm["spec"]["template"]["spec"];
+        for (disk, volume) in [
+            (
+                json!({"name": "tools", "disk": {"bus": "virtio"}}),
+                json!({"name": "tools", "containerDisk": {"image": "quay.io/acme/tools:1"}}),
+            ),
+            (
+                json!({"name": "db-data", "serial": "DB", "disk": {"bus": "scsi"}}),
+                json!({"name": "db-data", "persistentVolumeClaim": {"claimName": "db"}}),
+            ),
+            (
+                json!({"name": "scratch", "disk": {}}),
+                json!({"name": "scratch", "emptyDisk": {"capacity": "10Gi"}}),
+            ),
+            (
+                json!({"name": "stick", "disk": {"bus": "usb"}}),
+                json!({"name": "stick", "emptyDisk": {"capacity": "1Gi"}}),
+            ),
+            (
+                json!({"name": "san", "lun": {}}),
+                json!({"name": "san", "persistentVolumeClaim": {"claimName": "san"}}),
+            ),
+        ] {
+            spec["domain"]["devices"]["disks"]
+                .as_array_mut()
+                .unwrap()
+                .push(disk);
+            spec["volumes"].as_array_mut().unwrap().push(volume);
+        }
+        let (vm, _, data) = parse(&vm).unwrap();
+        assert_eq!(
+            data,
+            [
+                DataDisk::Image("quay.io/acme/tools:1".into()),
+                DataDisk::Claim("db".into()),
+                DataDisk::Empty(10 << 30),
+            ]
+        );
+        assert_eq!(
+            vm.data_disks
+                .iter()
+                .map(|(serial, _)| serial.as_str())
+                .collect::<Vec<_>>(),
+            ["tools", "db", ""]
+        );
+        assert!(
+            vm.dropped
+                .iter()
+                .any(|line| line.starts_with("disk stick (emptyDisk): it is on the usb bus")),
+            "{:?}",
+            vm.dropped
+        );
+        assert!(
+            vm.dropped
+                .iter()
+                .any(|line| line.starts_with("lun san (claim san): a lun is not carried over")),
+            "{:?}",
+            vm.dropped
+        );
     }
 
     #[test]

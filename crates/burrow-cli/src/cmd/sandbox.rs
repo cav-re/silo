@@ -1547,6 +1547,7 @@ mod tests {
                 name: "fedora".into(),
                 kubeconfig: None,
                 context: Some("prod".into()),
+                is_data_skipped: false,
             }
         );
         assert!(build.name.is_empty());
@@ -1573,6 +1574,7 @@ mod tests {
             crate::migrate::From::Libvirt {
                 domain: "web01".into(),
                 uri: "qemu+ssh://kvm1/system".into(),
+                is_data_skipped: false,
             }
         );
 
