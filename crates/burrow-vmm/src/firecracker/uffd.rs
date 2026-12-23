@@ -1962,36 +1962,44 @@ impl<'a> Serving<'a> {
     ///
     /// A page that cannot be filled, its contents failing to arrive or its
     /// memory to be charged, ends the filling and leaves the block on small
-    /// pages, with the rest to fault in on their own.
-    fn fill_block(&self, blocks: &Blocks, region: &RegionMapping, at: u64) {
+    /// pages, with the rest to fault in on their own. Returns how many
+    /// pages it filled.
+    fn fill_block(&self, blocks: &Blocks, region: &RegionMapping, at: u64) -> u64 {
         let (start, end) = region.block_of(at);
-        if self.fill_pieces(region, start, end) && end - start == BLOCK {
+        let (filled, is_whole) = self.fill_pieces(region, start, end);
+        if is_whole && end - start == BLOCK {
             blocks.collapse.lock().unwrap().run(start, end);
         }
+        filled
     }
 
     /// Fills every page of `[start, end)`, inside one block, not served
-    /// yet, a piece at a time. Returns whether all of it is filled.
-    fn fill_pieces(&self, region: &RegionMapping, start: u64, end: u64) -> bool {
+    /// yet, a piece at a time. Returns how many pages it filled, and whether
+    /// all of it is filled.
+    fn fill_pieces(&self, region: &RegionMapping, start: u64, end: u64) -> (u64, bool) {
         let offset = region.offset_of(start);
         if let Some(source) = self.layers.first().and_then(|layer| layer.source.as_ref())
             && source.ensure_ahead(offset, end - start).is_err()
         {
-            return false;
+            return (0, false);
         }
+        let mut filled = 0;
         let mut piece = start;
         while piece < end {
             if self.is_over() {
-                return false;
+                return (filled, false);
             }
             let piece_end = region.piece_end(piece, end);
             match self.fill_missing(region, piece, piece_end) {
-                Ok(Some(_)) => piece = piece_end,
+                Ok(Some(pieces)) => {
+                    filled += pieces;
+                    piece = piece_end;
+                }
                 Ok(None) => std::thread::sleep(Duration::from_millis(1)),
-                Err(_) => return false,
+                Err(_) => return (filled, false),
             }
         }
-        true
+        (filled, true)
     }
 
     /// Fills the plan's pages until it is done or the VM stops, waiting out
@@ -2059,15 +2067,16 @@ impl<'a> Serving<'a> {
             // Collapsed only once the VM is restored: until then its few
             // faults are Firecracker and KVM putting it back together, one
             // after another, and the filler collapses it after.
-            match self.stop.is_restored() {
+            filled += match self.stop.is_restored() {
                 true => self.fill_block(blocks, region, start),
                 false => {
-                    if self.fill_pieces(region, start, end) {
+                    let (pages, is_whole) = self.fill_pieces(region, start, end);
+                    if is_whole {
                         self.defer(region, start);
                     }
+                    pages
                 }
-            }
-            filled += ((end - start) / memfile::PAGE) as usize;
+            } as usize;
         }
         filled
     }
@@ -2825,8 +2834,9 @@ mod tests {
 
     /// Pages 500..530 are defined by no layer. A prefetch fills 505..520 and
     /// 1000..1010 first, across a block boundary, as the plan of an earlier
-    /// restore would.
-    fn serve_a_guest(name: &str, blocks: Option<&Blocks>) -> memfile::PageMap {
+    /// restore would. Returns the pages the prefetch filled, and those filled
+    /// once the guest has faulted once.
+    fn serve_a_guest(name: &str, blocks: Option<&Blocks>) -> (memfile::PageMap, memfile::PageMap) {
         let guest = Guest::new(name);
         let layers = vec![guest.layer(
             vec![
@@ -2836,16 +2846,15 @@ mod tests {
             None,
         )];
         let served = Served::new(PAGES);
-        assert_eq!(
-            guest.prefetch(
-                &layers,
-                blocks,
-                &served,
-                &Stop::new().unwrap(),
-                (505..520).chain(1000..1010)
-            ),
-            25
+        let filled = guest.prefetch(
+            &layers,
+            blocks,
+            &served,
+            &Stop::new().unwrap(),
+            (505..520).chain(1000..1010),
         );
+        let prefetched = served.map();
+        assert_eq!(filled as u64, prefetched.count());
         let mut after_one = None;
         let faulted = guest.serve(layers, blocks, &served, || {
             assert_eq!(guest.read(1500), 1501);
@@ -2863,12 +2872,17 @@ mod tests {
         });
         assert!(faulted.contains(1500));
         assert_eq!(served.map().count(), PAGES);
-        after_one.unwrap()
+        (prefetched, after_one.unwrap())
     }
 
+    /// The prefetch fills the two blocks its pages fall in whole, the pages
+    /// no layer defines with them.
     #[test]
     fn a_fault_and_prefetched_pages_are_filled_with_their_blocks() {
-        let after_one = serve_a_guest("blocks", Some(&blocks()));
+        let per_block = BLOCK / memfile::PAGE;
+        let (prefetched, after_one) = serve_a_guest("blocks", Some(&blocks()));
+        assert_eq!(prefetched.count(), 2 * per_block);
+        assert!((0..2 * per_block).all(|page| prefetched.contains(page)));
         assert!(after_one.contains(1500));
     }
 
@@ -2996,7 +3010,13 @@ mod tests {
 
     #[test]
     fn a_fault_fills_one_page_with_huge_pages_off() {
-        let after_one = serve_a_guest("pages", None);
+        let (prefetched, after_one) = serve_a_guest("pages", None);
+        assert_eq!(prefetched.count(), 25);
+        assert!(
+            (505..520)
+                .chain(1000..1010)
+                .all(|page| prefetched.contains(page))
+        );
         assert!(after_one.contains(1500));
         assert_eq!(after_one.count(), 1 + 25);
     }
