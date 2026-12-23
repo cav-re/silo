@@ -584,6 +584,7 @@ mod tests {
                     "image_type",
                     "num_queues",
                     "path",
+                    "poll_us",
                     "rate_limiter_config",
                     "readonly",
                     "serial",
