@@ -342,18 +342,24 @@ pub async fn put_memory(
 }
 
 /// Reads segments `run` of `index`: back to back in one pack, read with one
-/// range request, or one stored on its own. Returns each segment's bytes,
-/// checked against its id, and the bytes the store sent.
+/// range request, or one stored on its own. Hands each segment's bytes,
+/// checked against its id, to `each` as soon as they are, and returns the
+/// bytes the store sent.
 async fn fetch_run(
     store: &ObjectStore,
     index: &Arc<PackIndex>,
     run: Vec<u64>,
-) -> Result<(Vec<(u64, Vec<u8>)>, u64), Status> {
+    mut each: impl FnMut(u64, Vec<u8>) -> Result<(), Status> + Send + 'static,
+) -> Result<u64, Status> {
     let first = &index.segments[&run[0]];
     let (pack, start) = match &first.place {
         Place::Chunk => {
             let bytes = crate::chunks::fetch_chunk(store, &first.id).await?;
-            return Ok((vec![(run[0], bytes)], 0));
+            let n = run[0];
+            return tokio::task::spawn_blocking(move || each(n, bytes))
+                .await
+                .map_err(|err| Status::internal(format!("writing a segment: {err}")))?
+                .map(|()| 0);
         }
         Place::Packed { pack, offset, .. } => (pack.clone(), *offset),
     };
@@ -365,28 +371,26 @@ async fn fetch_run(
     let sent = body.len() as u64;
     let (store, index) = (store.clone(), Arc::clone(index));
     tokio::task::spawn_blocking(move || {
-        run.into_iter()
-            .map(|n| {
-                let segment = &index.segments[&n];
-                let Place::Packed {
-                    offset, len, pages, ..
-                } = &segment.place
-                else {
-                    unreachable!("a run of a pack holds only its frames")
-                };
-                let from = (offset - start) as usize;
-                let (s, e) = index.range(n);
-                let bytes = decode_frame(
-                    &store,
-                    segment,
-                    pages,
-                    &body[from..from + *len as usize],
-                    (e - s) as usize,
-                )?;
-                Ok((n, bytes))
-            })
-            .collect::<Result<Vec<_>, Status>>()
-            .map(|segments| (segments, sent))
+        for n in run {
+            let segment = &index.segments[&n];
+            let Place::Packed {
+                offset, len, pages, ..
+            } = &segment.place
+            else {
+                unreachable!("a run of a pack holds only its frames")
+            };
+            let from = (offset - start) as usize;
+            let (s, e) = index.range(n);
+            let bytes = decode_frame(
+                &store,
+                segment,
+                pages,
+                &body[from..from + *len as usize],
+                (e - s) as usize,
+            )?;
+            each(n, bytes)?;
+        }
+        Ok(sent)
     })
     .await
     .map_err(|err| Status::internal(format!("opening frames: {err}")))?
@@ -623,16 +627,24 @@ impl Hydrator {
         Ok(true)
     }
 
+    /// Records a segment as present, or a read of it as given up. Either
+    /// may come twice, from a fault's read and a run's of one segment: a
+    /// present segment stays so, and only one being read becomes missing.
     fn settle(&self, n: u64, is_present: bool) {
         let mut state = self.state.lock().unwrap();
-        if is_present {
-            state.slots.insert(n, Slot::Present);
-            state.remaining -= 1;
-            if state.remaining == 0 {
-                self.complete(&mut state);
+        match (state.slots.get(&n).copied(), is_present) {
+            (Some(Slot::Present) | None, _) => return,
+            (_, true) => {
+                state.slots.insert(n, Slot::Present);
+                state.remaining -= 1;
+                if state.remaining == 0 {
+                    self.complete(&mut state);
+                }
             }
-        } else {
-            state.slots.insert(n, Slot::Missing);
+            (Some(Slot::Fetching), false) => {
+                state.slots.insert(n, Slot::Missing);
+            }
+            (Some(Slot::Missing), false) => return,
         }
         drop(state);
         self.arrived.notify_all();
@@ -699,38 +711,54 @@ impl Hydrator {
     }
 
     /// Reads a run taken for reading and writes it in place.
+    /// Reads a run and writes it in place, each segment present as soon as
+    /// it is written rather than once the whole run is.
     async fn read_run(&self, run: Vec<u64>) -> Result<(), Status> {
         self.requests.fetch_add(1, Ordering::Relaxed);
-        let (segments, sent) = match fetch_run(&self.store, &self.index, run.clone()).await {
-            Ok(fetched) => fetched,
-            Err(err) => {
-                for n in run {
-                    self.settle(n, false);
-                }
-                return Err(err);
-            }
-        };
-        self.bytes.fetch_add(sent, Ordering::Relaxed);
         let this = self.me.upgrade().expect("a hydrator reads only while held");
-        tokio::task::spawn_blocking(move || {
-            let mut first = Ok(());
-            for (n, bytes) in segments {
-                let (start, _) = this.index.range(n);
-                let written = crate::chunks::write_chunk(&this.file, start, &bytes);
-                this.settle(n, written.is_ok());
-                if let Err(err) = written
-                    && first.is_ok()
-                {
-                    first = Err(Status::internal(format!(
-                        "writing {}: {err}",
-                        this.path.display()
-                    )));
-                }
-            }
-            first
+        let fetched = fetch_run(&self.store, &self.index, run.clone(), move |n, bytes| {
+            let (start, _) = this.index.range(n);
+            let written = crate::chunks::write_chunk(&this.file, start, &bytes);
+            this.settle(n, written.is_ok());
+            written
+                .map_err(|err| Status::internal(format!("writing {}: {err}", this.path.display())))
         })
-        .await
-        .map_err(|err| Status::internal(format!("writing a segment: {err}")))?
+        .await;
+        // Whatever the run did not bring is for another read to take.
+        for &n in &run {
+            self.settle(n, false);
+        }
+        self.bytes
+            .fetch_add(*fetched.as_ref().unwrap_or(&0), Ordering::Relaxed);
+        fetched.map(drop)
+    }
+
+    /// Reads the segments a fault needs at once: those nothing reads yet,
+    /// and those a run is reading, again, rather than waiting behind a run
+    /// still on its way.
+    fn read_now(&self, segments: &[u64]) -> std::io::Result<()> {
+        let wanted: Vec<u64> = {
+            let mut state = self.state.lock().unwrap();
+            segments
+                .iter()
+                .copied()
+                .filter(|n| match state.slots.get(n) {
+                    Some(Slot::Missing) => {
+                        state.slots.insert(*n, Slot::Fetching);
+                        true
+                    }
+                    Some(Slot::Fetching) => true,
+                    _ => false,
+                })
+                .collect()
+        };
+        let read = self.runtime.block_on(futures::future::join_all(
+            wanted.into_iter().map(|n| self.read_run(vec![n])),
+        ));
+        match read.into_iter().find_map(Result::err) {
+            Some(err) => Err(std::io::Error::other(err.message().to_string())),
+            None => Ok(()),
+        }
     }
 
     /// Reads every run `cursor` names, `reads` at a time.
@@ -914,8 +942,11 @@ impl burrow_vmm::PageSource for Hydrator {
             return Ok(());
         }
         self.stalls.fetch_add(1, Ordering::Relaxed);
-        let reads = segments.len();
-        self.ensure_segments(segments, reads)
+        self.read_now(&segments)?;
+        match self.is_present(&segments) {
+            true => Ok(()),
+            false => self.ensure_segments(segments, 1),
+        }
     }
 
     fn ensure_ahead(&self, offset: u64, len: u64) -> std::io::Result<()> {
@@ -1241,6 +1272,34 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hydrator.reads().stalls, 0);
+    }
+
+    /// A fault does not wait behind a run on its way: it reads its segment
+    /// again, and the run arriving after counts it once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fault_reads_past_a_run_in_flight_and_is_counted_once() {
+        use burrow_vmm::PageSource as _;
+        let store = crate::objstore::fake::store(true).await;
+        let dir = Dir::new("fault-past-run");
+        let original = image(&dir.0.join("mem"), 2);
+        let index = put_memory(&store, &dir.0, &["mem".into()], None)
+            .await
+            .unwrap();
+        let hydrator = Hydrator::begin(store, index, &dir.0.join("out"), &[]).unwrap();
+        let run = hydrator
+            .take_run(&mut hydrator.fill.lock().unwrap())
+            .unwrap();
+        assert_eq!(run, vec![0, 1]);
+        let held = Arc::clone(&hydrator);
+        tokio::task::spawn_blocking(move || held.ensure(4096, 4096))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hydrator.reads().stalls, 1);
+        assert!(!hydrator.is_complete());
+        hydrator.read_run(run).await.unwrap();
+        assert!(hydrator.is_complete());
+        assert_eq!(std::fs::read(dir.0.join("out")).unwrap(), original);
     }
 
     #[tokio::test]
