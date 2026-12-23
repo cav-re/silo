@@ -336,10 +336,7 @@ pub fn seal_from(
         dest.set_len(tags_at + pages * TAG_BYTES as u64)?;
         dest.write_all_at(&header, 0)?;
         let ranges = map.ranges();
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .clamp(1, 4);
-        let chunks: Vec<Vec<(u64, u64)>> = split(&ranges, workers);
+        let chunks: Vec<Vec<(u64, u64)>> = split(&ranges, workers());
         let skipped = std::thread::scope(|scope| {
             let handles: Vec<_> = chunks
                 .iter()
@@ -414,17 +411,40 @@ pub fn unseal(path: &Path, keys: &Keys, out: &Path) -> io::Result<()> {
             .open(out)?
     };
     dest.set_len(sealed.len())?;
-    let mut buf = vec![0u8; BATCH as usize];
-    for &(start, end) in &sealed.layer.defined {
-        let mut at = start;
-        while at < end {
-            let len = (end - at).min(BATCH) as usize;
-            sealed.read_pages(&mut buf[..len], at)?;
-            dest.write_all_at(&buf[..len], at)?;
-            at += len as u64;
-        }
-    }
-    Ok(())
+    let runs = split(&sealed.layer.defined, workers());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = runs
+            .iter()
+            .map(|ranges| {
+                let (sealed, dest) = (&sealed, &dest);
+                scope.spawn(move || {
+                    let mut buf = vec![0u8; BATCH as usize];
+                    for &(start, end) in ranges {
+                        let mut at = start;
+                        while at < end {
+                            let len = (end - at).min(BATCH) as usize;
+                            sealed.read_pages(&mut buf[..len], at)?;
+                            dest.write_all_at(&buf[..len], at)?;
+                            at += len as u64;
+                        }
+                    }
+                    Ok::<_, io::Error>(())
+                })
+            })
+            .collect();
+        handles.into_iter().try_for_each(|handle| {
+            handle
+                .join()
+                .map_err(|_| io::Error::other("an unsealing thread panicked"))?
+        })
+    })
+}
+
+/// Threads a seal or an unseal spreads its pages over.
+fn workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 4)
 }
 
 /// The pages a full memory image holds data in, by its extents.
@@ -760,6 +780,34 @@ mod tests {
         let back = std::fs::read(&unsealed).unwrap();
         assert_eq!(back.len() as u64, 8 * PAGE);
         assert_eq!(&back[5 * 4096..6 * 4096], &[3u8; 4096][..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An unseal spread over threads puts every page back where it was,
+    /// whichever thread opened it, and leaves the rest as holes.
+    #[test]
+    fn an_unseal_restores_every_page_across_its_threads() {
+        let dir = dir();
+        let plain = dir.join("plain");
+        let file = File::create(&plain).unwrap();
+        let pages = 2048;
+        file.set_len(pages * PAGE).unwrap();
+        let mut map = PageMap::new(pages);
+        for page in (0..pages).filter(|page| page % 3 != 1) {
+            file.write_all_at(&[(page % 251) as u8 + 1; 4096], page * PAGE)
+                .unwrap();
+            map.insert(page);
+        }
+        let sealer = sealer();
+        let out = dir.join("sealed");
+        seal(&plain, &map, &out, &sealer, &Zeroes::All).unwrap();
+        let keys: Keys = [(sealer.owner.clone(), sealer.key.clone())].into();
+        let unsealed = dir.join("unsealed");
+        unseal(&out, &keys, &unsealed).unwrap();
+        assert_eq!(
+            std::fs::read(&unsealed).unwrap(),
+            std::fs::read(&plain).unwrap()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
