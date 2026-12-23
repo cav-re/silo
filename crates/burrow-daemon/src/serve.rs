@@ -407,8 +407,9 @@ pub struct ServeArgs {
     /// What each sandbox sends per second when its create names no egress
     /// rate: bytes, or a number with k, m or g for thousands, millions or
     /// billions of bytes, or with kbit, mbit or gbit for bits (`100mbit`). 0 is
-    /// unlimited.
-    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_EGRESS_RATE")]
+    /// unlimited. The default, a gigabit, keeps one sandbox to a fraction of
+    /// a 10 or 25 Gbit uplink.
+    #[arg(long, default_value = "1gbit", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_EGRESS_RATE")]
     pub sandbox_egress_rate: u64,
     /// The egress burst that goes with that rate, in bytes; 0 is half a
     /// second at the rate.
@@ -424,8 +425,8 @@ pub struct ServeArgs {
     /// What each sandbox receives per second when its create names no ingress
     /// rate: bytes, or a number with k, m or g for thousands, millions or
     /// billions of bytes, or with kbit, mbit or gbit for bits (`100mbit`). 0 is
-    /// unlimited.
-    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_INGRESS_RATE")]
+    /// unlimited. The default is a gigabit, as for egress.
+    #[arg(long, default_value = "1gbit", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_INGRESS_RATE")]
     pub sandbox_ingress_rate: u64,
     /// The ingress burst that goes with that rate, in bytes; 0 is half a
     /// second at the rate.
@@ -441,7 +442,9 @@ pub struct ServeArgs {
     /// What each drive of a sandbox reads and writes per second when its
     /// create names no disk rate: bytes, or a number with k, m or g for
     /// thousands, millions or billions of bytes (`200m`). 0 is unlimited.
-    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_DISK_RATE")]
+    /// The default, 500 MB a second, is a fraction of what one NVMe device
+    /// serves, so no one sandbox takes a node's disk.
+    #[arg(long, default_value = "500m", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_DISK_RATE")]
     pub sandbox_disk_rate: u64,
     /// The disk burst that goes with that rate, in bytes; 0 is half a second
     /// at the rate.
@@ -455,8 +458,9 @@ pub struct ServeArgs {
     #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_DISK_MAX_BURST")]
     pub sandbox_disk_max_burst: u64,
     /// The requests per second each drive of a sandbox serves when its create
-    /// names no disk operation rate; 0 is unlimited.
-    #[arg(long, default_value_t = 0, env = "BURROWD_SANDBOX_DISK_IOPS")]
+    /// names no disk operation rate; 0 is unlimited. The default, 20000, is
+    /// a few percent of what one NVMe device serves.
+    #[arg(long, default_value_t = 20_000, env = "BURROWD_SANDBOX_DISK_IOPS")]
     pub sandbox_disk_iops: u64,
     /// The requests that go with that rate at once; 0 is half a second at
     /// the rate.
