@@ -24,6 +24,7 @@ mod error;
 mod guest;
 mod http;
 pub mod jail;
+mod pit;
 pub mod probe;
 mod process;
 mod rlimit;

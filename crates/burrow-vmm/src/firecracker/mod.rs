@@ -292,10 +292,12 @@ impl MicroVm {
             return Err(err);
         }
         vm.phases.mark("configure");
+        let pit = crate::pit::Window::open();
         if let Err(err) = vm.api.start_instance().await {
             let _ = vm.process.kill().await;
             return Err(cpu_config::name_refused_msrs(err, &vm.spec.cpu.template));
         }
+        vm.adopt_pit(pit);
         vm.phases.mark("start");
         vm.boot_latency = start.elapsed();
         tracing::info!(
@@ -737,10 +739,12 @@ impl MicroVm {
                 .unwrap_or_default(),
             is_memory_prefaulted,
         };
+        let pit = crate::pit::Window::open();
         if let Err(err) = self.api.load_snapshot(&req).await {
             let _ = self.process.kill().await;
             return Err(err);
         }
+        self.adopt_pit(pit);
         // The snapshot brings its own devices, and a display binds its
         // socket while it loads.
         let has_display = std::fs::symlink_metadata(self.spec.workdir.join(crate::DISPLAY_UDS))
@@ -907,6 +911,14 @@ impl MicroVm {
     #[cfg(not(target_os = "linux"))]
     fn start_lazy_memory(&mut self) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Moves the VM's `kvm-pit` thread into its cgroup, off the start's path.
+    fn adopt_pit(&self, pit: crate::pit::Window) {
+        if let Some(cgroup) = self.process.cgroup() {
+            let cgroup = cgroup.path().to_path_buf();
+            tokio::task::spawn_blocking(move || pit.adopt(&cgroup));
+        }
     }
 
     /// Lets the VMM write files of up to `bytes`.
