@@ -22,8 +22,8 @@
 # and the fork's series (deploy/cloud-hypervisor/build.sh), which every
 # snapshot records.
 FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS cloud-hypervisor
-ARG CH_TAG=v54.1-cav.12
-ARG CH_SRC_SHA256=a3804aa75a7de99532a84c839b2212c0572d976a65a7bfabdddcf5fddd835911
+ARG CH_TAG=v54.1-cav.14
+ARG CH_SRC_SHA256=fa07115a6613a4d5d5494010fdec4a2496a3fe6a040b5e1b4589225475fdd5c2
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl musl-tools && \
     rm -rf /var/lib/apt/lists/* && \
@@ -42,8 +42,8 @@ RUN set -eu; \
 # seccomp filters are written against. Bump FC_TAG and FC_SRC_SHA256
 # together. Its version names the fork's series the same way.
 FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS firecracker
-ARG FC_TAG=v1.16.2-cav.5
-ARG FC_SRC_SHA256=c29a065d4566fe52a0032fab42211629b66d0ff9c718a45b2b41a775c615cd98
+ARG FC_TAG=v1.16.2-cav.7
+ARG FC_SRC_SHA256=1eb0e7f35705eb05946ba8803337fbe9e3ea8ddde3b4c738f708f16134cc35d8
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates clang curl git libclang-dev libseccomp-dev make musl-tools && \
     rm -rf /var/lib/apt/lists/* && \
