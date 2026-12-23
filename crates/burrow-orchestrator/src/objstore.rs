@@ -681,6 +681,15 @@ impl FleetStore {
             if let Some(digest) = object.manifest["rootfs_digest"].as_str() {
                 wanted.insert(digest.to_string());
             }
+            for digest in object.manifest["data_digests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(digest) = digest.as_str() {
+                    wanted.insert(digest.to_string());
+                }
+            }
             let dir = format!("{root}{}", object_dir(object.kind, &object.id));
             let current = match object.kind {
                 Kind::Sandbox => object.manifest["generation"].as_u64(),

@@ -684,7 +684,10 @@ impl ApiService {
                 0 => 512,
                 mem => mem as u64,
             },
-            disk_bytes: crate::registry::disk_bytes(resources.as_ref()),
+            disk_bytes: crate::registry::disk_bytes(resources.as_ref())
+                + manifest
+                    .as_deref()
+                    .map_or(0, crate::builds::data_disk_bytes),
             node_labels: req.node_labels,
             arch: String::new(),
             hypervisor_version: String::new(),

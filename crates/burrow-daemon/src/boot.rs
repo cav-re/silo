@@ -27,11 +27,13 @@ pub fn file(guest_os: Guest) -> &'static str {
 }
 
 /// What a working directory shares with its template or source by hard link,
-/// which a jail must not take ownership of.
+/// which a jail must not take ownership of: its boot files and its images.
 pub fn shared() -> HashSet<String> {
     [KERNEL, FIRMWARE, INITRAMFS, crate::rootdisk::IMAGE]
         .map(String::from)
-        .into()
+        .into_iter()
+        .chain((0..crate::datadisk::MAX).map(crate::datadisk::image))
+        .collect()
 }
 
 /// Links the node's initramfs, `node`, into the working directory of the VM

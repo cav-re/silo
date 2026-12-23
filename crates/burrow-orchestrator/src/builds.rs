@@ -531,7 +531,30 @@ fn info(build: &BuildRow, statuses: &[(String, common::NodeStatus)]) -> api::Tem
         digest: build.digest.clone(),
         status: build.status.clone(),
         created_at_unix_ms: build.created_at_ms,
+        data_disks: data_disks(&manifest),
     }
+}
+
+/// A disk template's data disks, as its image config records them.
+pub(crate) fn data_disks(manifest: &Manifest) -> Vec<api::DataDisk> {
+    manifest.config["data_disks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|disk| api::DataDisk {
+            serial: disk["serial"].as_str().unwrap_or_default().to_string(),
+            size_bytes: disk["bytes"].as_u64().unwrap_or(0),
+        })
+        .collect()
+}
+
+/// The disk a sandbox of the build takes beyond its root disk: its own
+/// copy of each data disk.
+pub(crate) fn data_disk_bytes(manifest: &Manifest) -> u64 {
+    data_disks(manifest)
+        .iter()
+        .map(|disk| disk.size_bytes)
+        .sum()
 }
 
 fn warm_shapes(

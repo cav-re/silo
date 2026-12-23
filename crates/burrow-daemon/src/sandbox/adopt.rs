@@ -1216,6 +1216,9 @@ impl SandboxManager {
                 return false;
             }
         }
+        if !crate::datadisk::is_current(&sandbox.workdir, &stored.data) {
+            return false;
+        }
         for (name, _) in self.storage.written_volumes(sandbox) {
             if self.storage.volumes.is_changed(&name).await {
                 return false;
@@ -1280,9 +1283,14 @@ impl SandboxManager {
         let capture = sandbox.workdir.join(".checkpoint.ext4");
         let started = std::time::Instant::now();
         // Read before each clone, with the disks still: a later read that
-        // matches means nothing was written since the clone either.
+        // matches means nothing was written since the clone either. The
+        // root disk's first, then the data disks', then the volumes'.
+        let data_disks = crate::datadisk::disks_in(&sandbox.workdir);
         let stamps = || {
             std::iter::once(sandbox.disk_path())
+                .chain(
+                    (0..data_disks).map(|index| sandbox.workdir.join(crate::datadisk::disk(index))),
+                )
                 .chain(
                     volumes
                         .iter()
@@ -1318,6 +1326,7 @@ impl SandboxManager {
                 let (captured, frozen_for, is_frozen) = with_frozen(sandbox, paths, async {
                     let stamps = stamps()?;
                     crate::rootdisk::clone(&disk, &capture).await?;
+                    crate::datadisk::capture(&sandbox.workdir, &capture).await?;
                     for (image, dest) in &volume_captures {
                         crate::rootdisk::clone(image, dest).await?;
                     }
@@ -1331,6 +1340,7 @@ impl SandboxManager {
         };
         let mut stamps = stamps.into_iter();
         let stamp = stamps.next().unwrap_or_default();
+        let data_stamps: Vec<crate::durable::Stamp> = stamps.by_ref().take(data_disks).collect();
         tracing::info!(
             sandbox = sandbox.id(),
             kind = if is_memory { "memory" } else { "disk" },
@@ -1410,7 +1420,12 @@ impl SandboxManager {
             let _ = tokio::fs::remove_file(dest).await;
         }
         sandbox.discard_capture(&capture).await;
-        let local = uploaded?;
+        let mut local = uploaded?;
+        // The data disks as they were when captured, as the root disk's
+        // stamp is, so the next checkpoint sees whether they changed since.
+        for (stored, stamp) in local.data.iter_mut().zip(data_stamps) {
+            stored.stamp = stamp;
+        }
         // Kept in the working directory as a suspend's record is, so a
         // restarted node knows what the store holds.
         crate::durable::save_local(&sandbox.workdir, &local).await?;

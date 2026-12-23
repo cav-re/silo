@@ -378,9 +378,9 @@ impl SandboxManager {
         crate::macnode::default_shape(guest_os, &machine_dir, &mut resources)?;
         require_min_machine(&template, guest_os, crate::warm::Shape::wanted(&resources))?;
         // The disk this sandbox is provisioned: its root disk at the size
-        // asked for, or a macOS guest's clone of its template's disk. Charged
-        // before anything is made, so a node that cannot hold it refuses
-        // without a tap or a directory to give back.
+        // asked for and its data disks, or a macOS guest's clone of its
+        // template's disk. Charged before anything is made, so a node that
+        // cannot hold it refuses without a tap or a directory to give back.
         let disk_bytes = match crate::macnode::disk_file(guest_os) {
             Some(disk) => {
                 let bytes = crate::rootdisk::provisioned_bytes(&machine_dir.join(disk));
@@ -397,6 +397,11 @@ impl SandboxManager {
                         })?;
                 resources.disk_mib = crate::rootdisk::disk_mib(resources.disk_mib, image.len())?;
                 u64::from(resources.disk_mib) * burrow_common::disk::MIB
+                    + environment
+                        .data_disks
+                        .iter()
+                        .map(|disk| disk.bytes)
+                        .sum::<u64>()
             }
         };
         pin_boot_memory(&mut resources, hypervisor, guest_os)?;
@@ -746,8 +751,9 @@ impl SandboxManager {
                 let mut timed = burrow_vmm::Phases::start();
                 crate::warm::clone_warm_disk(snapshot, &workdir, &mut timed).await?;
                 if owner.is_some() {
-                    let disk = workdir.join(crate::rootdisk::ROOT_DISK);
-                    burrow_vmm::beneath::own(&disk, owner, 0o600)?;
+                    for disk in crate::warm::disks(&workdir) {
+                        burrow_vmm::beneath::own(&workdir.join(disk), owner, 0o600)?;
+                    }
                 }
                 timed.mark("chown");
                 Ok::<_, std::io::Error>(timed)
@@ -880,6 +886,9 @@ impl SandboxManager {
                             disk_wanted(&id, guest_os, resources.disk_mib),
                         )
                         .await?;
+                    crate::datadisk::clone_images(&workdir)
+                        .await
+                        .map_err(|err| Status::internal(format!("making the data disks: {err}")))?;
                     staged.mark("disk");
                     // Windows takes a name only at boot: written in first,
                     // it boots under it.
@@ -1041,7 +1050,7 @@ impl SandboxManager {
             ),
             self.inspection_ca_for(&policy),
             self.trust_bundles_for(&template, &policy).await,
-            crate::volume::agent_mounts(&policy.volumes, guest_os),
+            crate::volume::agent_mounts(&policy.volumes, guest_os, environment.data_disks.len()),
             &id,
         );
         let request = guestconn::desktop(request, &environment);

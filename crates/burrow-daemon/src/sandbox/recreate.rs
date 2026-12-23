@@ -2,8 +2,8 @@
 //! settings, without losing the sandbox when the replacement cannot be made.
 //!
 //! The replacement is staged beside the sandbox's directory while the old
-//! guest still runs: the template's files and a fresh root disk, in
-//! `<dir>.next`. Only once that exists is the old guest halted, its
+//! guest still runs: the template's files and a fresh root disk, with fresh
+//! copies of a disk template's data disks, in `<dir>.next`. Only once that exists is the old guest halted, its
 //! directory moved to `<dir>.prev` and the staged one moved into its place,
 //! and the new disk booted on the same lease and tap. A failure from the halt
 //! to the end of what runs inside the new guest (what `--keep` carries, a
@@ -229,6 +229,12 @@ impl SandboxManager {
                         })?;
                 resources.disk_mib = crate::rootdisk::disk_mib(resources.disk_mib, image.len())?;
                 u64::from(resources.disk_mib) * burrow_common::disk::MIB
+                    + crate::oci::image_environment(&self.config.data_dir, &template)
+                        .await
+                        .data_disks
+                        .iter()
+                        .map(|disk| disk.bytes)
+                        .sum::<u64>()
             }
         };
         pin_boot_memory(&mut resources, hypervisor, guest_os)?;
@@ -286,7 +292,10 @@ impl SandboxManager {
                     &staged_workdir.join(crate::rootdisk::ROOT_DISK),
                     super::disk_wanted(old.id(), guest_os, resources.disk_mib),
                 )
+                .await?;
+            crate::datadisk::clone_images(&staged_workdir)
                 .await
+                .map_err(|err| Status::internal(format!("making the data disks: {err}")))
         }
         .await;
         if let Err(err) = made {

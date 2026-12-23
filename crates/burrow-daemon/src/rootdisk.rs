@@ -49,21 +49,17 @@ pub const BOOT_ARGS: &str = "root=/dev/vda rw rootflags=noinit_itable";
 /// partition, `root`. The image's udev keeps the kernel's `eth0` for the NIC
 /// rather than a name from its PCI or MMIO address, so it is named alike
 /// under every hypervisor. Where the node delivers the agent, the disk's
-/// cloud-init is turned off, as the agent configures the guest; a root
-/// whose filesystem is recorded and whose disk runs its own agent is only
-/// mounted by the node's initramfs.
+/// cloud-init is turned off, as the agent configures the guest; a disk that
+/// runs its own agent is only mounted by the node's initramfs.
 pub fn partition_boot_args(root: crate::spec::Root) -> String {
-    let mut args = format!("root=PARTUUID={}", root.partuuid);
-    if !root.fstype.is_empty() {
-        args.push_str(&format!(" rootfstype={}", root.fstype));
-    }
-    args.push_str(" rw net.ifnames=0");
-    match root.is_agent_delivered {
-        true => args.push_str(" cloud-init=disabled"),
-        false if !root.fstype.is_empty() => args.push_str(" burrow.agent=image"),
-        false => {}
-    }
-    args
+    let agent = match root.is_agent_delivered {
+        true => "cloud-init=disabled",
+        false => "burrow.agent=image",
+    };
+    format!(
+        "root=PARTUUID={} rootfstype={} rw net.ifnames=0 {agent}",
+        root.partuuid, root.fstype
+    )
 }
 
 /// The first guest device a volume lands on, after the root disk.
@@ -1274,7 +1270,8 @@ fn index_file(path: &Path) -> std::io::Result<(String, ImageIndex)> {
 }
 
 /// The image with `digest` on this node: in the blob store, or as one of its
-/// templates' images, a macOS template's disk among them. A template's is
+/// templates' images, a macOS template's disk and data disk images among
+/// them. A template's is
 /// indexed the first time it is looked at and found by inode after, so the
 /// search reads each image once.
 pub async fn local_image(
@@ -1288,7 +1285,10 @@ pub async fn local_image(
     }
     let mut entries = tokio::fs::read_dir(templates_dir).await.ok()?;
     while let Ok(Some(entry)) = entries.next_entry().await {
-        for name in [IMAGE, burrow_vmm::VZ_DISK_FILE] {
+        let names = [IMAGE.to_string(), burrow_vmm::VZ_DISK_FILE.to_string()]
+            .into_iter()
+            .chain(crate::datadisk::image_names(&entry.path()));
+        for name in names {
             let path = entry.path().join(name);
             if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
                 continue;
@@ -1303,18 +1303,23 @@ pub async fn local_image(
     None
 }
 
-/// Indexes every template's image behind the node's start, so the first
-/// restore that looks for one does not read it on its own critical path.
+/// Indexes every template's image and data disk images behind the node's
+/// start, so the first restore that looks for one does not read it on its
+/// own critical path.
 pub async fn index_templates(blobs: &crate::blobs::BlobStore, templates_dir: &Path) {
     let Ok(mut entries) = tokio::fs::read_dir(templates_dir).await else {
         return;
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path().join(IMAGE);
-        if tokio::fs::try_exists(&path).await.unwrap_or(false)
-            && let Err(err) = image_of(blobs, &path).await
-        {
-            tracing::debug!(image = %path.display(), err = err.message(), "could not index an image");
+        let names =
+            std::iter::once(IMAGE.to_string()).chain(crate::datadisk::image_names(&entry.path()));
+        for name in names {
+            let path = entry.path().join(name);
+            if tokio::fs::try_exists(&path).await.unwrap_or(false)
+                && let Err(err) = image_of(blobs, &path).await
+            {
+                tracing::debug!(image = %path.display(), err = err.message(), "could not index an image");
+            }
         }
     }
 }

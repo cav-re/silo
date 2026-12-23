@@ -161,6 +161,11 @@ pub struct Manifest {
     /// The template's image. The disk's index is a diff against it, by
     /// chunk, and it is in the store under `images/`.
     pub rootfs_digest: String,
+    /// The images of a disk template's data disks, in order, as
+    /// `rootfs_digest` is the root disk's; each disk's index is under its
+    /// own name beside the root disk's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_digests: Vec<String>,
     pub cpu_usage_usec: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -330,6 +335,9 @@ pub struct LocalState {
     pub rootfs: Stamp,
     pub memory: PackIndex,
     pub disk_index: ImageIndex,
+    /// The data disks as stored, beside the root disk.
+    #[serde(default)]
+    pub data: Vec<crate::datadisk::Stored>,
     pub logs: std::collections::BTreeMap<String, LogImage>,
     /// The node whose prefix holds what this names. Only state under this
     /// node's own prefix is reused by its next upload; anything else is put
@@ -360,6 +368,7 @@ impl LocalState {
             })
             && Stamp::of(&workdir.join(crate::rootdisk::ROOT_DISK))
                 .is_ok_and(|now| now == self.disk)
+            && crate::datadisk::is_current(workdir, &self.data)
     }
 
     /// Where the index of the memory image this names is.
@@ -376,6 +385,7 @@ impl LocalState {
     fn digests(&self) -> HashSet<String> {
         self.disk_index
             .digests()
+            .chain(self.data.iter().flat_map(|data| data.index.digests()))
             .chain(self.logs.values().flat_map(|log| log.index.digests()))
             .collect()
     }
@@ -562,6 +572,15 @@ pub async fn upload(
             crate::chunks::put_disk(store, &workdir.join(disk_file), Some(&image), &known).await?
         }
     };
+    let data = crate::datadisk::upload(
+        store,
+        blobs,
+        workdir,
+        |index| workdir.join(crate::datadisk::disk(index)),
+        &known,
+        reusable.map_or(&[], |p| p.data.as_slice()),
+    )
+    .await?;
 
     let logs = upload_logs(store, logs_dir, reusable, &known).await?;
 
@@ -601,6 +620,7 @@ pub async fn upload(
     }
     crate::packs::put_index(store, &packed_key(&id, generation, memory_file), &memory).await?;
     crate::chunks::put_index(store, &index_key(&id, generation, disk_file), &disk_index).await?;
+    crate::datadisk::put_indexes(store, &data, |file| index_key(&id, generation, file)).await?;
     let indexes: std::collections::BTreeMap<&String, &ImageIndex> =
         logs.iter().map(|(name, log)| (name, &log.index)).collect();
     let json = serde_json::to_vec(&indexes)
@@ -612,7 +632,10 @@ pub async fn upload(
     // The sandbox's files were read without holding them still. A resume
     // cancels the upload before it starts the guest, so a change here is a
     // bug rather than a race, and is refused rather than published.
-    if stamp(layout.state)? != vmstate || stamp(disk_file)? != disk {
+    if stamp(layout.state)? != vmstate
+        || stamp(disk_file)? != disk
+        || !crate::datadisk::is_current(workdir, &data)
+    {
         return Err(Status::aborted(
             "the sandbox changed while it was being uploaded",
         ));
@@ -628,6 +651,7 @@ pub async fn upload(
             generation,
             state: state.to_string(),
             rootfs_digest,
+            data_digests: crate::datadisk::image_digests(&data),
             ..draft
         }
         .with_boot_digest(boot_digest),
@@ -639,6 +663,7 @@ pub async fn upload(
         rootfs,
         memory,
         disk_index,
+        data,
         logs,
         store_node: store.node().to_string(),
     };
@@ -1031,6 +1056,15 @@ pub async fn stage(
         stage_logs(store, id, generation, logs_dir),
     );
     let disk_fetched_bytes = fetched_disk?;
+    let data = crate::datadisk::stage(
+        store,
+        snapshots.blobs(),
+        &snapshots.builds_dir(),
+        &manifest.data_digests,
+        |file| index_key(id, generation, file),
+        dest,
+    )
+    .await?;
     if let Err(err) = warmed {
         tracing::warn!(sandbox = %id, %err, "could not fetch the working set ahead of the guest");
     }
@@ -1058,6 +1092,7 @@ pub async fn stage(
         rootfs: stamp(TEMPLATE_ROOTFS)?,
         memory,
         disk_index,
+        data,
         logs,
         store_node: store.owner().to_string(),
     };
@@ -1376,10 +1411,20 @@ pub async fn upload_disk_checkpoint(
         known.extend(image.index.digests());
     }
     let disk_index = crate::chunks::put_disk_since(store, capture, base, &known).await?;
+    let data = crate::datadisk::upload(
+        store,
+        blobs,
+        workdir,
+        |index| crate::datadisk::captured(capture, index),
+        &known,
+        &[],
+    )
+    .await?;
 
     let now_ms = burrow_common::unix_now_ms();
     let generation = (now_ms as u64).max(previous.map_or(0, |p| p.manifest.generation + 1));
     crate::chunks::put_index(store, &index_key(&id, generation, disk_file), &disk_index).await?;
+    crate::datadisk::put_indexes(store, &data, |file| index_key(&id, generation, file)).await?;
     if is_machine {
         let aux = burrow_vmm::VZ_AUX_FILE;
         let index = crate::chunks::put_image(
@@ -1407,6 +1452,7 @@ pub async fn upload_disk_checkpoint(
             generation,
             state,
             rootfs_digest,
+            data_digests: crate::datadisk::image_digests(&data),
             checkpoint: CHECKPOINT_DISK.to_string(),
             ..draft
         }
@@ -1419,6 +1465,7 @@ pub async fn upload_disk_checkpoint(
         rootfs,
         memory: PackIndex::default(),
         disk_index,
+        data,
         logs: Default::default(),
         store_node: store.node().to_string(),
     };
@@ -1504,6 +1551,15 @@ pub async fn stage_disk(
     let disk_index = disk_index?.ok_or_else(|| missing(disk_file))?;
     let disk_path = dest.join(disk_file);
     crate::rootdisk::materialise(store, &disk_index, image.as_ref(), &disk_path).await?;
+    let data = crate::datadisk::stage(
+        store,
+        snapshots.blobs(),
+        &snapshots.builds_dir(),
+        &manifest.data_digests,
+        |file| index_key(id, manifest.generation, file),
+        dest,
+    )
+    .await?;
     if is_machine {
         let aux = burrow_vmm::VZ_AUX_FILE;
         let index = crate::chunks::read_index(store, &index_key(id, manifest.generation, aux))
@@ -1543,6 +1599,7 @@ pub async fn stage_disk(
         rootfs,
         memory: PackIndex::default(),
         disk_index,
+        data,
         logs: Default::default(),
         store_node: store.owner().to_string(),
     };
@@ -1699,6 +1756,7 @@ pub async fn collect_garbage(
         // and guest named its files: a memory image, a root disk, or a
         // macOS machine's disk and auxiliary storage.
         images.insert(manifest.rootfs_digest.clone());
+        images.extend(manifest.data_digests.iter().cloned());
         let prefix = generation_key(id, manifest.generation, "");
         let files: std::collections::BTreeSet<&str> = objects
             .iter()
@@ -1836,6 +1894,7 @@ pub(crate) mod tests {
             firmware_digest: String::new(),
             tpm_digest: String::new(),
             rootfs_digest: String::new(),
+            data_digests: Vec::new(),
             cpu_usage_usec: 0,
             rx_bytes: 0,
             tx_bytes: 0,
@@ -1897,6 +1956,7 @@ pub(crate) mod tests {
             rootfs: Stamp::default(),
             memory: PackIndex::default(),
             disk_index: ImageIndex::default(),
+            data: Vec::new(),
             logs: Default::default(),
             store_node: "test".into(),
         };
@@ -2033,6 +2093,86 @@ pub(crate) mod tests {
                 .systemd,
             "a sandbox with no copy of its own reads its template's"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A disk template's data disks go with a checkpoint as the chunks each
+    /// changed from its own image, and another node rebuilds each beside
+    /// the root disk, with its image linked in as the root image is.
+    #[tokio::test]
+    async fn data_disks_go_with_a_checkpoint_to_another_node() {
+        use std::os::unix::fs::FileExt as _;
+        let store = crate::objstore::fake::store(true).await;
+        let root = std::env::temp_dir().join(format!("burrow-data-{}", uuid::Uuid::new_v4()));
+        let workdir = root.join("a");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(workdir.join(crate::boot::KERNEL), b"kernel").unwrap();
+        for (name, fill) in [
+            (TEMPLATE_ROOTFS.to_string(), 1u8),
+            (crate::datadisk::image(0), 5),
+            (crate::datadisk::image(1), 6),
+        ] {
+            let image = std::fs::File::create(workdir.join(name)).unwrap();
+            image.set_len(2 << 20).unwrap();
+            image.write_all_at(&[fill; 4096], 0).unwrap();
+        }
+        let disk = workdir.join(crate::rootdisk::ROOT_DISK);
+        crate::rootdisk::clone(&workdir.join(TEMPLATE_ROOTFS), &disk)
+            .await
+            .unwrap();
+        crate::datadisk::clone_images(&workdir).await.unwrap();
+        let data = workdir.join(crate::datadisk::disk(1));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&data)
+            .unwrap()
+            .write_all_at(&[9; 4096], 1 << 20)
+            .unwrap();
+        let blobs = crate::blobs::BlobStore::new(&root.join("data-a"));
+        let capture = workdir.join(".checkpoint.ext4");
+        crate::rootdisk::clone(&disk, &capture).await.unwrap();
+        crate::datadisk::capture(&workdir, &capture).await.unwrap();
+        let uploaded = upload_disk_checkpoint(
+            &store,
+            &blobs,
+            &workdir,
+            &capture,
+            Some(&workdir.join(TEMPLATE_ROOTFS)),
+            Stamp::of(&disk).unwrap(),
+            manifest("node-a", ""),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(uploaded.data.len(), 2);
+        assert_eq!(uploaded.manifest.data_digests.len(), 2);
+        assert_ne!(
+            uploaded.manifest.data_digests[0],
+            uploaded.manifest.data_digests[1]
+        );
+
+        let held = read_manifest(&store, "sbx_1").await.unwrap().unwrap();
+        let snapshots = crate::snapshot::SnapshotStore::new(
+            &root.join("data-b"),
+            Some(store.clone()),
+            HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
+        );
+        let dest = root.join("b");
+        std::fs::create_dir_all(&dest).unwrap();
+        let staged = stage_disk(&store, &snapshots, &held.manifest, &dest)
+            .await
+            .unwrap();
+        assert_eq!(staged.data.len(), 2);
+        assert_eq!(crate::datadisk::images_in(&dest), 2);
+        for index in 0..2 {
+            assert_eq!(
+                std::fs::read(dest.join(crate::datadisk::disk(index))).unwrap(),
+                std::fs::read(workdir.join(crate::datadisk::disk(index))).unwrap(),
+                "data disk {index}"
+            );
+        }
+        assert!(crate::datadisk::is_current(&dest, &staged.data));
         let _ = std::fs::remove_dir_all(&root);
     }
 

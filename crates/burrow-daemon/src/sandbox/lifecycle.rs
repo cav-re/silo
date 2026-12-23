@@ -652,7 +652,7 @@ impl SandboxManager {
             ),
             self.inspection_ca_for(&policy),
             self.trust_bundles_in(&environment, &policy),
-            crate::volume::agent_mounts(&policy.volumes, guest_os),
+            crate::volume::agent_mounts(&policy.volumes, guest_os, environment.data_disks.len()),
             id,
         );
         let request = guestconn::desktop(request, &environment);

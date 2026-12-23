@@ -1010,12 +1010,24 @@ impl SandboxManager {
             RestoreSource::Snapshot { .. } => "create a sandbox from a snapshot",
             RestoreSource::Stored { .. } => "adopt a sandbox",
         };
+        let data_bytes = match &source {
+            RestoreSource::Sandbox(source, _) => crate::datadisk::bytes_in(&source.workdir),
+            RestoreSource::Snapshot { id, .. } => {
+                crate::datadisk::bytes_in(&self.storage.snapshots.dir(id))
+            }
+            RestoreSource::Stored { manifest, .. } => manifest
+                .image
+                .data_disks
+                .iter()
+                .map(|disk| disk.bytes)
+                .sum(),
+        };
         let disk = Admitted {
             _disk: self
                 .admit_disk(
                     &node_id,
                     what,
-                    u64::from(resources.disk_mib) * burrow_common::disk::MIB,
+                    u64::from(resources.disk_mib) * burrow_common::disk::MIB + data_bytes,
                 )
                 .await?,
             _cpu: self.admit_new_cpu(&resources).await?,
@@ -1360,7 +1372,11 @@ impl SandboxManager {
             },
             match is_attached {
                 true => Vec::new(),
-                false => crate::volume::agent_mounts(&policy.volumes, guest_os),
+                false => crate::volume::agent_mounts(
+                    &policy.volumes,
+                    guest_os,
+                    environment.data_disks.len(),
+                ),
             },
             &id,
         );

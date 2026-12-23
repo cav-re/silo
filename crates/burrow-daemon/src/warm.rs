@@ -203,10 +203,10 @@ const HYPERVISOR_FILE: &str = "hypervisor";
 /// size was truncated or overwritten, and restoring it fails every create.
 const SIZES_FILE: &str = "sizes";
 
-fn render_sizes(sizes: &[(&str, u64)]) -> String {
+fn render_sizes<S: AsRef<str>>(sizes: &[(S, u64)]) -> String {
     sizes
         .iter()
-        .map(|(name, size)| format!("{name} {size}\n"))
+        .map(|(name, size)| format!("{} {size}\n", name.as_ref()))
         .collect()
 }
 
@@ -578,9 +578,14 @@ fn read_any_cpu(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
     let shape = Shape::parse(&read(SHAPE_FILE)?)?;
     let sizes = read(SIZES_FILE)?;
     let sizes = parse_sizes(&sizes)?;
-    for file in hypervisor.layout().files().chain([ROOT_DISK]) {
-        let meta = std::fs::metadata(dir.join(file)).ok()?;
-        if sizes.get(file) != Some(&meta.len()) {
+    for file in hypervisor
+        .layout()
+        .files()
+        .map(String::from)
+        .chain(disks(dir))
+    {
+        let meta = std::fs::metadata(dir.join(&file)).ok()?;
+        if sizes.get(file.as_str()) != Some(&meta.len()) {
             return None;
         }
     }
@@ -599,14 +604,17 @@ fn read_any_cpu(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
     })
 }
 
-/// The disk a snapshot in `dir` takes: its files' blocks, its root disk by
-/// what it does not share with its image, since a reflinked clone of a large
+/// The disk a snapshot in `dir` takes: its files' blocks, its disks by what
+/// they do not share with their images, since a reflinked clone of a large
 /// image costs only what the build wrote to it.
 async fn measure(dir: &Path, hypervisor: Hypervisor) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt as _;
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let mut bytes = crate::rootdisk::unshared_bytes(&dir.join(ROOT_DISK))?;
+        let mut bytes = 0;
+        for disk in disks(&dir) {
+            bytes += crate::rootdisk::unshared_bytes(&dir.join(disk))?;
+        }
         for file in hypervisor.layout().files() {
             bytes += std::fs::metadata(dir.join(file))?.blocks() * 512;
         }
@@ -853,6 +861,7 @@ pub async fn link_warm(
         let _ = tokio::fs::remove_file(&dest).await;
         crate::rootdisk::link_or_clone(&source, &dest).await?;
     }
+    crate::datadisk::link_images(&template_dir, workdir).await?;
     // Copied, being small and read by the VMM itself, which may open only
     // what is its own: the shared files are root's alone.
     let state = workdir.join(layout.state);
@@ -962,7 +971,15 @@ pub async fn learn(
     Ok(added)
 }
 
-/// Gives `workdir` its own copy of the snapshot's disk, the one file of it
+/// The disks a warm snapshot in `dir` carries: its root disk and its data
+/// disks.
+pub(crate) fn disks(dir: &Path) -> Vec<String> {
+    std::iter::once(ROOT_DISK.to_string())
+        .chain(crate::datadisk::disk_names(dir))
+        .collect()
+}
+
+/// Gives `workdir` its own copy of the snapshot's disks, the files of it
 /// that must not be shared.
 pub async fn clone_warm_disk(
     snapshot: &Warm,
@@ -970,9 +987,11 @@ pub async fn clone_warm_disk(
     phases: &mut burrow_vmm::Phases,
 ) -> std::io::Result<()> {
     let warm = &snapshot.dir;
-    let disk = workdir.join(ROOT_DISK);
-    crate::rootdisk::clone_fresh(&warm.join(ROOT_DISK), &disk).await?;
-    crate::rootdisk::sync_behind(&disk);
+    for name in disks(warm) {
+        let disk = workdir.join(&name);
+        crate::rootdisk::clone_fresh(&warm.join(&name), &disk).await?;
+        crate::rootdisk::sync_behind(&disk);
+    }
     phases.mark("disk");
     // Best effort, and behind the create: a snapshot whose use went
     // unrecorded is only evicted a little sooner than it should be.
@@ -1083,6 +1102,12 @@ pub async fn build_warm_snapshot(
     crate::rootdisk::clone(&run_dir.join(IMAGE), &run_dir.join(ROOT_DISK))
         .await
         .map_err(|err| Status::internal(format!("warm root disk: {err}")))?;
+    crate::datadisk::link_images(&template_dir, &run_dir)
+        .await
+        .map_err(|err| Status::internal(format!("warm data disk images: {err}")))?;
+    crate::datadisk::clone_images(&run_dir)
+        .await
+        .map_err(|err| Status::internal(format!("warm data disks: {err}")))?;
     crate::rootdisk::grow_filled(
         &run_dir.join(ROOT_DISK),
         shape.disk_mib,
@@ -1245,8 +1270,13 @@ pub async fn build_warm_snapshot(
                 .await
                 .map_err(|err| Status::internal(format!("recording warm size: {err}")))?;
             let mut sizes = Vec::new();
-            for file in hypervisor.layout().files().chain([ROOT_DISK]) {
-                let meta = tokio::fs::metadata(dir.join(file))
+            for file in hypervisor
+                .layout()
+                .files()
+                .map(String::from)
+                .chain(disks(&dir))
+            {
+                let meta = tokio::fs::metadata(dir.join(&file))
                     .await
                     .map_err(|err| Status::internal(format!("sizing warm {file}: {err}")))?;
                 sizes.push((file, meta.len()));
@@ -1355,8 +1385,13 @@ async fn collect_products(
 
     let layout = hypervisor.layout();
     let carried = (boot == crate::boot::FIRMWARE).then_some(boot);
-    for name in layout.files().chain([ROOT_DISK]).chain(carried) {
-        crate::rootdisk::move_file(&run_dir.join(name), &dir.join(name))
+    let collected = layout
+        .files()
+        .map(String::from)
+        .chain(disks(run_dir))
+        .chain(carried.map(String::from));
+    for name in collected {
+        crate::rootdisk::move_file(&run_dir.join(&name), &dir.join(&name))
             .await
             .map_err(|err| Status::internal(format!("collecting {name}: {err}")))?;
     }
@@ -1539,11 +1574,13 @@ async fn profile_restore(
     // so a clone restoring that snapshot would find a disk that had moved
     // under its in-memory filesystem state. Put back exactly as the snapshot
     // expects it.
-    let disk = dir.join(ROOT_DISK);
-    let pristine = dir.join("root.ext4.pristine");
-    crate::rootdisk::clone(&disk, &pristine)
-        .await
-        .map_err(|err| Status::internal(format!("preserving the warm disk: {err}")))?;
+    let pristine = |name: &str| dir.join(format!("{name}.pristine"));
+    let kept = disks(dir);
+    for name in &kept {
+        crate::rootdisk::clone(&dir.join(name), &pristine(name))
+            .await
+            .map_err(|err| Status::internal(format!("preserving the warm disk: {err}")))?;
+    }
 
     let outcome = async {
         let vm = Vm::restore(spec, true)
@@ -1574,13 +1611,16 @@ async fn profile_restore(
 
     burrow_net::tap::delete(WARM_TAP).await;
 
-    let _ = tokio::fs::remove_file(&disk).await;
-    if let Err(err) = tokio::fs::rename(&pristine, &disk).await {
-        // Without the original disk the snapshot is not safely restorable, so
-        // this is fatal rather than a lost optimisation.
-        return Err(Status::internal(format!(
-            "could not restore the warm root disk: {err}"
-        )));
+    for name in &kept {
+        let disk = dir.join(name);
+        let _ = tokio::fs::remove_file(&disk).await;
+        if let Err(err) = tokio::fs::rename(pristine(name), &disk).await {
+            // Without the original disk the snapshot is not safely
+            // restorable, so this is fatal rather than a lost optimisation.
+            return Err(Status::internal(format!(
+                "could not restore the warm disk {name}: {err}"
+            )));
+        }
     }
     outcome
 }

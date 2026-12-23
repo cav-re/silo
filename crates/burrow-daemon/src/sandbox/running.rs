@@ -178,9 +178,10 @@ impl RunningSandbox {
         Some(crate::tpm::capture_path(dir.parent()?, &self.id, capture))
     }
 
-    /// Removes a checkpoint's captures, disk and TPM, that nothing took.
+    /// Removes a checkpoint's captures, disks and TPM, that nothing took.
     pub(super) async fn discard_capture(&self, capture: &Path) {
         let _ = tokio::fs::remove_file(capture).await;
+        crate::datadisk::discard_capture(capture).await;
         if let Some(tpm) = self.tpm_capture(capture) {
             let _ = tokio::fs::remove_file(tpm).await;
         }
@@ -1449,7 +1450,11 @@ impl RunningSandbox {
             }
         };
         if let Some(capture) = capture
-            && let Err(err) = crate::rootdisk::clone(&self.disk_path(), capture).await
+            && let Err(err) = async {
+                crate::rootdisk::clone(&self.disk_path(), capture).await?;
+                crate::datadisk::capture(&self.workdir, capture).await
+            }
+            .await
         {
             let _ = vm.resume().await;
             return Err(Status::internal(format!("capturing the disk: {err}")));
@@ -1725,6 +1730,9 @@ impl RunningSandbox {
                 .await
                 .map_err(|err| io(file, err))?;
         }
+        crate::datadisk::link_images(&self.workdir, dest)
+            .await
+            .map_err(|err| io("the data disk images", err))?;
         // Small, and the child writes its own over it on its first suspend.
         let state = self.layout().state;
         burrow_vmm::beneath::copy(&self.workdir.join(state), &dest.join(state))
@@ -1740,7 +1748,7 @@ impl RunningSandbox {
                 .await
                 .map_err(|err| io(file, err))?;
         }
-        // The one file both sides write: a clone, which shares its blocks
+        // The files both sides write: clones, which share their blocks
         // where the filesystem can.
         let disk = crate::rootdisk::ROOT_DISK;
         match capture {
@@ -1751,11 +1759,18 @@ impl RunningSandbox {
                         .map_err(|err| io(disk, err))?;
                     let _ = tokio::fs::remove_file(capture).await;
                 }
+                let count = crate::datadisk::disks_in(&self.workdir);
+                crate::datadisk::place_capture(capture, dest, count)
+                    .await
+                    .map_err(|err| io("the data disks", err))?;
             }
             None => {
                 crate::rootdisk::clone(&self.workdir.join(disk), &dest.join(disk))
                     .await
                     .map_err(|err| io(disk, err))?;
+                crate::datadisk::clone_disks(&self.workdir, dest)
+                    .await
+                    .map_err(|err| io("the data disks", err))?;
             }
         }
         // The TPM a checkpoint captured with the disk, or a suspended

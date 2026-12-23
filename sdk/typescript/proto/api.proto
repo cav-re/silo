@@ -965,12 +965,45 @@ message DiskSource {
   // An OCI image holding the disk as the one file under `/disk`, as a
   // KubeVirt containerDisk does, `[registry/]repository[:tag|@digest]`.
   string image = 7;
-  // Secrets holding registry credentials for `image`, as an image source
-  // takes them.
+  // Secrets holding registry credentials for `image` and for each data
+  // disk's `image`, as an image source takes them.
   repeated string registry_secrets = 8;
   // A disk streamed with ImportDisk to `node_id`, by the name it returned.
   // The build removes it once read.
   string upload = 9;
+  // Disks the template has beside its boot disk, at most 8, in the order
+  // every sandbox's guest finds them: after the boot disk and before any
+  // volume. Each sandbox gets its own copy-on-write copy of each, kept with
+  // it through suspends, snapshots, forks and moves, and charged to its node
+  // as disk. They are not volumes: a volume is one disk shared between
+  // sandboxes over time, a data disk is a sandbox's own.
+  repeated DataDiskSource data_disks = 10;
+}
+
+// A data disk of a `disk` template: one of `file`, `url`, `image` and
+// `upload`, taken as the boot disk is, or an empty disk of `size_mib`. A
+// partition table and filesystems on it are the guest's own; the node does
+// not read them.
+message DataDiskSource {
+  // The disk's serial number, which the guest identifies it by: Linux lists
+  // it under `/dev/disk/by-id/virtio-<serial>`, and Windows reports it as
+  // the disk's serial number. Lowercase letters, digits and `_`, at most 20
+  // characters, unique within the template, and not `rootfs`, `scratch` or
+  // `media`, nor starting with `volume`, which the node's own disks use.
+  // Empty is `data<N>`, N its position from 1.
+  string serial = 1;
+  // As DiskSource.file, from the same node's `imports` directory.
+  string file = 2;
+  // As DiskSource.url.
+  string url = 3;
+  // As DiskSource.sha256, for `file` or `url`.
+  string sha256 = 4;
+  // As DiskSource.image, pulled with the disk source's `registry_secrets`.
+  string image = 5;
+  // As DiskSource.upload, streamed with ImportDisk to the same node.
+  string upload = 6;
+  // An empty disk of this size in MiB, instead of a disk to read.
+  uint32 size_mib = 7;
 }
 
 message ImportDiskInput {
@@ -1131,6 +1164,14 @@ message TemplateInfo {
   // Its sandboxes are shown their node's CPU, not the CPU baseline
   // (`BuildTemplateRequest.is_host_cpu`).
   bool is_host_cpu = 14;
+  // A `disk` template's data disks, in the order its guests find them.
+  repeated DataDisk data_disks = 17;
+}
+
+// A data disk of a `disk` template, as each sandbox's copy of it starts.
+message DataDisk {
+  string serial = 1;
+  uint64 size_bytes = 2;
 }
 
 // One row per tag, pointing at the build it resolves to, plus the latest
@@ -2794,6 +2835,10 @@ message MemoryServing {
   uint64 lock_waits = 19;
   uint64 lock_wait_usec = 20;
   uint64 lock_wait_max_usec = 21;
+  // How long after the guest resumed its prefetch plan was in place, so its
+  // faults were its own again: its memory settled. Unset while the plan is
+  // still being filled, or when it had none.
+  optional uint64 settled_usec = 22;
 }
 
 // What the guest agent reported about itself. Diagnostic only: none of it

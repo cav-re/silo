@@ -269,6 +269,10 @@ pub struct ImageEnvironment {
     /// initramfs, rather than the disk running one of its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_agent_delivered: bool,
+    /// A disk template's data disks, in the order its guests find them
+    /// after the root disk; see [`crate::datadisk`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_disks: Vec<crate::datadisk::DataDisk>,
     /// The kernel the template was built with: the node's name for it, and
     /// the digest of the `vmlinux` beside the image. Empty for a guest booted
     /// from firmware or installed whole.
@@ -452,12 +456,21 @@ impl ImageEnvironment {
             partuuid: &self.root_partuuid,
             fstype: &self.root_fstype,
             is_agent_delivered: self.is_agent_delivered,
+            data_disks: &self.data_disks,
         }
     }
 
-    /// The hypervisor and guest this template's sandboxes run as.
+    /// The hypervisor and guest this template's sandboxes run as. A disk
+    /// booted on a kernel whose root filesystem went unrecorded, as builds
+    /// before the node's initramfs left it, is refused.
     #[allow(clippy::result_large_err)]
     pub fn machine(&self) -> Result<(burrow_vmm::Hypervisor, burrow_vmm::Guest), tonic::Status> {
+        if !self.root_partuuid.is_empty() && self.root_fstype.is_empty() {
+            return Err(tonic::Status::failed_precondition(
+                "the template records no root filesystem for its kernel boot; build it again \
+                 from its disk",
+            ));
+        }
         let guest_os = burrow_vmm::Guest::from_record(&self.guest_os, &self.kind, &self.boot)
             .ok_or_else(|| {
                 tonic::Status::failed_precondition(format!(
@@ -1094,6 +1107,7 @@ pub async fn pull(
             root_partuuid: String::new(),
             root_fstype: String::new(),
             is_agent_delivered: false,
+            data_disks: Vec::new(),
             kernel: String::new(),
             kernel_digest: String::new(),
             tpm: false,
@@ -1559,6 +1573,29 @@ fn remove_any(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk booted on a kernel runs only with its root filesystem
+    /// recorded; one recorded without it is refused rather than booted.
+    #[test]
+    fn a_kernel_disk_without_its_root_filesystem_is_refused() {
+        let disk = ImageEnvironment {
+            guest_os: "linux".into(),
+            kind: "disk".into(),
+            boot: "kernel".into(),
+            root_partuuid: "f0a5ad09-8f2d-4c9b-9f5b-0d7a5e6b1c2d".into(),
+            root_fstype: "xfs".into(),
+            ..Default::default()
+        };
+        assert!(disk.machine().is_ok());
+        let unrecorded = ImageEnvironment {
+            root_fstype: String::new(),
+            ..disk
+        };
+        assert_eq!(
+            unrecorded.machine().unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
 
     #[test]
     fn an_image_that_runs_systemd_boots_it() {

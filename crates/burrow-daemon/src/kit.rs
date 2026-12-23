@@ -180,6 +180,7 @@ impl KitTemplate {
             root_partuuid: String::new(),
             root_fstype: String::new(),
             is_agent_delivered: false,
+            data_disks: Vec::new(),
             kernel: String::new(),
             kernel_digest: String::new(),
             tpm: false,

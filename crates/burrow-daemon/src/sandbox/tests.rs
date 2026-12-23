@@ -1523,6 +1523,7 @@ async fn an_unlisted_copy_is_destroyed_without_touching_stored_state() {
         rootfs: Default::default(),
         memory: Default::default(),
         disk_index: Default::default(),
+        data: Vec::new(),
         logs: Default::default(),
         store_node: "test".into(),
     });
@@ -4026,4 +4027,75 @@ impl Drop for ConfigMut<'_> {
             .expect("a test changes the configuration before sharing the manager")
             .config = config;
     }
+}
+
+/// A disk template's data disks follow the root disk, read-write under
+/// their serials and in the template's order, and the volumes follow them,
+/// as the devices the handshake names do, under either hypervisor.
+#[tokio::test]
+async fn data_disks_are_attached_between_the_root_disk_and_the_volumes() {
+    let manager = manager().await;
+    let lease = AddressPool::default().warm_lease();
+    let data_disks = [
+        crate::datadisk::DataDisk {
+            serial: "db".into(),
+            bytes: 1 << 30,
+        },
+        crate::datadisk::DataDisk {
+            serial: "logs".into(),
+            bytes: 1 << 20,
+        },
+    ];
+    let volumes = [common::VolumeMount {
+        volume: "shared".into(),
+        path: "/shared".into(),
+        ..Default::default()
+    }];
+    for hypervisor in [Hypervisor::Firecracker, Hypervisor::CloudHypervisor] {
+        let spec = crate::spec::sandbox(
+            &manager.config,
+            &crate::spec::Guest {
+                id: "sbx_a",
+                workdir: Path::new("/nonexistent"),
+                hypervisor,
+                guest_os: burrow_vmm::Guest::LINUX_DISK,
+                root: crate::spec::Root {
+                    partuuid: "f0a5ad09-8f2d-4c9b-9f5b-0d7a5e6b1c2d",
+                    fstype: "xfs",
+                    is_agent_delivered: true,
+                    data_disks: &data_disks,
+                },
+                lease: &lease,
+                tap: "tap0",
+            },
+            &crate::spec::Sandbox {
+                resources: &Default::default(),
+                volumes: &volumes,
+                systemd: None,
+                is_console_verbose: false,
+                is_tpm: false,
+                display: None,
+                bandwidth: Default::default(),
+                disk_io: Default::default(),
+            },
+        );
+        let drives: Vec<(&str, &str, bool)> = spec
+            .devices
+            .drives
+            .iter()
+            .map(|drive| (drive.id.as_str(), drive.path.as_str(), drive.is_read_only))
+            .collect();
+        assert_eq!(
+            drives,
+            [
+                ("rootfs", crate::rootdisk::ROOT_DISK, false),
+                ("db", "data1.disk", false),
+                ("logs", "data2.disk", false),
+                ("volume0", volume_image(0).as_str(), false),
+            ],
+            "{hypervisor}"
+        );
+    }
+    let told = crate::volume::agent_mounts(&volumes, burrow_vmm::Guest::LINUX_DISK, 2);
+    assert_eq!(told[0].device, "/dev/vdd");
 }

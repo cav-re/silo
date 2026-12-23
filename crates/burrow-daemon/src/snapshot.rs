@@ -156,6 +156,10 @@ pub struct Manifest {
     /// The template's image by content, filled in when uploaded: chunks under
     /// `images/`, which the disk's index is a diff against.
     pub rootfs_digest: String,
+    /// The images of a disk template's data disks, in order, filled in when
+    /// uploaded as `rootfs_digest` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_digests: Vec<String>,
     /// The inspection root its guest trusted, when it was inspected, in key
     /// form; see [`crate::durable::Manifest::inspection_root`].
     pub inspection_root: String,
@@ -457,7 +461,7 @@ impl SnapshotStore {
         }
     }
 
-    fn dir(&self, id: &str) -> PathBuf {
+    pub(crate) fn dir(&self, id: &str) -> PathBuf {
         self.root.join(id)
     }
 
@@ -586,6 +590,7 @@ impl SnapshotStore {
             firmware_digest: String::new(),
             tpm_digest: String::new(),
             rootfs_digest: String::new(),
+            data_digests: Vec::new(),
             inspection_root: burrow_common::build::key_form(&staged.inspection_root).to_string(),
             is_disk_only: staged.is_disk_only,
         };
@@ -673,6 +678,16 @@ impl SnapshotStore {
             crate::chunks::put_disk(remote, &dir.join(disk), Some(&image), &Default::default())
                 .await?;
         crate::chunks::put_index(remote, &index_key(id, disk), &index).await?;
+        let data = crate::datadisk::upload(
+            remote,
+            &self.blobs,
+            &dir,
+            |index| dir.join(crate::datadisk::disk(index)),
+            &Default::default(),
+            &[],
+        )
+        .await?;
+        crate::datadisk::put_indexes(remote, &data, |file| index_key(id, file)).await?;
         let logs = dir.join(COMMAND_LOGS);
         let names = log_names(&logs);
         for name in &names {
@@ -691,6 +706,7 @@ impl SnapshotStore {
         remote.put_bytes(&log_names_key(id), json).await?;
         manifest.set_boot_digest(boot_digest);
         manifest.rootfs_digest = rootfs_digest;
+        manifest.data_digests = crate::datadisk::image_digests(&data);
         manifest.is_durable = true;
         self.publish_remote(remote, &dir, &manifest, Some(&image), started)
             .await
@@ -976,6 +992,15 @@ impl SnapshotStore {
             .await?
             .ok_or_else(|| missing(disk))?;
         crate::rootdisk::materialise(remote, &index, Some(&image), &dir.join(disk)).await?;
+        crate::datadisk::stage(
+            remote,
+            &self.blobs,
+            &self.builds_dir(),
+            &manifest.data_digests,
+            |file| index_key(id, file),
+            dir,
+        )
+        .await?;
         let memory_file = memory_file(layout)?;
         read_memory_index(remote, id, memory_file)
             .await?
@@ -1102,6 +1127,7 @@ impl SnapshotStore {
                         .ok_or_else(|| {
                             Status::data_loss(format!("{key} was written by another build"))
                         })?;
+                    images.extend(manifest.data_digests);
                     images.insert(manifest.rootfs_digest);
                 }
             }
@@ -1312,6 +1338,12 @@ impl SnapshotStore {
         crate::rootdisk::clone(&dir.join(disk), &dest.join(disk))
             .await
             .map_err(|err| io(disk, err))?;
+        crate::datadisk::link_images(&dir, dest)
+            .await
+            .map_err(|err| io("the data disk images", err))?;
+        crate::datadisk::clone_disks(&dir, dest)
+            .await
+            .map_err(|err| io("the data disks", err))?;
         let held = dir.join(COMMAND_LOGS);
         let names = log_names(&held);
         if !names.is_empty() {
@@ -1842,6 +1874,7 @@ pub(crate) mod tests {
             firmware_digest: String::new(),
             tpm_digest: String::new(),
             rootfs_digest: String::new(),
+            data_digests: Vec::new(),
             inspection_root: String::new(),
             is_disk_only: false,
         }

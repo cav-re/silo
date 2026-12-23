@@ -493,6 +493,11 @@ async fn scan(data_dir: &Path) -> Vec<(api::TemplateInfo, bool)> {
             hypervisor,
             kernel,
             status: burrow_store::READY.to_string(),
+            data_disks: environment
+                .data_disks
+                .iter()
+                .map(crate::datadisk::DataDisk::to_proto)
+                .collect(),
             ..Default::default()
         };
         out.push((info, is_bootable));
@@ -680,52 +685,8 @@ pub mod from_disk {
                 "a disk source takes no steps; the disk is the whole image",
             ));
         }
-        let named = [&disk.file, &disk.url, &disk.image, &disk.upload]
-            .iter()
-            .filter(|field| !field.is_empty())
-            .count();
-        match named {
-            0 => {
-                return Err(Status::invalid_argument(
-                    "a disk source names a file, a url, an image or an upload",
-                ));
-            }
-            1 => {}
-            _ => {
-                return Err(Status::invalid_argument(
-                    "a disk source names one of a file, a url, an image and an upload",
-                ));
-            }
-        }
-        if !disk.file.is_empty() && super::validate_name(&disk.file).is_err() {
-            return Err(Status::invalid_argument(format!(
-                "disk.file {:?} names a file in the node's {IMPORTS_DIR} directory, not a path",
-                disk.file
-            )));
-        }
-        if !disk.url.is_empty()
-            && (!disk.url.starts_with("https://") || disk.url.chars().any(char::is_whitespace))
-        {
-            return Err(Status::invalid_argument(format!(
-                "disk.url {:?} is not an https URL",
-                disk.url
-            )));
-        }
-        if !disk.upload.is_empty() && uuid::Uuid::parse_str(&disk.upload).is_err() {
-            return Err(Status::invalid_argument(format!(
-                "disk.upload {:?} is not a disk imported to this node",
-                disk.upload
-            )));
-        }
-        if !disk.image.is_empty() {
-            crate::oci::Reference::parse(&disk.image)?;
-        }
-        if !disk.sha256.is_empty() && !burrow_common::windows::is_sha256(&disk.sha256) {
-            return Err(Status::invalid_argument(format!(
-                "disk.sha256 {:?} is not a SHA-256 in hex",
-                disk.sha256
-            )));
-        }
+        check_source("disk", &disk_of(disk), false)?;
+        let data_disks = data_disks(disk)?;
         let (os, cmd) = match disk.guest_os.as_str() {
             "linux" => (burrow_vmm::GuestOs::Linux, "/bin/sh"),
             "windows" => (burrow_vmm::GuestOs::Windows, "cmd.exe"),
@@ -760,8 +721,114 @@ pub mod from_disk {
         }
         Ok(crate::oci::ImageEnvironment {
             is_agent_delivered: agent(guest_os, disk) == Agent::Delivered,
+            data_disks,
             ..environment(guest_os, cmd, request, hypervisor)?
         })
+    }
+
+    /// A disk to read, the boot disk or a data disk, by where it is.
+    fn disk_of(disk: &api::DiskSource) -> api::DataDiskSource {
+        api::DataDiskSource {
+            file: disk.file.clone(),
+            url: disk.url.clone(),
+            sha256: disk.sha256.clone(),
+            image: disk.image.clone(),
+            upload: disk.upload.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The source of a data disk as the boot disk's is read.
+    fn as_disk_source(data: &api::DataDiskSource) -> api::DiskSource {
+        api::DiskSource {
+            file: data.file.clone(),
+            url: data.url.clone(),
+            sha256: data.sha256.clone(),
+            image: data.image.clone(),
+            upload: data.upload.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Refuses a source of `what` that names no disk, or more than one, or
+    /// one it may not: an empty disk of a size only where `may_be_empty`.
+    fn check_source(
+        what: &str,
+        disk: &api::DataDiskSource,
+        may_be_empty: bool,
+    ) -> Result<(), Status> {
+        let named = [&disk.file, &disk.url, &disk.image, &disk.upload]
+            .iter()
+            .filter(|field| !field.is_empty())
+            .count()
+            + usize::from(disk.size_mib != 0);
+        let choices = match may_be_empty {
+            true => "a file, a url, an image, an upload or a size",
+            false => "a file, a url, an image or an upload",
+        };
+        if named != 1 || (disk.size_mib != 0 && !may_be_empty) {
+            return Err(Status::invalid_argument(format!(
+                "a {what} source names one of {choices}"
+            )));
+        }
+        if !disk.file.is_empty() && super::validate_name(&disk.file).is_err() {
+            return Err(Status::invalid_argument(format!(
+                "{what}.file {:?} names a file in the node's {IMPORTS_DIR} directory, not a path",
+                disk.file
+            )));
+        }
+        if !disk.url.is_empty()
+            && (!disk.url.starts_with("https://") || disk.url.chars().any(char::is_whitespace))
+        {
+            return Err(Status::invalid_argument(format!(
+                "{what}.url {:?} is not an https URL",
+                disk.url
+            )));
+        }
+        if !disk.upload.is_empty() && uuid::Uuid::parse_str(&disk.upload).is_err() {
+            return Err(Status::invalid_argument(format!(
+                "{what}.upload {:?} is not a disk imported to this node",
+                disk.upload
+            )));
+        }
+        if !disk.image.is_empty() {
+            crate::oci::Reference::parse(&disk.image)?;
+        }
+        if !disk.sha256.is_empty() && !burrow_common::windows::is_sha256(&disk.sha256) {
+            return Err(Status::invalid_argument(format!(
+                "{what}.sha256 {:?} is not a SHA-256 in hex",
+                disk.sha256
+            )));
+        }
+        Ok(())
+    }
+
+    /// The data disks `disk` names, checked, under their serials, at no
+    /// size until they are read.
+    fn data_disks(disk: &api::DiskSource) -> Result<Vec<crate::datadisk::DataDisk>, Status> {
+        if disk.data_disks.len() > crate::datadisk::MAX {
+            return Err(Status::invalid_argument(format!(
+                "a disk template has at most {} data disks, not {}",
+                crate::datadisk::MAX,
+                disk.data_disks.len()
+            )));
+        }
+        let mut disks: Vec<crate::datadisk::DataDisk> = Vec::new();
+        for (index, data) in disk.data_disks.iter().enumerate() {
+            check_source(&format!("data disk {}", index + 1), data, true)?;
+            let serial = match data.serial.is_empty() {
+                true => crate::datadisk::default_serial(index),
+                false => data.serial.clone(),
+            };
+            crate::datadisk::validate_serial(&serial)?;
+            if disks.iter().any(|disk| disk.serial == serial) {
+                return Err(Status::invalid_argument(format!(
+                    "two data disks have the serial {serial:?}"
+                )));
+            }
+            disks.push(crate::datadisk::DataDisk { serial, bytes: 0 });
+        }
+        Ok(disks)
     }
 
     /// The image config a disk of `guest_os` records, booting `cmd`, with the
@@ -1252,6 +1319,48 @@ pub mod from_disk {
             .map_err(|err| Status::internal(format!("copying the disk: {err}")))
     }
 
+    /// Reads data disk `index` into `staging` as the build's image of it, or
+    /// makes it empty at the size it asks for, returning its size.
+    async fn stage_data_disk(
+        data_dir: &Path,
+        staging: &Path,
+        index: usize,
+        data: &api::DataDiskSource,
+        puller: Option<&Puller<'_>>,
+        tx: &LogTx,
+    ) -> Result<u64, Status> {
+        let image = staging.join(crate::datadisk::image(index));
+        let io = |err: std::io::Error| Status::internal(format!("data disk {}: {err}", index + 1));
+        if data.size_mib != 0 {
+            let _ = tx.try_send(event(api::build_log::Event::Step(format!(
+                "making an empty {} MiB data disk {}",
+                data.size_mib,
+                index + 1
+            ))));
+            let bytes = u64::from(data.size_mib) * burrow_common::disk::MIB;
+            let file = tokio::fs::File::create(&image).await.map_err(io)?;
+            file.set_len(bytes).await.map_err(io)?;
+            return Ok(bytes);
+        }
+        let Fetched {
+            path: from,
+            is_discarded,
+            backing_dir,
+        } = fetch(data_dir, &as_disk_source(data), puller, tx).await?;
+        let written = write_raw(&from, backing_dir.as_deref(), &image, tx).await;
+        if is_discarded {
+            let _ = tokio::fs::remove_file(&from).await;
+        }
+        written?;
+        let bytes = tokio::fs::metadata(&image).await.map_err(io)?.len();
+        let _ = tx.try_send(event(api::build_log::Event::Step(format!(
+            "importing a {} MiB data disk {}",
+            bytes / burrow_common::disk::MIB,
+            index + 1
+        ))));
+        Ok(bytes)
+    }
+
     /// Reads the disk `request` names into a new build, installs `agent` in
     /// it if given, and publishes it with `environment`, booting `kernel` on
     /// its root partition where given.
@@ -1344,7 +1453,19 @@ pub mod from_disk {
 
                 None => environment.clone(),
             };
-            let manifest = super::manifest_for(&staging, &environment, String::new()).await?;
+            let mut environment = environment;
+            for (index, data) in source(request)?.data_disks.iter().enumerate() {
+                let bytes = stage_data_disk(data_dir, &staging, index, data, puller, tx).await?;
+                environment.data_disks[index].bytes = bytes;
+            }
+            let mut manifest = super::manifest_for(&staging, &environment, String::new()).await?;
+            for index in 0..environment.data_disks.len() {
+                let name = crate::datadisk::image(index);
+                let digest = crate::blobs::hash_file(&staging.join(&name))
+                    .await
+                    .map_err(|err| Status::internal(format!("hashing {name}: {err}")))?;
+                manifest.files.insert(name, digest.to_string());
+            }
             let key = super::publish(data_dir, &staging, &manifest).await?;
             Ok::<_, Status>((key, manifest))
         }
@@ -1485,7 +1606,10 @@ pub mod from_disk {
                 Agent::Installed
             );
             let windows = disk("win.raw", "windows");
-            assert_eq!(agent(burrow_vmm::Guest::WINDOWS, &windows), Agent::Installed);
+            assert_eq!(
+                agent(burrow_vmm::Guest::WINDOWS, &windows),
+                Agent::Installed
+            );
             let has_agent = |disk: &api::DiskSource| api::DiskSource {
                 is_agent_installed: true,
                 ..disk.clone()
@@ -1498,7 +1622,11 @@ pub mod from_disk {
                 assert_eq!(agent(guest, &has_agent(disk)), Agent::Present);
             }
             assert!(plan(&with(linux.clone()), "").unwrap().is_agent_delivered);
-            assert!(!plan(&with(has_agent(&linux)), "").unwrap().is_agent_delivered);
+            assert!(
+                !plan(&with(has_agent(&linux)), "")
+                    .unwrap()
+                    .is_agent_delivered
+            );
             let firmware = with(api::DiskSource {
                 boot: "firmware".into(),
                 ..disk("noble.raw", "linux")
@@ -1907,6 +2035,117 @@ pub mod from_disk {
             assert!(config.tpm);
             // The source is left where it was.
             assert!(a.join(IMPORTS_DIR).join("win.raw").exists());
+        }
+
+        /// Data disks are recorded in order under their serials, `data<N>`
+        /// where none is given, and each names one disk, or a size, with a
+        /// serial of its own.
+        #[test]
+        fn data_disks_are_planned_in_order_under_their_serials() {
+            let data = |serial: &str, file: &str, size_mib: u32| api::DataDiskSource {
+                serial: serial.into(),
+                file: file.into(),
+                size_mib,
+                ..Default::default()
+            };
+            let with_data = |disks: Vec<api::DataDiskSource>| {
+                plan(
+                    &with(api::DiskSource {
+                        data_disks: disks,
+                        ..disk("noble.raw", "linux")
+                    }),
+                    "",
+                )
+            };
+            let planned = with_data(vec![data("db", "", 1024), data("", "logs.raw", 0)]).unwrap();
+            assert_eq!(
+                planned
+                    .data_disks
+                    .iter()
+                    .map(|disk| disk.serial.as_str())
+                    .collect::<Vec<_>>(),
+                ["db", "data2"]
+            );
+            for disks in [
+                vec![data("db", "a.raw", 1024)],
+                vec![data("", "", 0)],
+                vec![data("rootfs", "a.raw", 0)],
+                vec![data("Db", "a.raw", 0)],
+                vec![data("db", "a.raw", 0), data("db", "b.raw", 0)],
+                vec![data("data2", "a.raw", 0), data("", "b.raw", 0)],
+                vec![data("", "../a.raw", 0)],
+                (0..9).map(|_| data("", "", 1)).collect(),
+            ] {
+                assert_eq!(
+                    with_data(disks.clone()).unwrap_err().code(),
+                    tonic::Code::InvalidArgument,
+                    "{disks:?}"
+                );
+            }
+        }
+
+        /// Each data disk is a file of the build beside its root image,
+        /// named in its manifest as its other files are, and recorded with
+        /// its size; an empty one is a sparse file of the size asked for.
+        #[tokio::test]
+        async fn data_disks_are_kept_with_the_build() {
+            let root = tempfile::tempdir().unwrap();
+            let imports = root.path().join(IMPORTS_DIR);
+            std::fs::create_dir_all(&imports).unwrap();
+            std::fs::write(imports.join("win.raw"), [1u8; 4096]).unwrap();
+            let data: Vec<u8> = (0..2 << 20).map(|n: u32| (n % 7) as u8).collect();
+            std::fs::write(imports.join("data.raw"), &data).unwrap();
+            let request = api::BuildTemplateRequest {
+                source: Some(Source::Disk(api::DiskSource {
+                    data_disks: vec![
+                        api::DataDiskSource {
+                            serial: "db".into(),
+                            file: "data.raw".into(),
+                            ..Default::default()
+                        },
+                        api::DataDiskSource {
+                            size_mib: 4,
+                            ..Default::default()
+                        },
+                    ],
+                    ..disk("win.raw", "windows")
+                })),
+                ..request("win.raw")
+            };
+            let environment = crate::oci::ImageEnvironment {
+                data_disks: data_disks(source(&request).unwrap()).unwrap(),
+                ..windows_environment()
+            };
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let built = stage(root.path(), &request, &environment, None, None, None, &tx)
+                .await
+                .unwrap();
+            let dir = super::super::builds_dir(root.path()).join(&built.key);
+            assert_eq!(std::fs::read(dir.join("data1.raw")).unwrap(), data);
+            assert_eq!(
+                std::fs::metadata(dir.join("data2.raw")).unwrap().len(),
+                4 << 20
+            );
+            assert_eq!(crate::datadisk::images_in(&dir), 2);
+            assert_eq!(
+                built.manifest.files.keys().collect::<Vec<_>>(),
+                ["data1.raw", "data2.raw"]
+            );
+            let recorded = crate::oci::image_environment(root.path(), &built.key).await;
+            assert_eq!(
+                recorded.data_disks,
+                [
+                    crate::datadisk::DataDisk {
+                        serial: "db".into(),
+                        bytes: 2 << 20
+                    },
+                    crate::datadisk::DataDisk {
+                        serial: "data2".into(),
+                        bytes: 4 << 20
+                    },
+                ]
+            );
+            assert!(imports.join("data.raw").exists());
         }
 
         /// A file whose checksum is not the one named is refused before

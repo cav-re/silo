@@ -723,6 +723,7 @@ impl Storage {
             firmware_digest: String::new(),
             tpm_digest: String::new(),
             rootfs_digest: String::new(),
+            data_digests: Vec::new(),
             cpu_usage_usec: record.cpu_usage_usec,
             rx_bytes: record.rx_bytes,
             tx_bytes: record.tx_bytes,
@@ -1007,11 +1008,11 @@ pub(crate) async fn remove_shredded(dir: &Path) -> std::io::Result<()> {
     tokio::fs::remove_dir_all(dir).await
 }
 
-/// Creates a sandbox working directory with the template's image linked in
-/// beside the guest's boot file: the template's kernel, linked, or for a
-/// Windows guest the node's `firmware`, copied. Hard links keep creation
-/// cheap; the root disk cloned from the image is the sandbox's own, and the
-/// guest never sees the image itself.
+/// Creates a sandbox working directory with the template's image and its
+/// data disks' images linked in beside the guest's boot file: the
+/// template's kernel, linked, or for a Windows guest the node's `firmware`,
+/// copied. Hard links keep creation cheap; the disks cloned from the images
+/// are the sandbox's own, and the guest never sees the images themselves.
 pub(crate) async fn prepare_workdir(
     template_dir: &Path,
     workdir: &Path,
@@ -1037,5 +1038,5 @@ pub(crate) async fn prepare_workdir(
         }
         crate::rootdisk::link_or_clone(&source, &workdir.join(file)).await?;
     }
-    Ok(())
+    crate::datadisk::link_images(template_dir, workdir).await
 }

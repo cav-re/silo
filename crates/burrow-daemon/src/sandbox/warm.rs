@@ -915,8 +915,8 @@ impl SandboxManager {
         ColdFallback::Booted
     }
 
-    /// Readies a warm-created sandbox's directory for a cold boot: a fresh
-    /// root disk from its template in place of the snapshot's, and a fresh
+    /// Readies a warm-created sandbox's directory for a cold boot: fresh
+    /// disks from its template in place of the snapshot's, and a fresh
     /// TPM in place of the snapshot's, as a cold create gets.
     pub(super) async fn restage_cold(&self, sandbox: &RunningSandbox) -> Result<(), Status> {
         let io = |err: std::io::Error| Status::internal(format!("making a fresh root disk: {err}"));
@@ -940,6 +940,14 @@ impl SandboxManager {
                 disk_wanted(sandbox.id(), sandbox.guest_os(), disk_mib),
             )
             .await?;
+        for name in crate::datadisk::disk_names(&sandbox.workdir) {
+            tokio::fs::remove_file(sandbox.workdir.join(name))
+                .await
+                .map_err(io)?;
+        }
+        crate::datadisk::clone_images(&sandbox.workdir)
+            .await
+            .map_err(io)?;
         let _ = tokio::fs::remove_file(sandbox.workdir.join(crate::warm::PREFETCH_PLAN)).await;
         let _ = tokio::fs::remove_dir_all(self.config.tpm_dir(sandbox.id())).await;
         Ok(())
@@ -1126,8 +1134,9 @@ impl SandboxManager {
                 .map_err(io)?;
             let owner = self.config.jail_owner(hypervisor, lease.index);
             if owner.is_some() {
-                let disk = workdir.join(crate::rootdisk::ROOT_DISK);
-                burrow_vmm::beneath::own(&disk, owner, 0o600).map_err(io)?;
+                for disk in crate::warm::disks(&workdir) {
+                    burrow_vmm::beneath::own(&workdir.join(disk), owner, 0o600).map_err(io)?;
+                }
             }
             self.net
                 .create_tap(&lease, hypervisor, owner)

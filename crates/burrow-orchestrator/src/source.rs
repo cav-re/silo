@@ -82,20 +82,73 @@ pub(crate) fn default_hypervisor(source: &Source) -> &'static str {
     }
 }
 
+/// Refuses data disks a node would: too many, or one naming no disk, more
+/// than one, or one that is not a file name, an https URL or an import.
+fn check_data_disks(disks: &[api::DataDiskSource]) -> Result<(), Status> {
+    let invalid = |message: String| Err(Status::invalid_argument(message));
+    if disks.len() > MAX_DATA_DISKS {
+        return invalid(format!(
+            "a disk template has at most {MAX_DATA_DISKS} data disks, not {}",
+            disks.len()
+        ));
+    }
+    for (index, data) in disks.iter().enumerate() {
+        let what = format!("data disk {}", index + 1);
+        let named = [&data.file, &data.url, &data.image, &data.upload]
+            .iter()
+            .filter(|field| !field.is_empty())
+            .count()
+            + usize::from(data.size_mib != 0);
+        if named != 1 {
+            return invalid(format!(
+                "{what} names one of a file, a url, an image, an upload or a size"
+            ));
+        }
+        if !data.file.is_empty() && burrow_common::build::validate_name(&data.file).is_err() {
+            return invalid(format!(
+                "{what}'s file {:?} names a file in the node's imports directory, not a path",
+                data.file
+            ));
+        }
+        if !data.url.is_empty() && !is_https_url(&data.url) {
+            return invalid(format!("{what}'s url {:?} is not an https URL", data.url));
+        }
+        if !data.upload.is_empty() && uuid::Uuid::parse_str(&data.upload).is_err() {
+            return invalid(format!(
+                "{what}'s upload {:?} is not a name ImportDisk returned",
+                data.upload
+            ));
+        }
+        if !data.sha256.is_empty() && !is_sha256(&data.sha256) {
+            return invalid(format!(
+                "{what}'s sha256 {:?} is not a SHA-256 in hex",
+                data.sha256
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Data disks a disk template has at most, as a node takes them.
+const MAX_DATA_DISKS: usize = 8;
+
 /// The file a source takes from one node, its imports directory or an
 /// upload to it, with the field naming it.
 pub(crate) fn held_file(source: &Source) -> Option<(&'static str, &str)> {
     match source {
         Source::Disk(disk) if !disk.file.is_empty() => Some(("disk.file", &disk.file)),
         Source::Disk(disk) if !disk.upload.is_empty() => Some(("disk.upload", &disk.upload)),
+        Source::Disk(disk) => disk.data_disks.iter().find_map(|data| {
+            match (data.file.is_empty(), data.upload.is_empty()) {
+                (false, _) => Some(("disk.data_disks.file", data.file.as_str())),
+                (_, false) => Some(("disk.data_disks.upload", data.upload.as_str())),
+                (true, true) => None,
+            }
+        }),
         Source::Windows(windows) if !windows.iso_file.is_empty() => {
             Some(("windows.iso_file", &windows.iso_file))
         }
-        Source::Image(_)
-        | Source::Disk(_)
-        | Source::Template(_)
-        | Source::Ipsw(_)
-        | Source::Windows(_) => None,
+        Source::Image(_) | Source::Template(_) | Source::Ipsw(_) | Source::Windows(_) => None,
     }
 }
 
@@ -207,9 +260,15 @@ pub(crate) fn validate(req: &api::BuildTemplateRequest) -> Result<(), Status> {
             if !disk.sha256.is_empty() && disk.file.is_empty() && disk.url.is_empty() {
                 return invalid("disk.sha256 is taken with disk.file or disk.url".into());
             }
-            if !disk.registry_secrets.is_empty() && disk.image.is_empty() {
-                return invalid("disk.registry_secrets is taken with disk.image".into());
+            if !disk.registry_secrets.is_empty()
+                && disk.image.is_empty()
+                && disk.data_disks.iter().all(|data| data.image.is_empty())
+            {
+                return invalid(
+                    "disk.registry_secrets is taken with disk.image or a data disk's image".into(),
+                );
             }
+            check_data_disks(&disk.data_disks)?;
             if !disk.sha256.is_empty() && !is_sha256(&disk.sha256) {
                 return invalid(format!(
                     "disk.sha256 {:?} is not a SHA-256 in hex",
@@ -357,6 +416,49 @@ pub(crate) fn validate(req: &api::BuildTemplateRequest) -> Result<(), Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each data disk names one disk or a size; a file or an upload among
+    /// them puts the build on the node holding it, which the request names.
+    #[test]
+    fn data_disks_name_one_disk_and_their_node() {
+        let request =
+            |data_disks: Vec<api::DataDiskSource>, node_id: &str| api::BuildTemplateRequest {
+                name: "vm".into(),
+                source: Some(Source::Disk(api::DiskSource {
+                    url: "https://example.com/disk.qcow2".into(),
+                    guest_os: "linux".into(),
+                    data_disks,
+                    ..Default::default()
+                })),
+                node_id: node_id.into(),
+                ..Default::default()
+            };
+        let data = |file: &str, size_mib: u32| api::DataDiskSource {
+            file: file.into(),
+            size_mib,
+            ..Default::default()
+        };
+        assert!(validate(&request(vec![data("", 1024)], "")).is_ok());
+        assert!(validate(&request(vec![data("d.raw", 0)], "node_a")).is_ok());
+        let held = request(vec![data("", 1), data("d.raw", 0)], "");
+        assert_eq!(
+            held_file(held.source.as_ref().unwrap()),
+            Some(("disk.data_disks.file", "d.raw"))
+        );
+        for refused in [
+            request(vec![data("d.raw", 0)], ""),
+            request(vec![data("d.raw", 1)], "node_a"),
+            request(vec![data("", 0)], ""),
+            request(vec![data("../d.raw", 0)], "node_a"),
+            request((0..9).map(|_| data("", 1)).collect(), ""),
+        ] {
+            assert_eq!(
+                validate(&refused).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{refused:?}"
+            );
+        }
+    }
 
     fn image(refs: &[&str]) -> Source {
         Source::Image(api::ImageSource {

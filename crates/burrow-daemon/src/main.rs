@@ -15,6 +15,7 @@ mod coalesce;
 mod coldboot;
 mod cpuid;
 mod credential;
+mod datadisk;
 mod delivery;
 mod devvm;
 mod diskagent;
