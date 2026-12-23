@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import base64
+import os
 import sys
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from ._pb import api_pb2, common_pb2
 from ._transport import Transport
 from ._wire import kernel as to_kernel
 from .errors import BurrowError
-from .types import BuiltTemplate, TemplateInfo
+from .types import BuiltTemplate, DataDisk, ImportedDisk, TemplateDataDisk, TemplateInfo
 
 # One build log event, as a dict: {"type": "step", "command": ...},
 # {"type": "stdout"/"stderr", "data": ...} or
@@ -63,6 +64,10 @@ def to_template_info(raw: api_pb2.TemplateInfo) -> TemplateInfo:
         tag=raw.tag,
         digest=raw.digest,
         status=raw.status,
+        data_disks=[
+            TemplateDataDisk(serial=disk.serial, size_bytes=disk.size_bytes)
+            for disk in raw.data_disks
+        ],
     )
 
 
@@ -84,6 +89,88 @@ def _split_location(location: str, node: str, what: str) -> Tuple[str, str]:
     if node and not location:
         raise _invalid(f"node is taken only with {what} file")
     return "", location
+
+
+# The span of a disk read at once, and the granularity at which zeros are
+# left unsent, as the CLI streams a disk.
+_CHUNK = 1 << 20
+_BLOCK = 64 << 10
+
+
+def _disk_inputs(path: str, build: api_pb2.BuildTemplateRequest) -> Iterator[api_pb2.ImportDiskInput]:
+    """The ImportDisk inputs streaming the file at `path`: its start, the
+    blocks of it holding anything but zeros, and its size."""
+    yield api_pb2.ImportDiskInput(
+        start=api_pb2.ImportDiskStart(build=build, size_bytes=os.path.getsize(path))
+    )
+    offset = 0
+    with open(path, "rb") as disk:
+        while True:
+            chunk = disk.read(_CHUNK)
+            if not chunk:
+                break
+            run = None
+            for at in range(0, len(chunk), _BLOCK):
+                has_data = any(chunk[at : at + _BLOCK])
+                if has_data and run is None:
+                    run = at
+                elif not has_data and run is not None:
+                    yield api_pb2.ImportDiskInput(
+                        chunk=api_pb2.ImportDiskChunk(offset=offset + run, data=chunk[run:at])
+                    )
+                    run = None
+            if run is not None:
+                yield api_pb2.ImportDiskInput(
+                    chunk=api_pb2.ImportDiskChunk(offset=offset + run, data=chunk[run:])
+                )
+            offset += len(chunk)
+    yield api_pb2.ImportDiskInput(end=api_pb2.ImportDiskEnd(size_bytes=offset))
+
+
+def _placement(request: api_pb2.BuildTemplateRequest) -> api_pb2.BuildTemplateRequest:
+    """The build an import is placed by: `request`, its disk source naming
+    no disk."""
+    build = api_pb2.BuildTemplateRequest()
+    build.CopyFrom(request)
+    build.disk.CopyFrom(
+        api_pb2.DiskSource(
+            guest_os=request.disk.guest_os,
+            boot=request.disk.boot,
+            is_agent_installed=request.disk.is_agent_installed,
+        )
+    )
+    return build
+
+
+def import_disk(
+    transport: Transport,
+    path: str,
+    build: api_pb2.BuildTemplateRequest,
+    timeout: float,
+) -> ImportedDisk:
+    """Streams the raw or qcow2 file at `path` to the node `build` is placed
+    on, or names, for that build to read."""
+    response = transport.client_stream("ImportDisk", lambda: _disk_inputs(path, build), timeout)
+    return ImportedDisk(node_id=response.node_id, upload=response.upload)
+
+
+def _send_local_disks(
+    transport: Transport,
+    request: api_pb2.BuildTemplateRequest,
+    local: Optional[str],
+    local_data: Dict[int, str],
+    timeout: float,
+) -> None:
+    """Streams the builder's local disks to one node and names each by its
+    upload, the boot disk first."""
+    if local:
+        imported = import_disk(transport, local, _placement(request), timeout)
+        request.disk.upload = imported.upload
+        request.node_id = imported.node_id
+    for index, path in sorted(local_data.items()):
+        imported = import_disk(transport, path, _placement(request), timeout)
+        request.disk.data_disks[index].upload = imported.upload
+        request.node_id = imported.node_id
 
 
 def build_template(
@@ -123,6 +210,7 @@ def build_template(
         lessee=lessee,
         node_labels=node_labels,
     )
+    _send_local_disks(transport, request, template._local, template._local_data, timeout)
     for raw in transport.server_stream("BuildTemplate", request, timeout):
         event = _to_event(raw)
         if event is None:
@@ -196,6 +284,10 @@ class TemplateBuilder:
         self._source: Optional[Tuple[str, Any]] = None
         self._node = ""
         self._steps: List[str] = []
+        # Disks on this machine streamed to the build's node as it starts:
+        # the boot disk's path, and each data disk's by its position.
+        self._local: Optional[str] = None
+        self._local_data: Dict[int, str] = {}
 
     def from_image(
         self,
@@ -226,37 +318,89 @@ class TemplateBuilder:
 
     def from_disk(
         self,
-        source: str,
+        source: str = "",
         *,
         guest_os: str,
         node: str = "",
         sha256: str = "",
         boot: str = "",
         agent_installed: bool = False,
+        image: str = "",
+        upload: str = "",
+        local: str = "",
+        registry_secrets: Optional[List[str]] = None,
+        data_disks: Optional[List[DataDisk]] = None,
     ) -> "TemplateBuilder":
         """Keeps an installed operating system's disk, raw or qcow2, as a
         `disk` template.
 
-        `source` is an `https://` URL the node downloads the disk from, or the
-        disk's file name in the imports directory under `node`'s data
-        directory, which then requires `node`. `sha256` is the disk's digest
-        as hex, which the disk is checked against. `guest_os` is `"linux"` or
-        `"windows"`.
+        The disk is one of: `source`, an `https://` URL the node downloads
+        the disk from or the disk's file name in the imports directory under
+        `node`'s data directory, which then requires `node`; `image`, an OCI
+        image holding the disk as the one file under `/disk`, as a KubeVirt
+        containerDisk does, pulled with `registry_secrets`; `upload`, a disk
+        streamed to `node` with `templates.import_disk`; or `local`, a raw or
+        qcow2 file on this machine with no backing file, which the build
+        streams to the node it is placed on before it starts. `sha256` is
+        the digest, as hex, a file or download is checked against.
+        `guest_os` is `"linux"` or `"windows"`.
 
         `boot` is how the template boots, the same under every hypervisor:
         `"kernel"`, the default for Linux, boots the node's kernel (the build's
-        `kernel`) on the disk's root partition with the image's own init;
-        `"firmware"` boots UEFI firmware, which starts the disk's own
-        bootloader and kernel, needs Cloud Hypervisor, and is the only boot
-        method for Windows.
+        `kernel`) on the disk's ext4, XFS or Btrfs root partition with the
+        image's own init; `"firmware"` boots UEFI firmware, which starts the
+        disk's own bootloader and kernel, needs Cloud Hypervisor, and is the
+        only boot method for Windows.
 
         `agent_installed` states that the disk already runs the agent as a
-        service, so the node changes nothing on it. Otherwise the node
-        installs its agent: into a Linux disk's root filesystem, or into a
-        Windows disk as the `burrow-guest` service. The template takes no
-        steps.
+        service, so the node changes nothing on it. Otherwise a Linux disk
+        gets the node's agent: delivered at each boot on the `"kernel"` boot
+        method, or installed into an ext4 root on `"firmware"`. A Windows
+        disk gets it installed as the `burrow-guest` service.
+
+        `data_disks` are disks beside the boot disk, at most 8, in the order
+        every sandbox's guest finds them; see `DataDisk`. A `file` or
+        `upload` among them is on the build's node too. The template takes
+        no steps.
         """
-        url, file = _split_location(source, node, "a disk")
+        if sum(1 for value in (source, image, upload, local) if value) != 1:
+            raise _invalid("a disk source names one of source, image, upload and local")
+        if upload and not node:
+            raise _invalid("an upload is on the node it was imported to: give node")
+        if local and node:
+            raise _invalid(
+                "a local disk is streamed to the node the build is placed on; it takes no node"
+            )
+        url, file = ("", "")
+        if source:
+            url, file = _split_location(source, node, "a disk")
+        disks = list(data_disks or [])
+        local_data: Dict[int, str] = {}
+        wire = []
+        for index, disk in enumerate(disks):
+            given = (disk.file, disk.url, disk.image, disk.upload, disk.local, disk.size_mib)
+            if sum(1 for value in given if value) != 1:
+                raise _invalid(
+                    f"data disk {index + 1} names one of file, url, image, upload, local "
+                    "and size_mib"
+                )
+            if disk.url and not disk.url.startswith("https://"):
+                raise _invalid(f"data disk {index + 1}'s url must use https")
+            if disk.local:
+                local_data[index] = disk.local
+            wire.append(
+                api_pb2.DataDiskSource(
+                    serial=disk.serial,
+                    file=disk.file,
+                    url=disk.url,
+                    sha256=disk.sha256,
+                    image=disk.image,
+                    upload=disk.upload,
+                    size_mib=disk.size_mib,
+                )
+            )
+        if any(disk.file or disk.upload for disk in disks) and not node:
+            raise _invalid("a data disk file or upload is on the build's node: give node")
         self._set_source(
             "disk",
             api_pb2.DiskSource(
@@ -266,9 +410,15 @@ class TemplateBuilder:
                 guest_os=guest_os,
                 boot=boot,
                 is_agent_installed=agent_installed,
+                image=image,
+                upload=upload,
+                registry_secrets=registry_secrets or [],
+                data_disks=wire,
             ),
             node,
         )
+        self._local = local or None
+        self._local_data = local_data
         return self
 
     def from_template(self, name: str) -> "TemplateBuilder":
@@ -347,6 +497,8 @@ class TemplateBuilder:
         # One source per build: each `from_*` replaces the one before.
         self._source = (field, message)
         self._node = node
+        self._local = None
+        self._local_data = {}
 
     def _to_request(
         self,

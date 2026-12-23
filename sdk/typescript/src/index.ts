@@ -20,8 +20,12 @@ export {
   type BuildOptions,
   type BuildResult,
   type BuildStep,
+  type DataDisk,
   type DiskSourceOptions,
   type ImageSourceOptions,
+  type ImportDiskOptions,
+  type ImportedDisk,
+  type TemplateDataDisk,
   type TemplateInfo,
   type WindowsSourceOptions,
 } from "./template.js";

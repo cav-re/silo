@@ -37,6 +37,10 @@ test("a disk file names its node and a disk URL none", () => {
     guestOs: "windows",
     boot: "",
     isAgentInstalled: false,
+    image: "",
+    upload: "",
+    registrySecrets: [],
+    dataDisks: [],
   });
   assert.deepEqual([request.nodeId, request.isTpm], ["node_a", true]);
   const url = new TemplateBuilder()
@@ -200,4 +204,121 @@ test("a registry secret is stored as a registry credential", async () => {
   assert.equal(request.isRegistryCredential, true);
   assert.equal(request.lessee, "acme");
   assert.deepEqual(JSON.parse(request.value), { registry: "ghcr.io", username: "bot", password: "tok" });
+});
+
+test("a disk is an image or an upload, with data disks in order", () => {
+  const request = new TemplateBuilder()
+    .fromDisk("", {
+      image: "quay.io/containerdisks/fedora:41",
+      registrySecrets: ["quay"],
+      guestOs: "linux",
+      dataDisks: [
+        { serial: "db", sizeMib: 20480 },
+        { image: "quay.io/acme/tools:1" },
+        { url: "https://example.com/seed.qcow2", sha256: "ab".repeat(32) },
+      ],
+    })
+    .toRequest("t", {});
+  assert.deepEqual([request.disk.image, request.disk.registrySecrets, request.nodeId], [
+    "quay.io/containerdisks/fedora:41",
+    ["quay"],
+    "",
+  ]);
+  assert.deepEqual(
+    request.disk.dataDisks.map((d) => [d.serial, d.sizeMib, d.image, d.url, d.sha256]),
+    [
+      ["db", 20480, "", "", ""],
+      ["", 0, "quay.io/acme/tools:1", "", ""],
+      ["", 0, "", "https://example.com/seed.qcow2", "ab".repeat(32)],
+    ],
+  );
+  const upload = new TemplateBuilder()
+    .fromDisk("", {
+      upload: "7d3c5a4e-0000-4000-8000-000000000000",
+      node: "node_a",
+      guestOs: "windows",
+      dataDisks: [{ file: "data.raw" }],
+    })
+    .toRequest("t", {});
+  assert.deepEqual([upload.disk.upload, upload.nodeId, upload.disk.dataDisks[0].file], [
+    "7d3c5a4e-0000-4000-8000-000000000000",
+    "node_a",
+    "data.raw",
+  ]);
+});
+
+test("a disk names one disk and each data disk one", () => {
+  for (const [source, options] of [
+    ["", {}],
+    ["https://example.com/a.raw", { image: "quay.io/a:1" }],
+    ["", { upload: "u" }],
+    ["", { local: "/tmp/a.raw", node: "node_a" }],
+    ["", { image: "quay.io/a:1", dataDisks: [{ file: "a.raw", sizeMib: 1 }] }],
+    ["", { image: "quay.io/a:1", dataDisks: [{ file: "a.raw" }] }],
+    ["", { image: "quay.io/a:1", dataDisks: [{ url: "http://example.com/a.raw" }] }],
+  ]) {
+    assert.throws(
+      () => new TemplateBuilder().fromDisk(source, { guestOs: "linux", ...options }),
+      (err) => err.code === "invalid_argument",
+      JSON.stringify(options),
+    );
+  }
+});
+
+test("local disks are streamed to one node before the build", async () => {
+  const { mkdtemp, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { Templates } = await import("../dist/client.js");
+  const dir = await mkdtemp(join(tmpdir(), "burrow-disk-"));
+  const boot = Buffer.alloc(3 << 20);
+  boot[510] = 0x55;
+  boot[511] = 0xaa;
+  boot[(2 << 20) + 5] = 7;
+  const data = Buffer.concat([Buffer.alloc(4096, 9), Buffer.alloc(4096)]);
+  await writeFile(join(dir, "boot.raw"), boot);
+  await writeFile(join(dir, "data.raw"), data);
+  const imports = [];
+  const builds = [];
+  const templates = new Templates({
+    async clientStream(method, requests) {
+      assert.equal(method, "ImportDisk");
+      const inputs = [];
+      for await (const input of requests) inputs.push(input);
+      const disk = Buffer.alloc(inputs.at(-1).end.sizeBytes);
+      for (const input of inputs.slice(1, -1)) Buffer.from(input.chunk.data).copy(disk, input.chunk.offset);
+      imports.push([inputs[0].start, disk, inputs.length - 2]);
+      return { nodeId: "node_b", upload: `upload-${imports.length}` };
+    },
+    async *serverStream(method, request) {
+      builds.push(request);
+      yield { done: { template: "t", sizeBytes: 1, digest } };
+    },
+  });
+  const builder = new TemplateBuilder().fromDisk("", {
+    local: join(dir, "boot.raw"),
+    guestOs: "linux",
+    dataDisks: [{ serial: "db", sizeMib: 8 }, { local: join(dir, "data.raw") }],
+  });
+  await templates.build(builder, "t", { lessee: "acme" });
+  const [[first, sentBoot, bootChunks], [second, sentData]] = imports;
+  assert.deepEqual([sentBoot, sentData], [boot, data]);
+  assert.equal(bootChunks, 2, "only the blocks holding data are sent");
+  assert.equal(first.build.lessee, "acme");
+  assert.deepEqual(first.build.disk, { guestOs: "linux", boot: "", isAgentInstalled: false });
+  assert.equal(second.build.nodeId, "node_b");
+  const [request] = builds;
+  assert.deepEqual([request.disk.upload, request.nodeId], ["upload-1", "node_b"]);
+  assert.deepEqual(
+    request.disk.dataDisks.map((d) => [d.serial, d.sizeMib, d.upload]),
+    [
+      ["db", 8, ""],
+      ["", 0, "upload-2"],
+    ],
+  );
+});
+
+test("a listing names a template's data disks", () => {
+  const info = toTemplateInfo({ name: "vm", dataDisks: [{ serial: "db", sizeBytes: "1073741824" }] });
+  assert.deepEqual(info.dataDisks, [{ serial: "db", sizeBytes: 1 << 30 }]);
 });

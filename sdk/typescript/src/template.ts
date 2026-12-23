@@ -136,6 +136,8 @@ export interface TemplateInfo {
   digest: string;
   /** `building`, `ready` or `failed`. */
   status: string;
+  /** A disk template's data disks, in the order its guests find them. */
+  dataDisks: TemplateDataDisk[];
 }
 
 /** Prints build logs the way a build tool would. */
@@ -171,14 +173,99 @@ export interface ImageSourceOptions {
 export interface DiskSourceOptions {
   /** The OS on the disk. Required. */
   guestOs: "linux" | "windows";
-  /** The node holding a disk file in its imports directory. Required with a file, refused with a URL. */
+  /**
+   * The node holding a disk file in its imports directory, or the disk an
+   * `upload` names. Required with either, refused with a URL, an image or a
+   * local disk.
+   */
   node?: string;
-  /** The disk's SHA-256, as hex, which the disk is checked against. */
+  /** The disk's SHA-256, as hex, which a file or download is checked against. */
   sha256?: string;
   /** How the template boots: `"kernel"`, the default for Linux, or `"firmware"`. */
   boot?: "kernel" | "firmware";
   /** The disk already runs the agent as a service, so the node changes nothing on it. */
   agentInstalled?: boolean;
+  /**
+   * An OCI image holding the disk as the one file under `/disk`, as a
+   * KubeVirt containerDisk does, in place of `source`.
+   */
+  image?: string;
+  /**
+   * A disk streamed to `node` with {@link Templates.importDisk}, by the name
+   * it returned, in place of `source`.
+   */
+  upload?: string;
+  /**
+   * A raw or qcow2 file on this machine with no backing file, in place of
+   * `source`, which the build streams to the node it is placed on before it
+   * starts.
+   */
+  local?: string;
+  /** Secrets holding registry credentials for `image` and data disk images. */
+  registrySecrets?: string[];
+  /**
+   * Disks beside the boot disk, at most 8, in the order every sandbox's
+   * guest finds them.
+   */
+  dataDisks?: DataDisk[];
+}
+
+/**
+ * A data disk of a disk template. Each sandbox of the template gets its own
+ * copy of it, after its boot disk and before any volume, kept with the
+ * sandbox through suspends, snapshots, forks and moves. Name one of `file`,
+ * `url`, `image`, `upload`, `local` and `sizeMib`.
+ */
+export interface DataDisk {
+  /**
+   * What the guest finds the disk by: lowercase letters, digits and `_`, at
+   * most 20 characters. Omitted is `data<N>`, N its position from 1.
+   */
+  serial?: string;
+  /** A file name in the imports directory of the build's node. */
+  file?: string;
+  /** An `https://` URL the node downloads the disk from. */
+  url?: string;
+  /** The SHA-256 of `file` or `url`, as hex. */
+  sha256?: string;
+  /** An OCI image holding the disk under `/disk`. */
+  image?: string;
+  /** A disk streamed to the build's node with {@link Templates.importDisk}. */
+  upload?: string;
+  /** A raw or qcow2 file on this machine, streamed to the build's node. */
+  local?: string;
+  /** An empty disk of this size in MiB. */
+  sizeMib?: number;
+}
+
+/** A data disk of a template, as each sandbox's copy starts. */
+export interface TemplateDataDisk {
+  serial: string;
+  sizeBytes: number;
+}
+
+/** Options of {@link Templates.importDisk}. */
+export interface ImportDiskOptions extends CallOptions {
+  /** The OS on the disk, which places the import as its build would be. */
+  guestOs: "linux" | "windows";
+  /** How the build reading it boots the template. */
+  boot?: "kernel" | "firmware";
+  /** The hypervisor the build reading it runs under. */
+  hypervisor?: string;
+  /** The node to send it to; omitted places it. */
+  node?: string;
+  /** The lessee whose node it goes to. */
+  lessee?: string;
+  /** Labels the node it goes to carries. */
+  nodeLabels?: Record<string, string>;
+}
+
+/** A disk streamed to a node with {@link Templates.importDisk}. */
+export interface ImportedDisk {
+  /** The node holding it, which a build naming it runs on. */
+  nodeId: string;
+  /** The name a build gives as `upload`. */
+  upload: string;
 }
 
 /** Options of {@link TemplateBuilder.fromWindows}. */
@@ -211,6 +298,10 @@ type Source =
         guestOs: string;
         boot: string;
         isAgentInstalled: boolean;
+        image: string;
+        upload: string;
+        registrySecrets: string[];
+        dataDisks: WireDataDisk[];
       };
     }
   | { template: { name: string } }
@@ -246,6 +337,16 @@ function splitLocation(location: string, node: string, what: string): { url: str
   return { url: "", file: location };
 }
 
+interface WireDataDisk {
+  serial: string;
+  file: string;
+  url: string;
+  sha256: string;
+  image: string;
+  upload: string;
+  sizeMib: number;
+}
+
 function invalid(message: string): BurrowError {
   return new BurrowError(message, "invalid_argument");
 }
@@ -273,6 +374,8 @@ export class TemplateBuilder {
   private source: Source | undefined;
   private node = "";
   private readonly steps: BuildStep[] = [];
+  /** @internal Disks on this machine the build streams to its node first: the boot disk's path, and each data disk's by position. */
+  local: { boot?: string; data: Map<number, string> } = { data: new Map() };
 
   /**
    * Builds from OCI images, as an `image` template. One reference, such as
@@ -296,21 +399,53 @@ export class TemplateBuilder {
    *
    * `source` is an `https://` URL the node downloads the disk from, or the
    * disk's file name in the imports directory under `node`'s data directory,
-   * which then requires `node`. `boot` is how the template boots, the same
-   * under every hypervisor: `"kernel"`, the default for Linux, boots the
-   * node's kernel (the build's `kernel`) on the disk's root partition with
-   * the image's own init; `"firmware"` boots UEFI firmware, which starts the
-   * disk's own bootloader and kernel, needs Cloud Hypervisor, and is the only
-   * boot method for Windows.
+   * which then requires `node`. In its place, with `source` empty, the disk
+   * is `image`, `upload` or `local`. `boot` is how the template boots, the
+   * same under every hypervisor: `"kernel"`, the default for Linux, boots the
+   * node's kernel (the build's `kernel`) on the disk's ext4, XFS or Btrfs
+   * root partition with the image's own init; `"firmware"` boots UEFI
+   * firmware, which starts the disk's own bootloader and kernel, needs Cloud
+   * Hypervisor, and is the only boot method for Windows.
    *
-   * Unless `agentInstalled` states that the disk already runs the agent, the
-   * node installs its agent: into a Linux disk's root filesystem, or into a
-   * Windows disk as the `burrow-guest` service. The template takes no steps.
+   * Unless `agentInstalled` states that the disk already runs the agent, a
+   * Linux disk gets the node's agent: delivered at each boot on the
+   * `"kernel"` boot method, or installed into an ext4 root on `"firmware"`.
+   * A Windows disk gets it installed as the `burrow-guest` service.
+   * `dataDisks` are disks beside the boot disk. The template takes no steps.
    */
   fromDisk(source: string, options: DiskSourceOptions): this {
     const node = options.node ?? "";
-    const { url, file } = splitLocation(source, node, "a disk");
-    return this.setSource(
+    const named = [source, options.image, options.upload, options.local].filter(Boolean).length;
+    if (named !== 1) throw invalid("a disk source names one of source, image, upload and local");
+    if (options.upload && !node) throw invalid("an upload is on the node it was imported to: give node");
+    if (options.local && node) {
+      throw invalid("a local disk is streamed to the node the build is placed on; it takes no node");
+    }
+    const { url, file } = source ? splitLocation(source, node, "a disk") : { url: "", file: "" };
+    const data = new Map<number, string>();
+    const dataDisks = (options.dataDisks ?? []).map((disk, index): WireDataDisk => {
+      const given = [disk.file, disk.url, disk.image, disk.upload, disk.local, disk.sizeMib];
+      if (given.filter(Boolean).length !== 1) {
+        throw invalid(`data disk ${index + 1} names one of file, url, image, upload, local and sizeMib`);
+      }
+      if (disk.url && !disk.url.startsWith("https://")) {
+        throw invalid(`data disk ${index + 1}'s url must use https`);
+      }
+      if (disk.local) data.set(index, disk.local);
+      return {
+        serial: disk.serial ?? "",
+        file: disk.file ?? "",
+        url: disk.url ?? "",
+        sha256: disk.sha256 ?? "",
+        image: disk.image ?? "",
+        upload: disk.upload ?? "",
+        sizeMib: disk.sizeMib ?? 0,
+      };
+    });
+    if ((options.dataDisks ?? []).some((disk) => disk.file || disk.upload) && !node) {
+      throw invalid("a data disk file or upload is on the build's node: give node");
+    }
+    this.setSource(
       {
         disk: {
           file,
@@ -319,10 +454,16 @@ export class TemplateBuilder {
           guestOs: options.guestOs,
           boot: options.boot ?? "",
           isAgentInstalled: options.agentInstalled ?? false,
+          image: options.image ?? "",
+          upload: options.upload ?? "",
+          registrySecrets: options.registrySecrets ?? [],
+          dataDisks,
         },
       },
       node,
     );
+    this.local = { boot: options.local, data };
+    return this;
   }
 
   /**
@@ -379,6 +520,7 @@ export class TemplateBuilder {
   private setSource(source: Source, node = ""): this {
     this.source = source;
     this.node = node;
+    this.local = { data: new Map() };
     return this;
   }
 
@@ -500,6 +642,63 @@ export function toTemplateInfo(raw: any): TemplateInfo {
     tag: raw.tag ?? "",
     digest: raw.digest ?? "",
     status: raw.status ?? "",
+    dataDisks: (raw.dataDisks ?? []).map((disk: any) => ({
+      serial: disk.serial ?? "",
+      sizeBytes: Number(disk.sizeBytes ?? 0),
+    })),
+  };
+}
+
+/** The span of a disk read at once, and the granularity at which zeros are left unsent. */
+const CHUNK = 1 << 20;
+const BLOCK = 64 << 10;
+
+/**
+ * @internal The ImportDisk inputs streaming the file at `path`: its start,
+ * the blocks of it holding anything but zeros, and its size.
+ */
+export async function* diskInputs(path: string, build: any): AsyncGenerator<any> {
+  const { open } = await import("node:fs/promises");
+  const file = await open(path, "r");
+  try {
+    const { size } = await file.stat();
+    yield { start: { build, sizeBytes: size } };
+    let offset = 0;
+    for (;;) {
+      const chunk = Buffer.alloc(CHUNK);
+      const { bytesRead } = await file.read(chunk, 0, CHUNK, offset);
+      if (bytesRead === 0) break;
+      let run: number | undefined;
+      for (let at = 0; at < bytesRead; at += BLOCK) {
+        const block = chunk.subarray(at, Math.min(at + BLOCK, bytesRead));
+        const hasData = block.some((byte) => byte !== 0);
+        if (hasData && run === undefined) run = at;
+        if (!hasData && run !== undefined) {
+          yield { chunk: { offset: offset + run, data: chunk.subarray(run, at) } };
+          run = undefined;
+        }
+      }
+      if (run !== undefined) {
+        yield { chunk: { offset: offset + run, data: chunk.subarray(run, bytesRead) } };
+      }
+      offset += bytesRead;
+      if (bytesRead < CHUNK) break;
+    }
+    yield { end: { sizeBytes: offset } };
+  } finally {
+    await file.close();
+  }
+}
+
+/** @internal The build an import is placed by: `request`, its disk source naming no disk. */
+export function placement(request: any): any {
+  return {
+    ...request,
+    disk: {
+      guestOs: request.disk.guestOs,
+      boot: request.disk.boot,
+      isAgentInstalled: request.disk.isAgentInstalled,
+    },
   };
 }
 

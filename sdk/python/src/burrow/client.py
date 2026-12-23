@@ -15,7 +15,13 @@ from .errors import BurrowError
 from .ip import Ips
 from .sandbox import Sandbox, _state_of, _to_kit_spec, _to_sandbox_info
 from .snapshot import Snapshot
-from .template import BuildLogEvent, TemplateBuilder, build_template, to_template_info
+from .template import (
+    BuildLogEvent,
+    TemplateBuilder,
+    build_template,
+    import_disk,
+    to_template_info,
+)
 from .types import (
     ClusterNode,
     ClusterStatus,
@@ -28,6 +34,7 @@ from .types import (
     BuiltTemplate,
     DiskCapacity,
     DrainResult,
+    ImportedDisk,
     Health,
     Lease,
     LeaseEvent,
@@ -425,6 +432,37 @@ class Templates:
             on_build_logs=on_build_logs,
             timeout=timeout,
         )
+
+    def import_disk(
+        self,
+        path: str,
+        *,
+        guest_os: str,
+        boot: str = "",
+        hypervisor: str = "",
+        node: str = "",
+        lessee: str = "",
+        node_labels: Optional[Dict[str, str]] = None,
+        timeout: float = 30 * 60.0,
+    ) -> ImportedDisk:
+        """Streams the raw or qcow2 file at `path`, with no backing file, to
+        a node for a disk build to read, and returns that node and the name
+        a build gives as `from_disk(upload=..., node=...)` or a data disk's
+        `upload`. Only the parts of the file holding data are sent.
+
+        The node is `node`, or one placed as a build of a disk of `guest_os`
+        booted by `boot` would be, under `hypervisor`, for `lessee` and on a
+        node carrying `node_labels`. The build reading the disk removes it;
+        one no build reads is removed by the node in time. A build with a
+        `local` disk streams it itself."""
+        build = api_pb2.BuildTemplateRequest(
+            disk=api_pb2.DiskSource(guest_os=guest_os, boot=boot),
+            hypervisor=hypervisor,
+            node_id=node,
+            lessee=lessee,
+            node_labels=node_labels or {},
+        )
+        return import_disk(self._transport, path, build, timeout)
 
     def list(self) -> List[TemplateInfo]:
         res = self._transport.unary("ListTemplates", api_pb2.ListTemplatesRequest())

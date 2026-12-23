@@ -955,6 +955,50 @@ class TemplateInfo:
     digest: str = ""
     # "building", "ready" or "failed".
     status: str = ""
+    # A disk template's data disks, in the order its guests find them.
+    data_disks: List["TemplateDataDisk"] = field(default_factory=list)
+
+
+@dataclass
+class DataDisk:
+    """A data disk of a disk template, given to `from_disk(data_disks=...)`.
+
+    Each sandbox of the template gets its own copy of it, after its boot disk
+    and before any volume, kept with the sandbox through suspends, snapshots,
+    forks and moves. Name one of `file`, a file name in the imports directory
+    of the build's node; `url`, an `https://` URL; `image`, an OCI image
+    holding the disk under `/disk`; `upload`, a disk streamed to the build's
+    node with `templates.import_disk`; `local`, a raw or qcow2 file on this
+    machine, streamed to the build's node when the build starts; or
+    `size_mib`, an empty disk of that size. `sha256` checks a `file` or
+    `url`. `serial` is what the guest finds the disk by: lowercase letters,
+    digits and `_`, at most 20 characters, `data<N>` when empty."""
+
+    serial: str = ""
+    file: str = ""
+    url: str = ""
+    image: str = ""
+    upload: str = ""
+    local: str = ""
+    size_mib: int = 0
+    sha256: str = ""
+
+
+@dataclass
+class TemplateDataDisk:
+    """A data disk of a disk template, as each sandbox's copy starts."""
+
+    serial: str
+    size_bytes: int
+
+
+@dataclass
+class ImportedDisk:
+    """A disk streamed to a node with `templates.import_disk`: a build on
+    `node_id` names it as `upload`."""
+
+    node_id: str
+    upload: str
 
 
 @dataclass

@@ -366,6 +366,40 @@ export class Transport {
     return { call, output };
   }
 
+  /**
+   * Client-streaming call fed from `requests` as the server takes them, whose
+   * single response is awaited.
+   */
+  clientStream<Req, Res>(
+    method: string,
+    requests: AsyncIterable<Req>,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<Res> {
+    return new Promise((resolvePromise, reject) => {
+      let release = () => {};
+      const call = this.client[method]!(
+        this.metadata(),
+        this.deadline(timeoutMs),
+        (err: grpc.ServiceError | null, res: Res) => {
+          release();
+          if (err) reject(BurrowError.fromGrpc(err));
+          else resolvePromise(res);
+        },
+      );
+      release = bindSignal(call, signal);
+      (async () => {
+        for await (const request of requests) {
+          if (!call.write(request)) await new Promise((drained) => call.once("drain", drained));
+        }
+        call.end();
+      })().catch((err) => {
+        call.cancel();
+        reject(err);
+      });
+    });
+  }
+
   /** Bidi call whose single response is awaited (upload). */
   pipeUnary<Req, Res>(
     method: string,

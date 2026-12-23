@@ -224,3 +224,132 @@ def test_a_registry_secret_is_stored_as_a_registry_credential():
     assert method == "SetSecret"
     assert request.is_registry_credential and request.lessee == "acme"
     assert json.loads(request.value) == {"registry": "ghcr.io", "username": "bot", "password": "tok"}
+
+
+def test_a_disk_is_an_image_or_an_upload_with_data_disks_in_order():
+    from burrow import DataDisk
+
+    request = built(
+        TemplateBuilder().from_disk(
+            image="quay.io/containerdisks/fedora:41",
+            registry_secrets=["quay"],
+            guest_os="linux",
+            data_disks=[
+                DataDisk(serial="db", size_mib=20480),
+                DataDisk(image="quay.io/acme/tools:1"),
+                DataDisk(url="https://example.com/seed.qcow2", sha256="ab" * 32),
+            ],
+        )
+    )
+    assert (request.disk.image, list(request.disk.registry_secrets)) == (
+        "quay.io/containerdisks/fedora:41",
+        ["quay"],
+    )
+    assert request.node_id == ""
+    assert [
+        (disk.serial, disk.size_mib, disk.image, disk.url, disk.sha256)
+        for disk in request.disk.data_disks
+    ] == [
+        ("db", 20480, "", "", ""),
+        ("", 0, "quay.io/acme/tools:1", "", ""),
+        ("", 0, "", "https://example.com/seed.qcow2", "ab" * 32),
+    ]
+    upload = built(
+        TemplateBuilder().from_disk(
+            upload="7d3c5a4e-0000-4000-8000-000000000000",
+            node="node_a",
+            guest_os="windows",
+            data_disks=[DataDisk(file="data.raw")],
+        )
+    )
+    assert (upload.disk.upload, upload.node_id) == ("7d3c5a4e-0000-4000-8000-000000000000", "node_a")
+    assert upload.disk.data_disks[0].file == "data.raw"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"source": "https://example.com/a.raw", "image": "quay.io/a:1"},
+        {"upload": "u"},
+        {"local": "/tmp/a.raw", "node": "node_a"},
+        {"image": "quay.io/a:1", "data_disks": "both"},
+        {"image": "quay.io/a:1", "data_disks": "file"},
+        {"image": "quay.io/a:1", "data_disks": "http"},
+    ],
+)
+def test_a_disk_names_one_disk_and_each_data_disk_one(kwargs):
+    from burrow import DataDisk
+
+    disks = {
+        "both": [DataDisk(file="a.raw", size_mib=1)],
+        "file": [DataDisk(file="a.raw")],
+        "http": [DataDisk(url="http://example.com/a.raw")],
+    }
+    if "data_disks" in kwargs:
+        kwargs = {**kwargs, "data_disks": disks[kwargs["data_disks"]]}
+    with pytest.raises(BurrowError) as err:
+        TemplateBuilder().from_disk(guest_os="linux", **kwargs)
+    assert err.value.code == "invalid_argument"
+
+
+class Importer(Recorder):
+    """Takes ImportDisk streams as a node would, then records the build."""
+
+    def __init__(self):
+        super().__init__()
+        self.imports = []
+
+    def client_stream(self, method, requests, timeout):
+        assert method == "ImportDisk"
+        inputs = list(requests() if callable(requests) else requests)
+        start = inputs[0].start
+        disk = bytearray(inputs[-1].end.size_bytes)
+        for item in inputs[1:-1]:
+            disk[item.chunk.offset : item.chunk.offset + len(item.chunk.data)] = item.chunk.data
+        self.imports.append((start, bytes(disk), len(inputs) - 2))
+        return api_pb2.ImportDiskResponse(node_id="node_b", upload=f"upload-{len(self.imports)}")
+
+
+def test_local_disks_are_streamed_to_one_node_before_the_build(tmp_path):
+    from burrow import DataDisk
+
+    boot = bytearray(3 << 20)
+    boot[510:512] = b"\x55\xaa"
+    boot[(2 << 20) + 5] = 7
+    data = bytes([9]) * 4096 + bytes(4096)
+    (tmp_path / "boot.raw").write_bytes(bytes(boot))
+    (tmp_path / "data.raw").write_bytes(data)
+    importer = Importer()
+    build_template(
+        importer,
+        TemplateBuilder().from_disk(
+            local=str(tmp_path / "boot.raw"),
+            guest_os="linux",
+            data_disks=[DataDisk(serial="db", size_mib=8), DataDisk(local=str(tmp_path / "data.raw"))],
+        ),
+        "t",
+        lessee="acme",
+    )
+    (first, sent_boot, boot_chunks), (second, sent_data, _) = importer.imports
+    assert (sent_boot, sent_data) == (bytes(boot), data)
+    assert boot_chunks == 2, "only the blocks holding data are sent"
+    assert first.build.lessee == "acme"
+    assert not first.build.disk.upload and not first.build.disk.data_disks
+    assert second.build.node_id == "node_b"
+    request = importer.requests[0]
+    assert (request.disk.upload, request.node_id) == ("upload-1", "node_b")
+    assert [(d.serial, d.size_mib, d.upload) for d in request.disk.data_disks] == [
+        ("db", 8, ""),
+        ("", 0, "upload-2"),
+    ]
+
+
+def test_a_listing_names_a_templates_data_disks():
+    info = to_template_info(
+        api_pb2.TemplateInfo(
+            name="vm",
+            data_disks=[api_pb2.DataDisk(serial="db", size_bytes=1 << 30)],
+        )
+    )
+    assert [(disk.serial, disk.size_bytes) for disk in info.data_disks] == [("db", 1 << 30)]

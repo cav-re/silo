@@ -5,8 +5,12 @@ import { Snapshot, type ListSnapshotsOptions } from "./snapshot.js";
 import {
   type BuildOptions,
   type BuildResult,
+  type ImportDiskOptions,
+  type ImportedDisk,
   type TemplateBuilder,
   type TemplateInfo,
+  diskInputs,
+  placement,
   toBuildEvent,
   toTemplateInfo,
 } from "./template.js";
@@ -295,6 +299,41 @@ export class Templates {
   /** @internal */
   constructor(private readonly transport: Transport) {}
 
+  /**
+   * Streams the raw or qcow2 file at `path`, with no backing file, to a node
+   * for a disk build to read, and returns that node and the name a build
+   * gives as `fromDisk("", { upload, node })` or a data disk's `upload`. Only
+   * the parts of the file holding data are sent. The node is `node`, or one
+   * placed as a build of a disk of `guestOs` booted by `boot` would be. The
+   * build reading the disk removes it. A build with a `local` disk streams
+   * it itself.
+   */
+  async importDisk(path: string, options: ImportDiskOptions): Promise<ImportedDisk> {
+    const build = {
+      disk: { guestOs: options.guestOs, boot: options.boot ?? "" },
+      hypervisor: options.hypervisor ?? "",
+      nodeId: options.node ?? "",
+      lessee: options.lessee ?? "",
+      nodeLabels: options.nodeLabels ?? {},
+    };
+    return this.import(path, build, options.timeoutMs, options.signal);
+  }
+
+  private async import(
+    path: string,
+    build: any,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<ImportedDisk> {
+    const res = await this.transport.clientStream<any, any>(
+      "ImportDisk",
+      diskInputs(path, build),
+      timeoutMs ?? 30 * 60_000,
+      signal,
+    );
+    return { nodeId: res.nodeId ?? "", upload: res.upload ?? "" };
+  }
+
   /** Builds a template and publishes it under `name`. */
   async build(
     template: TemplateBuilder,
@@ -302,9 +341,22 @@ export class Templates {
     options: BuildOptions = {},
   ): Promise<BuildResult> {
     let result: BuildResult | undefined;
+    const request: any = template.toRequest(name, options);
+    // Local disks go to one node first, the boot disk before the data disks.
+    const { boot, data } = template.local;
+    if (boot) {
+      const imported = await this.import(boot, placement(request), options.timeoutMs, options.signal);
+      request.disk.upload = imported.upload;
+      request.nodeId = imported.nodeId;
+    }
+    for (const [index, path] of [...data].sort(([a], [b]) => a - b)) {
+      const imported = await this.import(path, placement(request), options.timeoutMs, options.signal);
+      request.disk.dataDisks[index].upload = imported.upload;
+      request.nodeId = imported.nodeId;
+    }
     for await (const raw of this.transport.serverStream<any, any>(
       "BuildTemplate",
-      template.toRequest(name, options),
+      request,
       // Builds install packages; minutes, not seconds.
       options.timeoutMs ?? 30 * 60_000,
       options.signal,
