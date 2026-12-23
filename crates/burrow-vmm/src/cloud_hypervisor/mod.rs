@@ -233,6 +233,7 @@ impl ChVm {
         mount_scratch(&spec, &config)?;
         let (restore_dir, vm_config, last_host_port, grant) =
             unpack(&spec, config.jail.as_ref()).await?;
+        phases.mark("unpack");
         let read_only = jail::absolute_paths(&vm_config);
         if let Some(tpm) = &spec.devices.tpm {
             crate::swtpm::start(tpm, false).await?;
@@ -569,6 +570,7 @@ impl Driver for ChVm {
             .as_ref()
             .and_then(|_| self.process.cgroup())
             .and_then(|cgroup| cgroup.raise_memory(self.snapshot_mib));
+        let mut phases = crate::Phases::start();
         let written = async {
             let destination = self.vmm_workdir.join(&relative);
             self.api
@@ -577,6 +579,7 @@ impl Driver for ChVm {
                     &json!({ "destination_url": format!("file://{}", destination.display()) }),
                 )
                 .await?;
+            phases.mark("write");
             // What the VMM wrote is read beneath the directory it wrote it to.
             let dumped = workdir.dir(&relative)?;
             let packed = Packed {
@@ -608,6 +611,7 @@ impl Driver for ChVm {
                 }
                 None => tokio::fs::rename(ranges.path(), &memory).await?,
             }
+            phases.mark("seal");
             for name in [STATE_FILE, MEMORY_FILE] {
                 crate::snapfile::restrict(&self.workdir.join(name)).await?;
             }
@@ -616,6 +620,7 @@ impl Driver for ChVm {
         .await;
         let _ = workdir.remove_dir_all(&relative);
         drop(raised);
+        tracing::debug!(%phases, "snapshot written");
         written
     }
 
