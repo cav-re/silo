@@ -83,6 +83,7 @@ impl VmBootArgs {
                     gid: uid,
                 }),
                 is_memory_on_demand: false,
+                is_snapshot_resident_only: true,
             }),
             // Boots nothing these commands build: the vz backend refuses a
             // kernel boot by name.

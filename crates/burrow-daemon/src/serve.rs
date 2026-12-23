@@ -910,6 +910,7 @@ fn cloud_hypervisor_config(
         firmware: args.cloud_hypervisor_firmware.clone(),
         jail,
         is_memory_on_demand,
+        is_snapshot_resident_only: burrow_vmm::cloud_hypervisor::is_snapshot_resident_only(version),
     })
 }
 

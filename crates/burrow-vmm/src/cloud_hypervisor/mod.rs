@@ -71,6 +71,10 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 /// fills guest memory in runs and huge pages and lets a snapshot wait for it
 /// rather than refusing: the series' tenth commit.
 const ON_DEMAND_PATCHES: u32 = 10;
+/// The first build of the fork whose snapshot writes only the guest memory
+/// resident in the host, leaving the rest of the memory file as holes: the
+/// series' fifteenth commit.
+const RESIDENT_SNAPSHOT_PATCHES: u32 = 15;
 /// The host port Cloud Hypervisor gives the first host-initiated vsock
 /// connection, and the next one each after it. A fresh VMM starts here again.
 const FIRST_HOST_PORT: u32 = 1 << 30;
@@ -90,6 +94,10 @@ pub struct CloudHypervisorConfig {
     /// A restore fills guest memory on demand rather than copying it all in
     /// before the guest runs: [`is_on_demand_restore_supported`].
     pub is_memory_on_demand: bool,
+    /// A snapshot writes only the guest memory resident in the host
+    /// ([`is_snapshot_resident_only`]), so the VM's memory is kept out of
+    /// swap.
+    pub is_snapshot_resident_only: bool,
 }
 
 /// Whether the Cloud Hypervisor that reports `version` can restore guest
@@ -97,12 +105,23 @@ pub struct CloudHypervisorConfig {
 /// for a jailed VMM, which has no privilege to make a userfaultfd that serves
 /// KVM's faults itself, `/dev/userfaultfd` (Linux 6.1 and later) to bind in.
 pub fn is_on_demand_restore_supported(version: &str, is_jailed: bool) -> bool {
-    let patches = version
+    patches(version).is_some_and(|count| count >= ON_DEMAND_PATCHES)
+        && (!is_jailed || Path::new(jail::USERFAULTFD).exists())
+}
+
+/// Whether the Cloud Hypervisor that reports `version` writes only the guest
+/// memory resident in the host into a snapshot: Burrow's build from
+/// [`RESIDENT_SNAPSHOT_PATCHES`] on.
+pub fn is_snapshot_resident_only(version: &str) -> bool {
+    patches(version).is_some_and(|count| count >= RESIDENT_SNAPSHOT_PATCHES)
+}
+
+/// The number of commits in the fork's series that `version` names.
+fn patches(version: &str) -> Option<u32> {
+    version
         .rsplit_once("-burrow.")
         .and_then(|(_, series)| series.split_once('+'))
-        .and_then(|(count, _)| count.parse::<u32>().ok());
-    patches.is_some_and(|count| count >= ON_DEMAND_PATCHES)
-        && (!is_jailed || Path::new(jail::USERFAULTFD).exists())
+        .and_then(|(count, _)| count.parse::<u32>().ok())
 }
 
 /// What the API's `vm.restore` calls each way of restoring guest memory. Both
@@ -322,6 +341,12 @@ impl ChVm {
             &spec.limits,
             spec.is_limits_required,
         )?;
+        // Such a snapshot counts a page swapped out as absent.
+        if config.is_snapshot_resident_only
+            && let Some(cgroup) = &cgroup
+        {
+            cgroup.forbid_swap()?;
+        }
         let log = spec.workdir.join(VMM_LOG);
         phases.mark("prespawn");
         let spawned = crate::child::spawn_logged(
@@ -609,7 +634,10 @@ impl Driver for ChVm {
                     .await
                     .map_err(std::io::Error::other)??;
                 }
-                None => tokio::fs::rename(ranges.path(), &memory).await?,
+                None => {
+                    tokio::fs::rename(ranges.path(), &memory).await?;
+                    crate::memfile::punch_zero_pages_behind(memory).await;
+                }
             }
             phases.mark("seal");
             for name in [STATE_FILE, MEMORY_FILE] {
@@ -1150,6 +1178,18 @@ mod tests {
                 is_supported,
                 "{version}"
             );
+        }
+    }
+
+    #[test]
+    fn resident_snapshots_come_from_the_fifteenth_patch_on() {
+        for (version, is_resident) in [
+            ("v54.1-burrow.15+0123abcd", true),
+            ("v55.0-burrow.17+0123abcd", true),
+            ("v54.1-burrow.14+0123abcd", false),
+            ("v54.1", false),
+        ] {
+            assert_eq!(is_snapshot_resident_only(version), is_resident, "{version}");
         }
     }
 

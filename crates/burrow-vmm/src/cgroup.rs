@@ -320,12 +320,12 @@ impl Cgroup {
     }
 
     /// Keeps the VM's memory out of swap. Firecracker finds the pages a diff
-    /// snapshot holds with mincore, which counts a page swapped out as
-    /// absent, so a guest page written since the last snapshot and swapped
-    /// out before the next would be left out of its diff, and a restore
-    /// would read an older layer's contents for it. Reclaim under the ceiling
-    /// takes page cache instead; the guest's memory fits within it. A kernel
-    /// without swap has no such file.
+    /// snapshot holds with mincore, and Cav's Cloud Hypervisor the pages a
+    /// snapshot writes, which counts a page swapped out as absent: a guest
+    /// page swapped out would be left out of the snapshot, and a restore
+    /// would read an older layer's contents, or zeroes, for it. Reclaim
+    /// under the ceiling takes page cache instead; the guest's memory fits
+    /// within it. A kernel without swap has no such file.
     pub fn forbid_swap(&self) -> Result<()> {
         let path = self.path.join("memory.swap.max");
         if !path.exists() {

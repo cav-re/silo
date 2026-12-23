@@ -437,6 +437,7 @@ mod tests {
                 firmware: "/nonexistent/firmware.fd".into(),
                 jail: None,
                 is_memory_on_demand: false,
+                is_snapshot_resident_only: false,
             }),
         ]
     }
