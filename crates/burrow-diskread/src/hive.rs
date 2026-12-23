@@ -1,10 +1,12 @@
 //! A Windows registry hive, read and changed in place.
 //!
-//! Only string values that already exist are replaced; no key or value is
-//! added or removed. The layout is the one Windows writes (`regf` base
+//! Keys and values are added and values replaced; nothing is removed. New
+//! cells come from free ones, or from bins added after the last, within the
+//! hive file's length. The layout is the one Windows writes (`regf` base
 //! block, `hbin` bins of cells); see Maxim Suhanov's "Windows registry file
 //! format specification". Every offset the hive holds is checked against the
-//! bin it points into before it is followed, since the guest wrote them.
+//! bin it points into before it is followed, since the guest wrote them. A
+//! change that fails part way leaves the hive in memory unfit to save.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -21,11 +23,18 @@ const MAX_CELL_DATA: usize = 16344;
 /// The deepest a path is followed, and the most keys a list is read for.
 const MAX_LIST: usize = 1 << 16;
 
-const REG_SZ: u32 = 1;
-const REG_DWORD: u32 = 4;
+pub const REG_SZ: u32 = 1;
+pub const REG_EXPAND_SZ: u32 = 2;
+pub const REG_BINARY: u32 = 3;
+pub const REG_DWORD: u32 = 4;
 const KEY_COMP_NAME: u16 = 0x0020;
 const VALUE_COMP_NAME: u16 = 0x0001;
 const DATA_IN_OFFSET: u32 = 0x8000_0000;
+/// Where a key node keeps the longest subkey name, value name and value
+/// data under it.
+const NK_MAX_SUBKEY_NAME: usize = 52;
+const NK_MAX_VALUE_NAME: usize = 60;
+const NK_MAX_VALUE_DATA: usize = 64;
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
@@ -41,6 +50,32 @@ fn utf16(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
         .0
         .iter()
         .map(|pair| u16::from_le_bytes(*pair))
+}
+
+/// `text` as a `REG_SZ` or `REG_EXPAND_SZ` holds it: UTF-16, ended by a NUL.
+pub fn sz(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// A name as a key or value added here stores it: in ASCII, which Windows
+/// keeps a byte to a character.
+fn stored_name(name: &str) -> Result<&[u8], Error> {
+    match !name.is_empty() && name.len() <= 255 && name.is_ascii() {
+        true => Ok(name.as_bytes()),
+        false => Err(format!("{name:?} is not a name this stores")),
+    }
+}
+
+/// The hash an `lh` subkey list keeps of each name.
+fn name_hash(name: &str) -> u32 {
+    name.to_ascii_uppercase()
+        .bytes()
+        .fold(0, |hash: u32, byte| {
+            hash.wrapping_mul(37).wrapping_add(byte.into())
+        })
 }
 
 fn truncated(what: &str) -> Error {
@@ -369,54 +404,327 @@ impl Hive {
         }
     }
 
+    /// The type and data of the value `name` of `key`.
+    pub fn value_of(&self, key: Key, name: &str) -> Result<Option<(u32, Vec<u8>)>, Error> {
+        self.value(key, name)?
+            .map(|value| self.data(value))
+            .transpose()
+    }
+
+    /// The name of `key`.
+    fn key_name(&self, key: Key) -> Result<String, Error> {
+        let node = self.node(key)?;
+        let len = u16_at(node, 72).unwrap() as usize;
+        let name = node
+            .get(76..76 + len)
+            .ok_or_else(|| truncated("key name"))?;
+        Ok(match u16_at(node, 2).unwrap() & KEY_COMP_NAME {
+            0 => String::from_utf16_lossy(&utf16(name).collect::<Vec<_>>()),
+            _ => name.iter().map(|&b| char::from(b)).collect(),
+        })
+    }
+
     /// Replaces the string value `name` of `key`, which must exist as one.
-    /// The data goes in its own cell when it still fits, and otherwise in a
-    /// free cell, the old one freed.
     pub fn set_string(&mut self, key: Key, name: &str, text: &str) -> Result<(), Error> {
         let value = self
             .value(key, name)?
             .ok_or_else(|| format!("the hive has no value {name:?} to replace"))?;
-        let (kind, _) = self.data(value)?;
-        if kind != REG_SZ {
+        if self.data(value)?.0 != REG_SZ {
             return Err(format!("the hive's value {name:?} is not a string"));
         }
-        let data: Vec<u8> = text
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
+        self.set_value(key, name, REG_SZ, &sz(text))
+    }
+
+    /// Sets the value `name` of `key` to `data` of type `kind`, adding the
+    /// value when it is missing. Data that still fits its cell is written
+    /// there, and otherwise in a free cell, the old one freed; up to four
+    /// bytes are held in the value itself, as Windows holds them.
+    pub fn set_value(&mut self, key: Key, name: &str, kind: u32, data: &[u8]) -> Result<(), Error> {
         if data.len() > MAX_CELL_DATA {
             return Err(format!("{name:?} is too long to store"));
         }
+        let value = match self.value(key, name)? {
+            Some(value) => value,
+            None => self.add_value(key, name)?,
+        };
         let (vk_at, _) = self.cell_at(value.0)?;
-        let size = u32_at(&self.bytes, vk_at + 4 + 4).unwrap();
-        let old = (size & DATA_IN_OFFSET == 0).then(|| u32_at(&self.bytes, vk_at + 4 + 8).unwrap());
-        let fits = match old {
-            Some(old) => self.cell(old)?.len() >= data.len(),
-            None => false,
+        let size = u32_at(&self.bytes, vk_at + 8).unwrap();
+        let old = match size & DATA_IN_OFFSET {
+            0 if size as usize > MAX_CELL_DATA => {
+                return Err(format!(
+                    "{name:?} is held in a big-data record, not written here"
+                ));
+            }
+            0 => Some(u32_at(&self.bytes, vk_at + 12).unwrap()),
+            _ => None,
         };
-        let target = match (old, fits) {
-            (Some(old), true) => old,
-            _ => self.allocate(data.len())?,
+        let (size, field, kept) = match data.len() <= 4 {
+            true => {
+                let mut inline = [0; 4];
+                inline[..data.len()].copy_from_slice(data);
+                (
+                    data.len() as u32 | DATA_IN_OFFSET,
+                    u32::from_le_bytes(inline),
+                    None,
+                )
+            }
+            false => {
+                let fits = match old {
+                    Some(old) => self.cell(old)?.len() >= data.len(),
+                    None => false,
+                };
+                let target = match (old, fits) {
+                    (Some(old), true) => old,
+                    _ => self.allocate(data.len())?,
+                };
+                let (at, _) = self.cell_at(target)?;
+                self.write(at + 4, data);
+                (data.len() as u32, target, Some(target))
+            }
         };
-        let (at, _) = self.cell_at(target)?;
-        self.write(at + 4, &data);
-        self.write(vk_at + 4 + 4, &(data.len() as u32).to_le_bytes());
-        self.write(vk_at + 4 + 8, &target.to_le_bytes());
-        if let Some(old) = old.filter(|&old| old != target) {
-            let (at, size) = self.cell_at(old)?;
+        self.write(vk_at + 8, &size.to_le_bytes());
+        self.write(vk_at + 12, &field.to_le_bytes());
+        self.write(vk_at + 16, &kind.to_le_bytes());
+        if let Some(old) = old.filter(|&old| Some(old) != kept) {
+            self.free(old)?;
+        }
+        self.raise(key, NK_MAX_VALUE_NAME, 2 * name.len() as u32)?;
+        self.raise(key, NK_MAX_VALUE_DATA, data.len() as u32)
+    }
+
+    /// Adds a value `name` to `key`, holding no data.
+    fn add_value(&mut self, key: Key, name: &str) -> Result<Value, Error> {
+        let name = stored_name(name)?;
+        let node = self.node(key)?;
+        let count = u32_at(node, 36).unwrap() as usize;
+        let old_list = (count > 0).then(|| u32_at(node, 40).unwrap());
+        let mut offsets = match old_list {
+            Some(list) => self
+                .cell(list)?
+                .get(..count * 4)
+                .ok_or_else(|| truncated("value list"))?
+                .to_vec(),
+            None => Vec::new(),
+        };
+        let mut vk = vec![0; 20];
+        vk[..2].copy_from_slice(b"vk");
+        vk[2..4].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        vk[4..8].copy_from_slice(&DATA_IN_OFFSET.to_le_bytes());
+        vk[16..18].copy_from_slice(&VALUE_COMP_NAME.to_le_bytes());
+        vk.extend_from_slice(name);
+        let value = self.put(&vk)?;
+        offsets.extend_from_slice(&value.to_le_bytes());
+        let list = self.put(&offsets)?;
+        let (at, _) = self.cell_at(key.0)?;
+        self.write(at + 4 + 36, &(count as u32 + 1).to_le_bytes());
+        self.write(at + 4 + 40, &list.to_le_bytes());
+        if let Some(old) = old_list {
+            self.free(old)?;
+        }
+        Ok(Value(value))
+    }
+
+    /// The subkey `name` of `key`, added when it is missing, with the
+    /// security of `key`.
+    pub fn add_key(&mut self, key: Key, name: &str) -> Result<Key, Error> {
+        if let Some(found) = self.subkey(key, name)? {
+            return Ok(found);
+        }
+        let stored = stored_name(name)?;
+        if stored.contains(&b'\\') {
+            return Err(format!("{name:?} is not a key name"));
+        }
+        let node = self.node(key)?;
+        let security = u32_at(node, 44).unwrap();
+        let mut nk = vec![0; 76];
+        nk[..2].copy_from_slice(b"nk");
+        nk[2..4].copy_from_slice(&KEY_COMP_NAME.to_le_bytes());
+        nk[4..12].copy_from_slice(&node[4..12]);
+        nk[16..20].copy_from_slice(&key.0.to_le_bytes());
+        for at in [28, 32, 40, 48] {
+            nk[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        nk[44..48].copy_from_slice(&security.to_le_bytes());
+        nk[72..74].copy_from_slice(&(stored.len() as u16).to_le_bytes());
+        nk.extend_from_slice(stored);
+        let sk = self.cell(security)?;
+        if sk.len() < 20 || &sk[..2] != b"sk" {
+            return Err(format!("the hive's security at {security:#x} is damaged"));
+        }
+        let references = u32_at(sk, 12).unwrap();
+        let child = self.put(&nk)?;
+        self.link(key, child, name)?;
+        let (at, _) = self.cell_at(security)?;
+        self.write(at + 4 + 12, &(references + 1).to_le_bytes());
+        Ok(Key(child))
+    }
+
+    /// Adds the key at `child`, named `name`, to `parent`'s subkeys, in the
+    /// order Windows keeps them: by name, without case.
+    fn link(&mut self, parent: Key, child: u32, name: &str) -> Result<(), Error> {
+        let node = self.node(parent)?;
+        let count = u32_at(node, 20).unwrap();
+        let list = u32_at(node, 28).unwrap();
+        let list = match count {
+            0 => {
+                let mut lh = b"lh".to_vec();
+                lh.extend_from_slice(&1u16.to_le_bytes());
+                lh.extend_from_slice(&child.to_le_bytes());
+                lh.extend_from_slice(&name_hash(name).to_le_bytes());
+                self.put(&lh)?
+            }
+            _ if self.cell(list)?.get(..2) == Some(b"ri") => {
+                let index = self.cell(list)?.to_vec();
+                let leaves = u16_at(&index, 2).unwrap_or(0) as usize;
+                if leaves == 0 || 4 + leaves * 4 > index.len() {
+                    return Err(truncated("subkey index"));
+                }
+                let wanted = name.to_uppercase();
+                let mut chosen = leaves - 1;
+                for leaf in 0..leaves {
+                    let last = self.last_name(u32_at(&index, 4 + leaf * 4).unwrap())?;
+                    if last.is_some_and(|last| wanted < last.to_uppercase()) {
+                        chosen = leaf;
+                        break;
+                    }
+                }
+                let leaf = self.insert(u32_at(&index, 4 + chosen * 4).unwrap(), child, name)?;
+                let (at, _) = self.cell_at(list)?;
+                self.write(at + 4 + 4 + chosen * 4, &leaf.to_le_bytes());
+                list
+            }
+            _ => self.insert(list, child, name)?,
+        };
+        let (at, _) = self.cell_at(parent.0)?;
+        self.write(at + 4 + 20, &(count + 1).to_le_bytes());
+        self.write(at + 4 + 28, &list.to_le_bytes());
+        self.raise(parent, NK_MAX_SUBKEY_NAME, 2 * name.len() as u32)
+    }
+
+    /// The entries of the subkey list at `list`, and the bytes each takes.
+    fn list_entries(&self, list: u32) -> Result<(&[u8], usize), Error> {
+        let cell = self.cell(list)?;
+        let count = u16_at(cell, 2).ok_or_else(|| truncated("subkey list"))? as usize;
+        let stride = match cell.get(..2) {
+            Some(b"lf" | b"lh") => 8,
+            Some(b"li") => 4,
+            _ => return Err(format!("the hive's subkey list at {list:#x} is damaged")),
+        };
+        let entries = cell
+            .get(4..4 + count * stride)
+            .ok_or_else(|| truncated("subkey list"))?;
+        Ok((entries, stride))
+    }
+
+    /// The name of the last key in the subkey list at `list`.
+    fn last_name(&self, list: u32) -> Result<Option<String>, Error> {
+        let (entries, stride) = self.list_entries(list)?;
+        match entries.len().checked_sub(stride) {
+            Some(at) => self.key_name(Key(u32_at(entries, at).unwrap())).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// A copy of the subkey list at `list` with the key at `child`, named
+    /// `name`, in its place, the old list freed.
+    fn insert(&mut self, list: u32, child: u32, name: &str) -> Result<u32, Error> {
+        let (entries, stride) = self.list_entries(list)?;
+        let entries = entries.to_vec();
+        let kind = self.cell(list)?[..2].to_vec();
+        let count = entries.len() / stride;
+        let wanted = name.to_uppercase();
+        let mut position = count;
+        for index in 0..count {
+            let key = Key(u32_at(&entries, index * stride).unwrap());
+            if wanted < self.key_name(key)?.to_uppercase() {
+                position = index;
+                break;
+            }
+        }
+        let mut entry = child.to_le_bytes().to_vec();
+        match &kind[..] {
+            b"lf" => {
+                let mut hint = [0; 4];
+                for (slot, byte) in hint.iter_mut().zip(name.bytes()) {
+                    *slot = byte;
+                }
+                entry.extend_from_slice(&hint);
+            }
+            b"lh" => entry.extend_from_slice(&name_hash(name).to_le_bytes()),
+            _ => {}
+        }
+        let count = u16::try_from(count + 1).map_err(|_| truncated("subkey list"))?;
+        let mut new = kind;
+        new.extend_from_slice(&count.to_le_bytes());
+        new.extend_from_slice(&entries[..position * stride]);
+        new.extend_from_slice(&entry);
+        new.extend_from_slice(&entries[position * stride..]);
+        let offset = self.put(&new)?;
+        self.free(list)?;
+        Ok(offset)
+    }
+
+    /// Raises the figure at `field` of `key`'s node, the longest name or
+    /// data under it, to `at_least`. The longest subkey name shares its
+    /// field with flags, in the upper half.
+    fn raise(&mut self, key: Key, field: usize, at_least: u32) -> Result<(), Error> {
+        self.node(key)?;
+        let (at, _) = self.cell_at(key.0)?;
+        let at = at + 4 + field;
+        let now = u32_at(&self.bytes, at).unwrap();
+        let raised = match field {
+            NK_MAX_SUBKEY_NAME => (now & !0xffff) | (now & 0xffff).max(at_least),
+            _ => now.max(at_least),
+        };
+        if raised != now {
+            self.write(at, &raised.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// `data` in a new cell.
+    fn put(&mut self, data: &[u8]) -> Result<u32, Error> {
+        let offset = self.allocate(data.len())?;
+        let (at, _) = self.cell_at(offset)?;
+        self.write(at + 4, data);
+        Ok(offset)
+    }
+
+    fn free(&mut self, offset: u32) -> Result<(), Error> {
+        let (at, size) = self.cell_at(offset)?;
+        if size < 0 {
             self.write(at, &size.unsigned_abs().to_le_bytes());
         }
         Ok(())
     }
 
     /// Takes a free cell for `len` bytes of data, split from the first free
-    /// cell large enough. The hive is not grown: a hive with no such cell is
-    /// refused.
+    /// cell large enough, or from a bin added for it.
     fn allocate(&mut self, len: usize) -> Result<u32, Error> {
         let need = (len + 4).next_multiple_of(8);
-        let mut found = None;
-        'bins: for bin in &self.bins {
+        let (at, cell) = match self.free_cell(need)? {
+            Some(found) => found,
+            None => {
+                self.grow(need)?;
+                self.free_cell(need)?
+                    .ok_or("the hive's new bin holds no free cell")?
+            }
+        };
+        let taken = match cell - need >= 8 {
+            true => need,
+            false => cell,
+        };
+        if taken < cell {
+            self.write(at + taken, &((cell - taken) as u32).to_le_bytes());
+        }
+        self.write(at, &(-(taken as i32)).to_le_bytes());
+        self.write(at + 4, &vec![0; taken - 4]);
+        Ok((at - BASE_BLOCK) as u32)
+    }
+
+    /// The first free cell of at least `need` bytes, and its size.
+    fn free_cell(&self, need: usize) -> Result<Option<(usize, usize)>, Error> {
+        for bin in &self.bins {
             let mut at = bin.start + BIN_HEADER;
             while at < bin.end {
                 let size = u32_at(&self.bytes, at).unwrap() as i32;
@@ -428,23 +736,40 @@ impl Hive {
                     ));
                 }
                 if size > 0 && cell >= need {
-                    found = Some((at, cell));
-                    break 'bins;
+                    return Ok(Some((at, cell)));
                 }
                 at += cell;
             }
         }
-        let (at, cell) = found.ok_or("the hive has no free cell large enough")?;
-        let taken = match cell - need >= 8 {
-            true => need,
-            false => cell,
-        };
-        if taken < cell {
-            self.write(at + taken, &((cell - taken) as u32).to_le_bytes());
+        Ok(None)
+    }
+
+    /// Adds a bin after the last holding one free cell of at least `need`
+    /// bytes, in the room the hive file has past its bins.
+    fn grow(&mut self, need: usize) -> Result<(), Error> {
+        let size = u32_at(&self.bytes, 40).unwrap() as usize;
+        let len = (need + BIN_HEADER).next_multiple_of(PAGE);
+        let at = BASE_BLOCK + size;
+        if at + len > self.bytes.len() {
+            return Err(
+                "the hive has no free cell large enough, and no room in its file for another bin"
+                    .into(),
+            );
         }
-        self.write(at, &(-(taken as i32)).to_le_bytes());
-        self.write(at + 4, &vec![0; taken - 4]);
-        Ok((at - BASE_BLOCK) as u32)
+        let mut bin = vec![0; len];
+        bin[..4].copy_from_slice(b"hbin");
+        bin[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        bin[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+        bin[BIN_HEADER..BIN_HEADER + 4].copy_from_slice(&((len - BIN_HEADER) as u32).to_le_bytes());
+        self.write(at, &bin);
+        self.write(40, &((size + len) as u32).to_le_bytes());
+        self.bins.push(at..at + len);
+        Ok(())
+    }
+
+    /// The bytes of its file the hive takes: the base block and its bins.
+    pub fn len(&self) -> usize {
+        BASE_BLOCK + u32_at(&self.bytes, 40).unwrap() as usize
     }
 
     /// Marks the hive written: both sequence numbers moved on past any log
@@ -513,19 +838,55 @@ pub(crate) mod build {
         }
     }
 
-    fn put(cells: &mut Cells, node: &Node) -> u32 {
-        let keys: Vec<u32> = node.keys.iter().map(|key| put(cells, key)).collect();
-        let list = match keys.is_empty() {
-            true => u32::MAX,
-            false => {
+    /// The keys a subkey list holds before the list becomes an `ri` index
+    /// of `lh` lists.
+    const LEAF: usize = 4;
+
+    fn count(node: &Node) -> u32 {
+        1 + node.keys.iter().map(count).sum::<u32>()
+    }
+
+    /// Puts `node` and its subkeys, each held by the security at `sk`.
+    /// Subkeys are listed by name: up to [`LEAF`] in an `lf` list, and more
+    /// in `lh` lists of [`LEAF`] under an `ri` index, as a large key has.
+    fn put(cells: &mut Cells, node: &Node, sk: u32) -> u32 {
+        let mut children: Vec<&Node> = node.keys.iter().collect();
+        children.sort_by_key(|child| child.name.to_uppercase());
+        let keys: Vec<(u32, &str)> = children
+            .iter()
+            .map(|child| (put(cells, child, sk), child.name))
+            .collect();
+        let list = match keys.len() {
+            0 => u32::MAX,
+            1..=LEAF => {
                 let mut lf = b"lf".to_vec();
                 lf.extend_from_slice(&(keys.len() as u16).to_le_bytes());
-                for (key, child) in keys.iter().zip(&node.keys) {
+                for (key, name) in &keys {
                     lf.extend_from_slice(&key.to_le_bytes());
-                    lf.extend_from_slice(&child.name.as_bytes()[..4.min(child.name.len())]);
-                    lf.resize(lf.len() + 4 - 4.min(child.name.len()), 0);
+                    lf.extend_from_slice(&name.as_bytes()[..4.min(name.len())]);
+                    lf.resize(lf.len() + 4 - 4.min(name.len()), 0);
                 }
                 cells.push(&lf)
+            }
+            _ => {
+                let leaves: Vec<u32> = keys
+                    .chunks(LEAF)
+                    .map(|chunk| {
+                        let mut lh = b"lh".to_vec();
+                        lh.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+                        for (key, name) in chunk {
+                            lh.extend_from_slice(&key.to_le_bytes());
+                            lh.extend_from_slice(&name_hash(name).to_le_bytes());
+                        }
+                        cells.push(&lh)
+                    })
+                    .collect();
+                let mut ri = b"ri".to_vec();
+                ri.extend_from_slice(&(leaves.len() as u16).to_le_bytes());
+                for leaf in leaves {
+                    ri.extend_from_slice(&leaf.to_le_bytes());
+                }
+                cells.push(&ri)
             }
         };
         let mut values = Vec::new();
@@ -557,6 +918,7 @@ pub(crate) mod build {
         nk[28..32].copy_from_slice(&list.to_le_bytes());
         nk[36..40].copy_from_slice(&(values.len() as u32).to_le_bytes());
         nk[40..44].copy_from_slice(&value_list.to_le_bytes());
+        nk[44..48].copy_from_slice(&sk.to_le_bytes());
         nk[72..74].copy_from_slice(&(node.name.len() as u16).to_le_bytes());
         nk.extend_from_slice(node.name.as_bytes());
         cells.push(&nk)
@@ -589,11 +951,16 @@ pub(crate) mod build {
             ("NV Domain", ""),
             ("NV Hostname", "WIN-TEMPLATE"),
         ];
+        let mut services: Vec<Node> = ["ACPI", "BFE", "Dhcp", "EventLog", "viostor", "W32Time"]
+            .into_iter()
+            .map(|name| node(name, vec![]))
+            .collect();
+        services.push(node("Tcpip", vec![tcpip]));
         let set = node(
             "ControlSet001",
             vec![
                 node("Control", vec![node("ComputerName", vec![active, names])]),
-                node("Services", vec![node("Tcpip", vec![tcpip])]),
+                node("Services", services),
             ],
         );
         let mut select = node("Select", vec![]);
@@ -615,16 +982,27 @@ pub(crate) mod build {
                 )],
             )],
         );
-        [
-            ("SYSTEM", hive(&system, 8192)),
-            ("SOFTWARE", hive(&software, 8192)),
-        ]
+        // SYSTEM with little free space and room in its file to grow, as
+        // Windows leaves a hive file longer than its bins.
+        let mut system = hive(&system, 512);
+        system.resize(system.len() + 65536, 0);
+        [("SYSTEM", system), ("SOFTWARE", hive(&software, 8192))]
     }
 
     /// A clean hive holding `root`, with `free` bytes of free cell after it.
     pub fn hive(root: &Node, free: usize) -> Vec<u8> {
         let mut cells = Cells(vec![0; BASE_BLOCK + BIN_HEADER]);
-        let root = put(&mut cells, root);
+        // One security for every key, linked to itself, with a descriptor
+        // that is only its header.
+        let at = BIN_HEADER as u32;
+        let mut sk = b"sk\0\0".to_vec();
+        for field in [at, at, count(root), 20] {
+            sk.extend_from_slice(&field.to_le_bytes());
+        }
+        sk.extend_from_slice(&[1, 0, 0, 0x80]);
+        sk.resize(sk.len() + 16, 0);
+        let sk = cells.push(&sk);
+        let root = put(&mut cells, root, sk);
         let used = cells.0.len() - BASE_BLOCK;
         let bin = (used + free + 8).next_multiple_of(PAGE);
         let rest = BASE_BLOCK + bin - cells.0.len();
@@ -749,8 +1127,139 @@ mod tests {
         let err = hive
             .set_string(key, "ComputerName", &"x".repeat(2100))
             .unwrap_err();
-        assert!(err.contains("no free cell"), "{err}");
+        assert!(err.contains("no room in its file"), "{err}");
         assert_eq!(hive.changed().count(), 0);
+    }
+
+    /// A hive whose `Services` key lists six keys in an `ri` index, with no
+    /// free space to speak of and `slack` bytes of file past its bins.
+    fn services(slack: usize) -> (Hive, Key) {
+        let names = ["ACPI", "BFE", "Dhcp", "EventLog", "Tcpip", "W32Time"];
+        let services = node("Services", names.map(|name| node(name, vec![])).to_vec());
+        let mut bytes = hive(&node("ROOT", vec![services]), 0);
+        bytes.resize(bytes.len() + slack, 0);
+        let hive = Hive::open(bytes).unwrap();
+        let services = hive
+            .path(hive.root().unwrap(), &["Services"])
+            .unwrap()
+            .unwrap();
+        (hive, services)
+    }
+
+    /// The names of `key`'s subkeys, in the order its lists hold them.
+    fn listed(hive: &Hive, key: Key) -> Vec<String> {
+        let list = u32_at(hive.node(key).unwrap(), 28).unwrap();
+        let cell = hive.cell(list).unwrap();
+        let lists: Vec<u32> = match &cell[..2] {
+            b"ri" => (0..u16_at(cell, 2).unwrap() as usize)
+                .map(|leaf| u32_at(cell, 4 + leaf * 4).unwrap())
+                .collect(),
+            _ => vec![list],
+        };
+        let mut names = Vec::new();
+        for list in lists {
+            let (entries, stride) = hive.list_entries(list).unwrap();
+            for entry in entries.chunks(stride) {
+                let key = Key(u32_at(entry, 0).unwrap());
+                if stride == 8 && &hive.cell(list).unwrap()[..2] == b"lh" {
+                    let name = hive.key_name(key).unwrap();
+                    assert_eq!(u32_at(entry, 4).unwrap(), name_hash(&name), "{name}");
+                }
+                names.push(hive.key_name(key).unwrap());
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn a_key_and_its_values_are_added_in_a_bin_the_hive_grows() {
+        let (mut hive, services) = services(16384);
+        let before = hive.len();
+        let image = sz(r#""C:\burrow\burrow-guest.exe" service"#);
+        let key = hive.add_key(services, "burrow-guest").unwrap();
+        hive.set_value(key, "Type", REG_DWORD, &0x10u32.to_le_bytes())
+            .unwrap();
+        hive.set_value(key, "ImagePath", REG_EXPAND_SZ, &image)
+            .unwrap();
+        hive.set_value(key, "FailureActions", REG_BINARY, &[7; 44])
+            .unwrap();
+        let description = sz(&"d".repeat(3000));
+        hive.set_value(key, "Description", REG_SZ, &description)
+            .unwrap();
+        hive.set_value(key, "Type", REG_DWORD, &0x20u32.to_le_bytes())
+            .unwrap();
+        assert!(hive.len() > before, "a bin was added");
+        assert_eq!(hive.add_key(services, "BURROW-GUEST").unwrap(), key);
+        hive.seal();
+
+        let written = Hive::open(hive.bytes().to_vec()).unwrap();
+        assert_eq!(written.len(), hive.len());
+        assert_eq!(written.sequence(), 8);
+        let services = written
+            .path(written.root().unwrap(), &["Services"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            listed(&written, services),
+            [
+                "ACPI",
+                "BFE",
+                "burrow-guest",
+                "Dhcp",
+                "EventLog",
+                "Tcpip",
+                "W32Time"
+            ]
+        );
+        assert_eq!(u32_at(written.node(services).unwrap(), 20), Some(7));
+        let key = written.subkey(services, "Burrow-Guest").unwrap().unwrap();
+        assert_eq!(written.dword(key, "Type").unwrap(), Some(0x20));
+        assert_eq!(
+            written.value_of(key, "ImagePath").unwrap(),
+            Some((REG_EXPAND_SZ, image))
+        );
+        assert_eq!(
+            written.value_of(key, "FailureActions").unwrap(),
+            Some((REG_BINARY, vec![7; 44]))
+        );
+        let node = written.node(key).unwrap();
+        assert_eq!(u32_at(node, 16), Some(services.0), "its parent");
+        assert_eq!(u32_at(node, 60), Some(2 * "FailureActions".len() as u32));
+        assert_eq!(u32_at(node, 64), Some(description.len() as u32));
+        let sk = written.cell(u32_at(node, 44).unwrap()).unwrap();
+        assert_eq!(u32_at(sk, 12), Some(9), "eight keys and the new one");
+    }
+
+    #[test]
+    fn a_key_goes_into_an_lf_list_in_order() {
+        let root = node("ROOT", vec![node("Alpha", vec![]), node("Zulu", vec![])]);
+        let mut hive = Hive::open(hive(&root, 2048)).unwrap();
+        let root = hive.root().unwrap();
+        hive.add_key(root, "Mike").unwrap();
+        hive.add_key(root, "aardvark").unwrap();
+        let written = Hive::open({
+            hive.seal();
+            hive.bytes().to_vec()
+        })
+        .unwrap();
+        let root = written.root().unwrap();
+        assert_eq!(
+            listed(&written, root),
+            ["aardvark", "Alpha", "Mike", "Zulu"]
+        );
+        let list = written.cell(u32_at(written.node(root).unwrap(), 28).unwrap());
+        assert_eq!(&list.unwrap()[..2], b"lf");
+        assert!(written.subkey(root, "MIKE").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_hive_whose_file_is_full_is_refused() {
+        let (mut hive, services) = services(0);
+        let key = hive.add_key(services, "burrow-guest");
+        let err = key
+            .and_then(|key| hive.set_value(key, "Description", REG_SZ, &sz(&"x".repeat(4000))))
+            .unwrap_err();
+        assert!(err.contains("no room in its file"), "{err}");
     }
 
     #[test]

@@ -52,6 +52,52 @@ pub async fn name_windows(
     host: &str,
     limits: Limits,
 ) -> Result<crate::Named, String> {
+    write(
+        exe,
+        image,
+        crate::NAMER,
+        limits,
+        &[host],
+        Vec::new(),
+        "namer",
+    )
+    .await
+}
+
+/// Installs the agent `agent` on the Windows installation on the disk
+/// image at `image`, in an installer started from `exe` and confined as a
+/// reader is, handed the image open for writing and the agent on a pipe.
+pub async fn install_windows_agent(
+    exe: &Path,
+    image: &Path,
+    agent: Vec<u8>,
+    limits: Limits,
+) -> Result<crate::Installed, String> {
+    let len = agent.len().to_string();
+    write(
+        exe,
+        image,
+        crate::AGENT_INSTALLER,
+        limits,
+        &[&len],
+        agent,
+        "agent installer",
+    )
+    .await
+}
+
+/// Runs `exe` as the writer `subcommand` of the image at `image`, its
+/// length and `args` after the limits, with `input` on its standard input,
+/// and takes its answer.
+async fn write<T: serde::de::DeserializeOwned>(
+    exe: &Path,
+    image: &Path,
+    subcommand: &str,
+    limits: Limits,
+    args: &[&str],
+    input: Vec<u8>,
+    what: &str,
+) -> Result<T, String> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -63,33 +109,42 @@ pub async fn name_windows(
         .len();
     let mut command = tokio::process::Command::new(exe);
     command
-        .arg(crate::NAMER)
+        .arg(subcommand)
         .args(limits.to_args())
         .arg(len.to_string())
-        .arg(host)
+        .args(args)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(match input.is_empty() {
+            true => Stdio::null(),
+            false => Stdio::piped(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     hand_over(&mut command, &file);
-    let output = command
+    let mut child = command
         .spawn()
-        .map_err(|err| format!("starting the disk namer: {err}"))?
+        .map_err(|err| format!("starting the disk {what}: {err}"))?;
+    drop(file);
+    // The child reads its input whole before it answers, and a child that
+    // stops reading early is told so by how it exits.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&input).await;
+    }
+    let output = child
         .wait_with_output()
         .await
-        .map_err(|err| format!("running the disk namer: {err}"))?;
-    drop(file);
+        .map_err(|err| format!("running the disk {what}: {err}"))?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(4096)])
             .trim()
             .to_string();
         return Err(match said.is_empty() {
-            true => format!("the disk namer {}", describe(output.status)),
+            true => format!("the disk {what} {}", describe(output.status)),
             false => said,
         });
     }
-    serde_json::from_slice(&output.stdout).map_err(|err| format!("the disk namer answered: {err}"))
+    serde_json::from_slice(&output.stdout).map_err(|err| format!("the disk {what} answered: {err}"))
 }
 
 /// Has `command`'s child find `file` at the image's descriptor.

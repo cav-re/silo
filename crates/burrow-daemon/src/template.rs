@@ -608,11 +608,12 @@ impl Built {
 
 /// An installed operating system's disk as a `disk` build.
 ///
-/// A Windows disk is one installed as [`crate::winbuild`] installs it: a GPT
-/// disk with the system partition last and the agent installed as a service,
-/// booted by firmware. A Linux disk is a GPT image, such as a distribution's
-/// cloud image, whose agent runs as a systemd service, installed by the
-/// build unless the disk already runs it. It boots the node's kernel on its
+/// A Windows disk is a GPT disk booted by firmware, such as one installed as
+/// [`crate::winbuild`] installs it or a migrated VM's, whose agent runs as a
+/// service, installed by the build as a Windows build installs it unless the
+/// disk already runs it. A Linux disk is a GPT image, such as a
+/// distribution's cloud image, whose agent runs as a systemd service,
+/// installed by the build unless the disk already runs it. It boots the node's kernel on its
 /// root partition, the largest ext4 partition, whose PARTUUID the build
 /// records, or by firmware its own bootloader and kernel. The node takes the
 /// disk from its `imports` directory, never from an arbitrary path, or
@@ -646,8 +647,8 @@ pub mod from_disk {
     /// The guest `disk` makes, and the agent is installed in it by the build.
     fn installs_agent(guest_os: burrow_vmm::Guest, disk: &api::DiskSource) -> bool {
         match guest_os.os() {
-            burrow_vmm::GuestOs::Linux => !disk.is_agent_installed,
-            burrow_vmm::GuestOs::Windows | burrow_vmm::GuestOs::MacOs => false,
+            burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::Windows => !disk.is_agent_installed,
+            burrow_vmm::GuestOs::MacOs => false,
         }
     }
 
@@ -791,8 +792,9 @@ pub mod from_disk {
         pub insecure: &'a [String],
     }
 
-    /// Builds the disk `request` names and publishes it, with the Linux
-    /// agent at `agent` installed in it unless the disk runs one already.
+    /// Builds the disk `request` names and publishes it, with the agent
+    /// installed in it unless the disk runs one already: the Linux agent at
+    /// `agent`, or the node's Windows agent.
     pub(crate) async fn import(
         puller: &Puller<'_>,
         data_dir: &Path,
@@ -814,7 +816,22 @@ pub mod from_disk {
             )?),
             burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::Vz => None,
         };
-        let agent = installs_agent(guest_os, source(request)?).then_some(agent);
+        let agent = match installs_agent(guest_os, source(request)?) {
+            false => None,
+            true => Some(match guest_os.os() {
+                burrow_vmm::GuestOs::Windows => manager
+                    .windows_agent()
+                    .map(|(path, _)| path)
+                    .ok_or_else(|| {
+                        Status::failed_precondition(
+                            "this node ships no Windows agent to install; start burrowd with \
+                             --guest-binary-windows, or import a disk that runs the agent with \
+                             --agent-installed",
+                        )
+                    })?,
+                burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::MacOs => agent,
+            }),
+        };
         stage(
             data_dir,
             request,
@@ -1258,9 +1275,35 @@ pub mod from_disk {
                 let _ = tx.try_send(event(api::build_log::Event::Step(
                     "installing the agent".into(),
                 )));
-                let scratch = staging.join("agent");
-                crate::diskagent::install(&image, agent, &scratch).await?;
-                let _ = tokio::fs::remove_dir_all(&scratch).await;
+                match environment.machine()?.1.os() {
+                    burrow_vmm::GuestOs::Windows => {
+                        let installed = crate::diskagent::install_windows(&image, agent).await?;
+                        let mut lines = vec![format!(
+                            "the agent runs as the burrow-guest service of {}",
+                            installed.control_set
+                        )];
+                        if installed.was_installed {
+                            lines.push("the disk ran the agent; its binary was replaced".into());
+                        }
+                        if !installed.has_network_driver {
+                            lines.push(
+                                "warning: Windows has no virtio network driver (netkvm); \
+                                 sandboxes have no network until it is installed"
+                                    .into(),
+                            );
+                        }
+                        for line in lines {
+                            let _ = tx.try_send(event(api::build_log::Event::Stdout(
+                                format!("{line}\n").into_bytes(),
+                            )));
+                        }
+                    }
+                    burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::MacOs => {
+                        let scratch = staging.join("agent");
+                        crate::diskagent::install(&image, agent, &scratch).await?;
+                        let _ = tokio::fs::remove_dir_all(&scratch).await;
+                    }
+                }
             }
             let environment = match kernel {
                 Some(kernel) => {
@@ -1403,21 +1446,22 @@ pub mod from_disk {
             }
         }
 
-        /// The agent goes into a Linux disk unless the disk runs it already,
-        /// and never into a Windows disk, which has to.
+        /// The agent goes into a Linux or Windows disk unless the disk runs
+        /// it already.
         #[test]
-        fn the_agent_is_installed_in_a_linux_disk_unless_it_runs_one() {
-            let linux = disk("noble.raw", "linux");
-            assert!(installs_agent(burrow_vmm::Guest::LINUX_DISK, &linux));
-            let has_agent = api::DiskSource {
-                is_agent_installed: true,
-                ..linux
-            };
-            assert!(!installs_agent(burrow_vmm::Guest::LINUX_DISK, &has_agent));
-            assert!(!installs_agent(
-                burrow_vmm::Guest::WINDOWS,
-                &disk("win.raw", "windows")
-            ));
+        fn the_agent_is_installed_in_a_disk_unless_it_runs_one() {
+            for (guest, os) in [
+                (burrow_vmm::Guest::LINUX_DISK, "linux"),
+                (burrow_vmm::Guest::WINDOWS, "windows"),
+            ] {
+                let without = disk("disk.raw", os);
+                assert!(installs_agent(guest, &without), "{os}");
+                let has_agent = api::DiskSource {
+                    is_agent_installed: true,
+                    ..without
+                };
+                assert!(!installs_agent(guest, &has_agent), "{os}");
+            }
         }
 
         /// A file is named, never a path; a URL is https; a checksum is hex.

@@ -23,11 +23,11 @@ use crate::hive::{self, Hive};
 pub type Error = String;
 
 /// The largest hive file read.
-const MAX_HIVE: u64 = 512 << 20;
+pub(crate) const MAX_HIVE: u64 = 512 << 20;
 /// The longest NetBIOS name, which Windows cuts the host name to.
 const NETBIOS_LEN: usize = 15;
 
-const CONFIG: [&str; 3] = ["Windows", "System32", "config"];
+pub(crate) const CONFIG: [&str; 3] = ["Windows", "System32", "config"];
 const COMPUTER_NAME: [&str; 3] = ["Control", "ComputerName", "ComputerName"];
 const TCPIP: [&str; 3] = ["Services", "Tcpip", "Parameters"];
 const WINLOGON: [&str; 4] = ["Microsoft", "Windows NT", "CurrentVersion", "Winlogon"];
@@ -72,10 +72,33 @@ pub struct Named {
 }
 
 /// A partition of the image, read as a file of its own.
-struct Volume<'a> {
+pub(crate) struct Volume<'a> {
     image: &'a std::fs::File,
     part: Partition,
     at: u64,
+}
+
+impl Volume<'_> {
+    fn check(&self, position: u64, len: usize) -> Result<u64, Error> {
+        match position.checked_add(len as u64) {
+            Some(end) if end <= self.part.len => Ok(self.part.start + position),
+            _ => Err("a read or write lies outside the Windows volume".into()),
+        }
+    }
+
+    /// Reads `buf.len()` bytes at `position` on the volume.
+    pub(crate) fn read_at(&self, position: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.image
+            .read_exact_at(buf, self.check(position, buf.len())?)
+            .map_err(|err| format!("reading the disk: {err}"))
+    }
+
+    /// Writes `data` at `position` on the volume.
+    pub(crate) fn write_at(&self, position: u64, data: &[u8]) -> Result<(), Error> {
+        self.image
+            .write_all_at(data, self.check(position, data.len())?)
+            .map_err(|err| format!("writing the disk: {err}"))
+    }
 }
 
 impl Read for Volume<'_> {
@@ -102,12 +125,12 @@ impl Seek for Volume<'_> {
     }
 }
 
-fn ntfs_error(what: &str) -> impl Fn(ntfs::NtfsError) -> Error + '_ {
+pub(crate) fn ntfs_error(what: &str) -> impl Fn(ntfs::NtfsError) -> Error + '_ {
     move |err| format!("{what}: {err}")
 }
 
 /// The file at `path` from the root of the volume, when there is one.
-fn open<'n>(
+pub(crate) fn open<'n>(
     ntfs: &'n Ntfs,
     volume: &mut Volume,
     path: &[&str],
@@ -134,10 +157,10 @@ fn open<'n>(
 /// A file's data where it lies on the volume: runs of (offset in the file,
 /// length, position on the volume), the file's length, and how much of it
 /// has been written.
-struct Extents {
+pub(crate) struct Extents {
     runs: Vec<(u64, u64, u64)>,
     len: u64,
-    initialized: u64,
+    pub(crate) initialized: u64,
 }
 
 impl Extents {
@@ -216,20 +239,9 @@ impl Extents {
             else {
                 break;
             };
-            self.check(volume, position, chunk.len())?;
-            volume
-                .image
-                .read_exact_at(chunk, volume.part.start + position)
-                .map_err(|err| format!("reading a hive: {err}"))?;
+            volume.read_at(position, chunk)?;
         }
         Ok(bytes)
-    }
-
-    fn check(&self, volume: &Volume, position: u64, len: usize) -> Result<(), Error> {
-        match position.checked_add(len as u64) {
-            Some(end) if end <= volume.part.len => Ok(()),
-            _ => Err("a hive file lies outside its volume".into()),
-        }
     }
 
     /// Writes `data` at `offset` in the file, run by run, within what has
@@ -246,12 +258,7 @@ impl Extents {
                 .find(|(at, len, _)| (*at..at + len).contains(&offset))
                 .ok_or("a write lies past a hive file's runs")?;
             let take = ((at + len - offset) as usize).min(data.len());
-            let position = position + (offset - at);
-            self.check(volume, position, take)?;
-            volume
-                .image
-                .write_all_at(&data[..take], volume.part.start + position)
-                .map_err(|err| format!("writing a hive: {err}"))?;
+            volume.write_at(position + (offset - at), &data[..take])?;
             offset += take as u64;
             data = &data[take..];
         }
@@ -259,21 +266,24 @@ impl Extents {
     }
 }
 
-/// A hive of the installation, with where its file lies.
-struct HiveFile {
-    hive: Hive,
-    extents: Extents,
+/// A hive of the installation, with its file's record and where its data
+/// lies.
+pub(crate) struct HiveFile {
+    pub(crate) hive: Hive,
+    pub(crate) record: u64,
+    pub(crate) extents: Extents,
 }
 
 impl HiveFile {
     /// Opens the hive `name` in `\Windows\System32\config`, refusing one
     /// that is dirty or whose logs hold changes it does not.
-    fn open(ntfs: &Ntfs, volume: &mut Volume, name: &str) -> Result<Self, Error> {
+    pub(crate) fn open(ntfs: &Ntfs, volume: &mut Volume, name: &str) -> Result<Self, Error> {
         fn path(name: &str) -> Vec<&str> {
             [&CONFIG[..], &[name]].concat()
         }
         let file = open(ntfs, volume, &path(name))?
             .ok_or_else(|| format!("the installation has no {name} hive"))?;
+        let record = file.file_record_number();
         let extents = Extents::of(volume, &file)?;
         let hive = Hive::open(extents.read(volume)?).map_err(|err| format!("{name}: {err}"))?;
         for log in [format!("{name}.LOG1"), format!("{name}.LOG2")] {
@@ -286,11 +296,18 @@ impl HiveFile {
                 ));
             }
         }
-        Ok(Self { hive, extents })
+        Ok(Self {
+            hive,
+            record,
+            extents,
+        })
     }
 
     /// Writes back every page that changed, the base block last.
-    fn save(&mut self, volume: &Volume) -> Result<(), Error> {
+    pub(crate) fn save(&mut self, volume: &Volume) -> Result<(), Error> {
+        if self.hive.len() as u64 > self.extents.initialized {
+            return Err("the hive grew past the part of its file Windows wrote".into());
+        }
         self.hive.seal();
         let mut pages: Vec<(usize, &[u8])> = self.hive.changed().collect();
         pages.rotate_left(1);
@@ -302,7 +319,7 @@ impl HiveFile {
 }
 
 /// A file's data, whatever its storage, up to [`MAX_HIVE`].
-fn read_all(volume: &mut Volume, file: &NtfsFile) -> Result<Vec<u8>, Error> {
+pub(crate) fn read_all(volume: &mut Volume, file: &NtfsFile) -> Result<Vec<u8>, Error> {
     let failed = ntfs_error("reading a hive's log");
     let Some(item) = file.data(volume, "") else {
         return Ok(Vec::new());
@@ -350,8 +367,28 @@ fn is_hibernated(ntfs: &Ntfs, volume: &mut Volume) -> Result<bool, Error> {
 /// `len` is the image's length, which the confined namer cannot ask for.
 pub fn name(image: &std::fs::File, len: u64, host: &str) -> Result<Named, Error> {
     let names = Names::new(host)?;
+    on_windows(image, len, |ntfs, volume| name_volume(ntfs, volume, &names))
+}
+
+/// Runs `then` on the Windows volume of the GPT disk `image` of `len`
+/// bytes, the basic data partition holding a SYSTEM hive, and flushes the
+/// disk after it.
+pub(crate) fn on_windows<T>(
+    image: &std::fs::File,
+    len: u64,
+    then: impl FnOnce(&Ntfs, &mut Volume) -> Result<T, Error>,
+) -> Result<T, Error> {
     for part in gpt::basic_data(image, len)? {
         let mut volume = Volume { image, part, at: 0 };
+        let mut boot = [0; 11];
+        volume.read_at(0, &mut boot)?;
+        if &boot[3..] == b"-FVE-FS-" {
+            return Err(
+                "the Windows volume is encrypted with BitLocker; decrypt it (manage-bde -off C:) \
+                 and shut Windows down"
+                    .into(),
+            );
+        }
         let Ok(mut ntfs) = Ntfs::new(&mut volume) else {
             continue;
         };
@@ -361,16 +398,18 @@ pub fn name(image: &std::fs::File, len: u64, host: &str) -> Result<Named, Error>
         if open(&ntfs, &mut volume, &system)?.is_none() {
             continue;
         }
-        let named = name_volume(&ntfs, &mut volume, &names)?;
+        let done = then(&ntfs, &mut volume)?;
         image
             .sync_data()
             .map_err(|err| format!("flushing the disk: {err}"))?;
-        return Ok(named);
+        return Ok(done);
     }
     Err("the disk has no Windows installation".into())
 }
 
-fn name_volume(ntfs: &Ntfs, volume: &mut Volume, names: &Names) -> Result<Named, Error> {
+/// Refuses a volume Windows would not boot as it was left: not shut down
+/// cleanly, or hibernated.
+pub(crate) fn check_shut_down(ntfs: &Ntfs, volume: &mut Volume) -> Result<(), Error> {
     let info = ntfs
         .volume_info(volume)
         .map_err(ntfs_error("reading the Windows volume"))?;
@@ -380,9 +419,11 @@ fn name_volume(ntfs: &Ntfs, volume: &mut Volume, names: &Names) -> Result<Named,
     if is_hibernated(ntfs, volume)? {
         return Err("Windows was hibernated or shut down with Fast Startup".into());
     }
+    Ok(())
+}
 
-    let mut system = HiveFile::open(ntfs, volume, "SYSTEM")?;
-    let hive = &system.hive;
+/// The control set Windows boots with, by name and key.
+pub(crate) fn current_set(hive: &Hive) -> Result<(String, hive::Key), Error> {
     let root = hive.root()?;
     let current = hive
         .path(root, &["Select"])?
@@ -394,6 +435,14 @@ fn name_volume(ntfs: &Ntfs, volume: &mut Volume, names: &Names) -> Result<Named,
     let set = hive
         .subkey(root, &control_set)?
         .ok_or_else(|| format!("the SYSTEM hive has no {control_set}"))?;
+    Ok((control_set, set))
+}
+
+fn name_volume(ntfs: &Ntfs, volume: &mut Volume, names: &Names) -> Result<Named, Error> {
+    check_shut_down(ntfs, volume)?;
+    let mut system = HiveFile::open(ntfs, volume, "SYSTEM")?;
+    let hive = &system.hive;
+    let (control_set, set) = current_set(hive)?;
     let missing = |path: &[&str]| format!("the SYSTEM hive has no {}", path.join("\\"));
     let computer = hive
         .path(set, &COMPUTER_NAME)?
@@ -439,14 +488,14 @@ fn name_volume(ntfs: &Ntfs, volume: &mut Volume, names: &Names) -> Result<Named,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod testing {
+    //! The Windows fixture disk, for the tests of what writes to one.
 
-    const HOST: &str = "sbx-0123456789abcdef0123456789abcdef";
+    use super::*;
 
     /// The fixture disk (`tests/fixtures/make-windows.sh`), unpacked into a
     /// file of this test's own.
-    fn fixture() -> (std::fs::File, u64) {
+    pub(crate) fn fixture() -> (std::fs::File, u64) {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let packed =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/windows.img.gz");
@@ -470,7 +519,7 @@ mod tests {
     }
 
     /// Runs `then` on the fixture's Windows volume.
-    fn on_volume<T>(
+    pub(crate) fn on_volume<T>(
         image: &std::fs::File,
         len: u64,
         then: impl FnOnce(&Ntfs, &mut Volume) -> T,
@@ -483,7 +532,7 @@ mod tests {
     }
 
     /// Overwrites the start of the file at `path` on the fixture's volume.
-    fn patch(image: &std::fs::File, len: u64, path: &[&str], at: u64, bytes: &[u8]) {
+    pub(crate) fn patch(image: &std::fs::File, len: u64, path: &[&str], at: u64, bytes: &[u8]) {
         on_volume(image, len, |ntfs, volume| {
             let file = open(ntfs, volume, path).unwrap().unwrap();
             Extents::of(volume, &file)
@@ -493,11 +542,19 @@ mod tests {
         });
     }
 
-    fn whole(image: &std::fs::File, len: u64) -> Vec<u8> {
+    pub(crate) fn whole(image: &std::fs::File, len: u64) -> Vec<u8> {
         let mut bytes = vec![0; len as usize];
         image.read_exact_at(&mut bytes, 0).unwrap();
         bytes
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+
+    const HOST: &str = "sbx-0123456789abcdef0123456789abcdef";
 
     #[test]
     fn the_disk_boots_under_the_new_name() {

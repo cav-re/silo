@@ -1,7 +1,9 @@
 //! Finds a Linux disk image's root filesystem, the largest ext4 partition on
 //! the GPT or MBR disk, and puts the node's agent into it as a systemd service for a
 //! disk import that asks for it. The filesystem is edited with debugfs at the
-//! partition's offset, so nothing is mounted.
+//! partition's offset, so nothing is mounted. A Windows disk gets the
+//! node's Windows agent as a service from a confined installer
+//! ([`install_windows`]).
 
 use std::path::Path;
 
@@ -121,6 +123,25 @@ pub async fn install(image: &Path, agent: &Path, scratch: &Path) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// Installs the Windows agent at `agent` into the Windows disk image at
+/// `image` as a Windows build installs it, in an installer confined as a
+/// disk reader is.
+pub async fn install_windows(
+    image: &Path,
+    agent: &Path,
+) -> Result<burrow_diskread::Installed, Status> {
+    let agent = tokio::fs::read(agent)
+        .await
+        .map_err(|err| Status::internal(format!("reading the Windows agent: {err}")))?;
+    let limits = burrow_diskread::Limits {
+        memory_mib: 1024,
+        cpu_secs: 120,
+    };
+    burrow_diskread::install_windows_agent(Path::new("/proc/self/exe"), image, agent, limits)
+        .await
+        .map_err(|err| Status::failed_precondition(format!("installing the agent: {err}")))
 }
 
 /// debugfs commands making `dir` and each directory above it that is

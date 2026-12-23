@@ -132,9 +132,31 @@ mod linux {
                 .await
                 .unwrap_err();
             assert!(err.contains("no GPT"), "{err}");
+
+            let agent: Vec<u8> = (0..200_000u32).map(|n| (n * 7 % 251) as u8).collect();
+            let installed = burrow_diskread::install_windows_agent(
+                &exe,
+                &windows,
+                agent.clone(),
+                Limits::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(installed.control_set, "ControlSet001");
+            assert!(!installed.was_installed);
+            let again =
+                burrow_diskread::install_windows_agent(&exe, &windows, agent, Limits::default())
+                    .await
+                    .unwrap();
+            assert!(again.was_installed);
+            let err =
+                burrow_diskread::install_windows_agent(&exe, &image, vec![1], Limits::default())
+                    .await
+                    .unwrap_err();
+            assert!(err.contains("no GPT"), "{err}");
             let _ = std::fs::remove_file(windows);
         });
         let _ = std::fs::remove_file(image);
-        println!("confined reader and namer: ok");
+        println!("confined reader, namer and agent installer: ok");
     }
 }

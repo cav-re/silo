@@ -144,12 +144,6 @@ pub fn decide(vm: &Vm, choices: Choices) -> anyhow::Result<Decided> {
         _ => {}
     }
     if os == Os::Windows {
-        if !choices.is_agent_installed {
-            anyhow::bail!(
-                "a Windows disk has to run the agent already: install the Cav Silo agent as a \
-                 service in the VM, shut it down, and migrate it with --agent-installed"
-            );
-        }
         if vm.boot_bus != "virtio" {
             anyhow::bail!(
                 "the {} boots Windows from a {} disk, and a sandbox's disk is virtio; install the \
@@ -210,9 +204,10 @@ pub fn summary(vm: &Vm, decided: &Decided, sandbox: Option<(u32, u32)>) -> Strin
     line("disk", format!("{} on {}", vm.boot_disk, vm.boot_bus));
     line(
         "agent",
-        match decided.is_agent_installed {
-            true => "already installed in the disk".into(),
-            false => "installed by the build, which disables cloud-init".into(),
+        match (decided.is_agent_installed, decided.os) {
+            (true, _) => "already installed in the disk".into(),
+            (false, Os::Linux) => "installed by the build, which disables cloud-init".into(),
+            (false, Os::Windows) => "installed by the build as the burrow-guest service".into(),
         },
     );
     if decided.is_tpm {
@@ -587,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_vm_needs_uefi_virtio_and_the_agent() {
+    fn a_windows_vm_needs_uefi_and_a_virtio_disk() {
         let windows = Vm {
             os: Some((Os::Windows, "libosinfo http://microsoft.com/win/11".into())),
             firmware: Firmware::Uefi {
@@ -597,16 +592,18 @@ mod tests {
             is_virtio_net: Some(false),
             ..vm()
         };
+        let decided = decide(&windows, Choices::default()).unwrap();
+        assert_eq!((decided.os, decided.boot), (Os::Windows, Boot::Firmware));
+        assert!(decided.is_tpm);
+        assert!(!decided.is_agent_installed);
+        assert_eq!(decided.warnings.len(), 1, "{:?}", decided.warnings);
+        assert!(summary(&windows, &decided, None).contains("burrow-guest service"));
         let agent = Choices {
             is_agent_installed: true,
             ..Default::default()
         };
-        let decided = decide(&windows, agent).unwrap();
-        assert_eq!((decided.os, decided.boot), (Os::Windows, Boot::Firmware));
-        assert!(decided.is_tpm);
-        assert_eq!(decided.warnings.len(), 1, "{:?}", decided.warnings);
+        assert!(decide(&windows, agent).unwrap().is_agent_installed);
         for refused in [
-            (windows.clone(), Choices::default()),
             (
                 Vm {
                     firmware: Firmware::Bios,

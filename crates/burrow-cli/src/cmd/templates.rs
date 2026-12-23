@@ -372,11 +372,10 @@ pub struct DiskFlags {
     boot: Option<DiskBoot>,
     /// The disk already has the Cav Silo guest agent installed and running
     /// as a service, so the build does not modify it. Every sandbox needs
-    /// the agent. Without this flag the build installs it into a Linux
-    /// disk's root filesystem and disables the image's cloud-init. The build
-    /// cannot install it into a Windows disk, so a Windows disk must have
-    /// the agent installed beforehand, and a migrated Windows VM requires
-    /// this flag.
+    /// the agent. Without this flag the build installs it: into a Linux
+    /// disk's root filesystem, disabling the image's cloud-init, or into a
+    /// Windows disk as the burrow-guest service, replacing the agent a disk
+    /// already runs.
     #[arg(long = "agent-installed", requires = "from")]
     agent_installed: bool,
     /// Give each sandbox of a disk or Windows template a TPM 2.0 of its own,

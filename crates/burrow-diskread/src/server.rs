@@ -1,7 +1,7 @@
 //! The reader process: confined, then answering requests about the image on
 //! descriptor 3 from descriptor 0, on descriptor 1.
 
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read as _, Write};
 use std::os::fd::FromRawFd as _;
 
 use crate::image::Image;
@@ -42,21 +42,53 @@ fn run(args: &[String]) -> std::io::Result<()> {
 /// name its arguments give after the limits, answers with what it did on
 /// descriptor 1 as JSON, and exits.
 pub fn name(args: &[String]) -> ! {
-    let named = (|| {
+    finish((|| {
         let limits = crate::Limits::from_args(args).map_err(|err| err.to_string())?;
         let (Some(len), Some(host)) = (args.get(2).and_then(|len| len.parse().ok()), args.get(3))
         else {
             return Err("usage: disk-namer <memory-mib> <cpu-secs> <image-bytes> <host>".into());
         };
         confine(&limits, Some(len)).map_err(|err| format!("confining the namer: {err}"))?;
-        // SAFETY: the parent hands the image over open, and nothing else in
-        // this process owns it.
-        let image = unsafe { std::fs::File::from_raw_fd(IMAGE_FD) };
-        crate::winname::name(&image, len, host)
-    })();
-    let code = match named {
-        Ok(named) => {
-            let json = serde_json::to_vec(&named).expect("a result serializes");
+        crate::winname::name(&image(), len, host)
+    })())
+}
+
+/// Installs the agent read from descriptor 0, of the length its arguments
+/// give after the image's, on the Windows disk on descriptor 3, answers
+/// with what it did on descriptor 1 as JSON, and exits.
+pub fn install(args: &[String]) -> ! {
+    finish((|| {
+        let limits = crate::Limits::from_args(args).map_err(|err| err.to_string())?;
+        let number = |at: usize| args.get(at).and_then(|arg| arg.parse::<u64>().ok());
+        let (Some(len), Some(agent_len)) = (number(2), number(3)) else {
+            return Err(
+                "usage: disk-agent <memory-mib> <cpu-secs> <image-bytes> <agent-bytes>".into(),
+            );
+        };
+        confine(&limits, Some(len)).map_err(|err| format!("confining the installer: {err}"))?;
+        let mut agent = vec![0; usize::try_from(agent_len).map_err(|err| err.to_string())?];
+        // SAFETY: the parent hands the agent over on this pipe, and nothing
+        // else in this process owns it.
+        unsafe { std::fs::File::from_raw_fd(0) }
+            .read_exact(&mut agent)
+            .map_err(|err| format!("reading the agent: {err}"))?;
+        crate::winagent::install(&image(), len, &agent)
+    })())
+}
+
+/// The image the parent handed over.
+fn image() -> std::fs::File {
+    // SAFETY: the parent hands the image over open, and nothing else in
+    // this process owns it.
+    unsafe { std::fs::File::from_raw_fd(IMAGE_FD) }
+}
+
+/// Answers with `done` as JSON on descriptor 1, or why it failed on
+/// descriptor 2, and exits.
+fn finish(done: Result<impl serde::Serialize, String>) -> ! {
+    let code = match done {
+        Ok(done) => {
+            let json = serde_json::to_vec(&done).expect("a result serializes");
             match std::io::stdout().write_all(&json) {
                 Ok(()) => 0,
                 Err(_) => 1,

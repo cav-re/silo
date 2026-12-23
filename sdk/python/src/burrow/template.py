@@ -252,8 +252,9 @@ class TemplateBuilder:
 
         `agent_installed` states that the disk already runs the agent as a
         service, so the node changes nothing on it. Otherwise the node
-        installs its agent into a Linux disk's root filesystem. A Windows disk
-        has to run the agent already. The template takes no steps.
+        installs its agent: into a Linux disk's root filesystem, or into a
+        Windows disk as the `burrow-guest` service. The template takes no
+        steps.
         """
         url, file = _split_location(source, node, "a disk")
         self._set_source(

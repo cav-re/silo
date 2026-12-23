@@ -949,11 +949,12 @@ message DiskSource {
   // Windows, which boots only from firmware.
   string boot = 5;
   // The disk already runs the agent as a service, so the node changes
-  // nothing on it. Otherwise the node installs its agent and the agent's
-  // systemd unit into a Linux disk's root filesystem, disables the image's
-  // cloud-init, and gives each sandbox SSH host keys of its own. A Windows
-  // disk has to run the agent already, installed as a `windows` source
-  // installs it, and is taken as it is.
+  // nothing on it. Otherwise the node installs its agent: into a Linux
+  // disk's root filesystem with the agent's systemd unit, disabling the
+  // image's cloud-init and giving each sandbox SSH host keys of its own; or
+  // into a Windows disk as the `burrow-guest` service, as a `windows` source
+  // installs it, replacing the agent the disk runs. A Windows disk has to be
+  // shut down cleanly, not hibernated, and hold the virtio-vsock driver.
   bool is_agent_installed = 6;
   // An OCI image holding the disk as the one file under `/disk`, as a
   // KubeVirt containerDisk does, `[registry/]repository[:tag|@digest]`.

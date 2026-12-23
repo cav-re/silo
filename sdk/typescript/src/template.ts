@@ -304,8 +304,8 @@ export class TemplateBuilder {
    * boot method for Windows.
    *
    * Unless `agentInstalled` states that the disk already runs the agent, the
-   * node installs its agent into a Linux disk's root filesystem. A Windows
-   * disk has to run the agent already. The template takes no steps.
+   * node installs its agent: into a Linux disk's root filesystem, or into a
+   * Windows disk as the `burrow-guest` service. The template takes no steps.
    */
   fromDisk(source: string, options: DiskSourceOptions): this {
     const node = options.node ?? "";
