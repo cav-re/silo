@@ -592,16 +592,66 @@ pub fn replace_shredding(new: &Path, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+/// Gives back the disk blocks of every 2 MiB block of a plain memory file
+/// that holds only zeroes, returning how many pages it punched. A full
+/// snapshot is written densely, while most of a small guest's memory has
+/// never been touched: left sparse, a restore defines, fills and maps only
+/// the rest. A block holding any data is kept whole, zeroes and all, so a
+/// restore fills it whole and the guest gets it back as one huge page.
+pub fn punch_zero_pages(path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::FileExt as _;
+    const BLOCK: u64 = 2 << 20;
+    let file = crate::beneath::open_rw(path)?;
+    let len = file.metadata()?.len();
+    let mut buf = vec![0u8; BLOCK as usize];
+    let mut punched = 0;
+    let mut done = 0;
+    for (start, end) in Seek.extents(&file)? {
+        let mut block = (start / BLOCK * BLOCK).max(done);
+        while block < end {
+            let to = (block + BLOCK).min(len);
+            let buf = &mut buf[..(to - block) as usize];
+            file.read_exact_at(buf, block)?;
+            if buf.iter().all(|&byte| byte == 0) {
+                punch_range(&file, block, to)?;
+                punched += (to - block) / PAGE;
+            }
+            block = to;
+        }
+        done = block;
+    }
+    Ok(punched)
+}
+
+/// [`punch_zero_pages`] off the async runtime. A file left dense is still
+/// whole, only slower to restore, so a failure is logged.
+pub async fn punch_zero_pages_behind(path: PathBuf) {
+    let at = path.clone();
+    match tokio::task::spawn_blocking(move || punch_zero_pages(&at)).await {
+        Ok(Ok(punched)) => {
+            tracing::debug!(path = %path.display(), punched, "zero pages left out of a memory file")
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(path = %path.display(), %err, "could not leave zero pages out of a memory file")
+        }
+        Err(err) => tracing::warn!(%err, "punching zero pages did not run"),
+    }
+}
+
 fn punch_file(file: &std::fs::File, len: u64) -> io::Result<()> {
+    punch_range(file, 0, len)
+}
+
+#[cfg(target_os = "linux")]
+fn punch_range(file: &std::fs::File, start: u64, end: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
-    // SAFETY: `file` is open for writing; the range is the whole file.
+    // SAFETY: `file` is open for writing and the range lies within it.
     let punched = unsafe {
         libc::fallocate(
             file.as_raw_fd(),
             libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-            0,
-            len as libc::off_t,
+            start as libc::off_t,
+            (end - start) as libc::off_t,
         )
     };
     if punched != 0 {
@@ -611,7 +661,7 @@ fn punch_file(file: &std::fs::File, len: u64) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn punch_file(_file: &std::fs::File, _len: u64) -> io::Result<()> {
+fn punch_range(_file: &std::fs::File, _start: u64, _end: u64) -> io::Result<()> {
     Ok(())
 }
 
@@ -684,6 +734,27 @@ mod tests {
         assert_eq!(std::fs::read(&link).unwrap(), vec![9u8; 8192]);
         assert!(dir.join("root.ext4").exists());
         assert!(shred(&dir.join("absent")).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Punching a dense memory file leaves every page reading as it did, and
+    /// takes out only the 2 MiB blocks that hold nothing but zeroes.
+    #[test]
+    fn punching_zero_blocks_keeps_what_every_page_reads() {
+        let dir = scratch("punch");
+        let path = dir.join(crate::firecracker::SNAPSHOT_MEM_FILE);
+        // Blocks 0 and 3 hold a page of data each, blocks 1, 2 and the short
+        // last one only zeroes.
+        let pages: Vec<Vec<u8>> = (0..2100u64)
+            .map(|page| match page {
+                7 | 1600 => page_of(5),
+                _ => page_of(0),
+            })
+            .collect();
+        std::fs::write(&path, pages.concat()).unwrap();
+
+        assert_eq!(punch_zero_pages(&path).unwrap(), 2100 - 2 * 512);
+        assert_eq!(std::fs::read(&path).unwrap(), pages.concat());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
