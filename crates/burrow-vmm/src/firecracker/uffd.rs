@@ -802,6 +802,9 @@ pub struct MemoryPlan {
     /// Pages to populate, the head of them before the guest runs, recorded
     /// from an earlier restore of the same memory.
     pub prefetch: Option<PathBuf>,
+    /// Plans of the pages to populate first, which are then the head the
+    /// restore waits for, rather than the head of `prefetch`.
+    pub head: Vec<PathBuf>,
     /// Where to write the offsets this VM faults on, to become a future
     /// prefetch plan.
     pub record_to: Option<PathBuf>,
@@ -824,7 +827,8 @@ pub struct MemoryPlan {
     pub fault_threads: usize,
     /// Fill every page the chain defines before the guest runs, then hand
     /// the memory to the kernel ([`fill`]). Only for a chain that is all on
-    /// local disk; the prefetch plan is not read.
+    /// local disk and defines [`fill::FILL_FROM`] or more; the prefetch plan
+    /// is then not read.
     pub is_filled: bool,
 }
 
@@ -922,8 +926,14 @@ struct Prefetch {
 }
 
 impl Prefetch {
-    fn new(mut offsets: Vec<u64>) -> Self {
+    fn new(offsets: Vec<u64>) -> Self {
         let head = offsets.len().min(PRIME_PAGES);
+        Self::with_head(offsets, head)
+    }
+
+    /// A plan whose first `head` pages are its head.
+    fn with_head(mut offsets: Vec<u64>, head: usize) -> Self {
+        let head = head.min(offsets.len());
         offsets[..head].sort_unstable();
         Self {
             offsets,
@@ -982,11 +992,15 @@ impl Prefetch {
             self.advised = ahead;
         }
         let mut batch = self.offsets[self.next..end].to_vec();
+        // The head goes in page by page: filling each of its pages' blocks
+        // whole would have the guest wait on the copy of all of them. The
+        // blocks are filled once it runs.
+        let is_head = self.next < self.head;
         self.next = end;
         batch.sort_unstable();
         batch.dedup();
         batch.retain(|offset| !serving.served.contains(offset / memfile::PAGE));
-        let filled = serving.prefetch(&batch);
+        let filled = serving.prefetch(&batch, !is_head);
         self.filled += filled;
         serving.stats.prefetched(filled as u64);
         self.prime();
@@ -1239,7 +1253,12 @@ fn serve(
     } else {
         None
     };
-    let is_filled = plan.is_filled && layers.iter().all(|layer| layer.source.is_none());
+    // Decided by what the chain defines, not the guest's size: copying it all
+    // in first pays off only once faulting it back in costs more
+    // ([`fill::FILL_FROM`]).
+    let is_filled = plan.is_filled
+        && layers.iter().all(|layer| layer.source.is_none())
+        && fill::defined_bytes(&layers) >= fill::FILL_FROM;
     let pidfd = match is_filled {
         true => Collapse::of(&stream).pidfd,
         false => None,
@@ -1261,10 +1280,18 @@ fn serve(
     // Fetched from the store all at once on a thread of its own, so its
     // pages come in parallel while faults are answered, rather than one
     // blocking fetch per run of the plan.
-    let offsets = match is_filled {
-        true => Vec::new(),
-        false => plan.prefetch.as_deref().map(read_plan).unwrap_or_default(),
+    let (head, offsets) = match is_filled {
+        true => (Vec::new(), Vec::new()),
+        false => (
+            plan.head
+                .iter()
+                .flat_map(|path| read_plan(path))
+                .collect::<Vec<u64>>(),
+            plan.prefetch.as_deref().map(read_plan).unwrap_or_default(),
+        ),
     };
+    let head_len = head.len();
+    let offsets: Vec<u64> = head.into_iter().chain(offsets).collect();
     tracing::debug!(
         regions = regions.len(),
         bytes = total,
@@ -1286,7 +1313,10 @@ fn serve(
             }
         });
     }
-    let mut prefetch = Prefetch::new(offsets);
+    let mut prefetch = match head_len {
+        0 => Prefetch::new(offsets),
+        head => Prefetch::with_head(offsets, head),
+    };
     prefetch.primed = Some(primed);
     prefetch.prime();
     let mut serving = Serving::new(
@@ -2113,8 +2143,8 @@ impl<'a> Serving<'a> {
     /// Populates the pages `offsets` names, sorted, skipping any not there
     /// to fill, and leaves their blocks for the filler when huge pages are
     /// on. Stops at a snapshot's hold, returning how many it filled.
-    fn prefetch(&self, offsets: &[u64]) -> usize {
-        if let Some(blocks) = self.blocks
+    fn prefetch(&self, offsets: &[u64], is_by_block: bool) -> usize {
+        if let Some(blocks) = self.blocks.filter(|_| is_by_block)
             && self
                 .regions
                 .iter()
@@ -2709,7 +2739,7 @@ mod tests {
             let plan: Vec<u64> = pages.map(|page| page * memfile::PAGE).collect();
             let stats = FaultStats::default();
             self.serving(layers, blocks, served, stop, &stats)
-                .prefetch(&plan)
+                .prefetch(&plan, true)
         }
 
         pub(super) fn serving<'a>(

@@ -6,8 +6,9 @@
 //! hundred microseconds each, with one fault in flight per vCPU, a guest that
 //! touches 5.5 GiB again took 14 s with huge pages and minutes without.
 //!
-//! A restore from memory files that are all on local disk instead has every
-//! page the chain defines copied in before the guest runs, by several
+//! A restore from memory files that are all on local disk, and that define
+//! [`FILL_FROM`] or more, instead has every page the chain defines copied in
+//! before the guest runs, by several
 //! threads, each taking a 2 MiB block at a time: one large read, sealed pages
 //! opened in place, one copy, and the block collapsed into a huge page. It
 //! runs while Firecracker restores the devices. Then the regions are
@@ -44,6 +45,35 @@ const RECOLLAPSE_ROUNDS: usize = 40;
 /// `_IOR(UFFDIO, 0x01, struct uffdio_range)`.
 const UFFDIO_UNREGISTER: u32 =
     (2 << 30) | ((std::mem::size_of::<UffdioRange>() as u32) << 16) | (UFFDIO << 8) | 0x01;
+
+/// The memory a chain defines from which its restore is filled before the
+/// guest runs ([`defined_bytes`]). Below it the guest runs once the head of
+/// its plan is in place, and the rest is filled behind it.
+///
+/// Measured on a 4 vCPU node, 4 GiB guests with their memory in a tmpfs:
+/// with 200 MiB defined, a lazy resume took 45 to 57 ms and a filled one 194
+/// to 210 ms; with 900 MiB, 70 to 92 ms against 392 to 440 ms, the working
+/// set read back 170 to 490 ms after the call against 470 to 520 ms. At 3 GiB
+/// both had a sequential working set back in 0.4 to 1.6 s, but a lazy guest
+/// touching 5.5 GiB in scattered order took 36 s to have it back, against 3
+/// s filled.
+pub(super) const FILL_FROM: u64 = 2 << 30;
+
+/// The bytes of guest memory some layer of the chain defines.
+pub(super) fn defined_bytes(layers: &[Layer]) -> u64 {
+    let pages = layers
+        .iter()
+        .map(|layer| layer.pages.len / memfile::PAGE)
+        .max()
+        .unwrap_or(0);
+    let mut defined = memfile::PageMap::new(pages);
+    for layer in layers {
+        for &(start, end) in &layer.pages.defined {
+            defined.insert_bytes(start, end.min(pages * memfile::PAGE));
+        }
+    }
+    defined.count() * memfile::PAGE
+}
 
 /// The blocks of a restore to fill, and the threads filling them.
 pub(super) struct Fill {

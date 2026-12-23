@@ -1039,20 +1039,31 @@ impl RunningSandbox {
             trace.mark("memory download");
         }
         spec.restore.memory.source = self.durable.arriving().map(|h| burrow_vmm::MemorySource(h));
-        // Memory on local disk is all copied in before the guest runs, so it
-        // comes back to its working set without a fault. Memory still
-        // arriving from the store is served as the guest asks for it.
+        // Memory on local disk, past the handler's threshold, is all copied
+        // in before the guest runs, so it comes back to its working set
+        // without a fault. Memory still arriving from the store is served as
+        // the guest asks for it.
         spec.restore.memory.is_filled = spec.restore.memory.source.is_none()
             && self.hypervisor.capabilities().is_lazy_memory_supported;
         // The pages the guest held when it was suspended, streamed back ahead
         // of its faults. Only a VM the page-fault handler served leaves them.
         if self.hypervisor.capabilities().is_lazy_memory_supported
-            && !spec.restore.memory.is_filled
             && tokio::fs::try_exists(self.workdir.join(burrow_vmm::RESIDENT_PLAN))
                 .await
                 .unwrap_or(false)
         {
             spec.restore.memory.prefetch = Some(burrow_vmm::RESIDENT_PLAN.to_string());
+            // What the resume waits for: the pages its template's guest
+            // reached for on its way to a first exec, and those this guest
+            // faulted on when it last ran.
+            for plan in [crate::warm::PREFETCH_PLAN, burrow_vmm::STALLED_PLAN] {
+                if tokio::fs::try_exists(self.workdir.join(plan))
+                    .await
+                    .unwrap_or(false)
+                {
+                    spec.restore.memory.head.push(plan.to_string());
+                }
+            }
         }
         record_working_set(&mut spec, is_stored);
         secrets::sandbox_keys()

@@ -280,8 +280,9 @@ pub struct RestoreMemory {
     /// Copy every page the chain defines into the guest's memory before it
     /// runs, in parallel and on huge pages, and leave the memory to the
     /// kernel from then on: the guest takes no fault on its way back to its
-    /// working set. Ignored while a layer is still arriving, which is served
-    /// lazily, and wherever lazy memory is not supported.
+    /// working set. Only once the chain defines enough memory for that to
+    /// beat faulting it back in; ignored while a layer is still arriving,
+    /// which is served lazily, and wherever lazy memory is not supported.
     pub is_filled: bool,
     /// Memory files to restore from, oldest first: a full base followed by any
     /// diff snapshots layered over it. Empty means the conventional memory
@@ -291,6 +292,10 @@ pub struct RestoreMemory {
     /// Pages to populate before the guest runs, relative to the working
     /// directory. Recorded from an earlier restore of the same snapshot.
     pub prefetch: Option<String>,
+    /// Plans of the pages the guest reaches for first, put in place ahead of
+    /// `prefetch` and alone before it runs, relative to the working
+    /// directory.
+    pub head: Vec<String>,
     /// Where to record the pages this VM faults on, relative to the working
     /// directory. Set only when profiling a snapshot.
     pub record_prefetch: Option<String>,

@@ -481,6 +481,9 @@ impl MicroVm {
         for name in [SNAPSHOT_FILE, mem_file] {
             crate::snapfile::restrict(&self.spec.workdir.join(name)).await?;
         }
+        if kind == SnapshotType::Full {
+            crate::memfile::punch_zero_pages_behind(self.spec.workdir.join(mem_file)).await;
+        }
         if kind == SnapshotType::Diff {
             let path = self.spec.workdir.join(mem_file);
             let map = self.diff_pages(&path)?;
@@ -696,10 +699,10 @@ impl MicroVm {
             }
         };
         self.phases.mark("uffd");
-        // Memory filled before the guest runs is mapped into KVM's tables
-        // too, so the guest takes no second-level fault on it either.
-        let is_memory_prefaulted = self.spec.restore.memory.is_filled
-            && self.is_lazy_memory_active()
+        // The memory present when the guest first runs, filled or the head
+        // of its prefetch plan, is mapped into KVM's tables too, so the guest
+        // takes no second-level fault on it either.
+        let is_memory_prefaulted = self.is_lazy_memory_active()
             && self
                 .api
                 .instance_info()
@@ -842,6 +845,14 @@ impl MicroVm {
                     .prefetch
                     .as_ref()
                     .map(|name| self.spec.workdir.join(name)),
+                head: self
+                    .spec
+                    .restore
+                    .memory
+                    .head
+                    .iter()
+                    .map(|name| self.spec.workdir.join(name))
+                    .collect(),
                 record_to: self
                     .spec
                     .restore
