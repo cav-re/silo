@@ -10,6 +10,7 @@ members = [
     "crates/burrow-proxy",
     "crates/burrow-store",
     "crates/burrow-diskread",
+    "crates/burrow-qcow2",
     "crates/burrow-guest",
     "crates/burrow-orchestrator",
     "crates/burrow-daemon",
@@ -28,6 +29,7 @@ default-members = [
     "crates/burrow-proxy",
     "crates/burrow-store",
     "crates/burrow-diskread",
+    "crates/burrow-qcow2",
     "crates/burrow-orchestrator",
     "crates/burrow-daemon",
     "crates/burrow-cli",
@@ -48,6 +50,7 @@ burrow-net = { path = "crates/burrow-net" }
 burrow-proxy = { path = "crates/burrow-proxy" }
 burrow-store = { path = "crates/burrow-store" }
 burrow-diskread = { path = "crates/burrow-diskread" }
+burrow-qcow2 = { path = "crates/burrow-qcow2" }
 tailcat-rs = { git = "https://github.com/pixec/tailcat-rs", rev = "5457f7b4ab225406ac6eeefe16fee351f8ab8d4c" }
 
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
@@ -120,6 +123,7 @@ ring = "0.17"
 webpki-roots = "1.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "form", "query"] }
 flate2 = "1"
+roxmltree = "0.20"
 memchr = "2"
 tar = "0.4"
 sha-crypt = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }

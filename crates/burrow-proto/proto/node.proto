@@ -201,6 +201,7 @@ service NodeService {
   rpc PurgeVolume(burrow.api.v1.VolumeRef) returns (burrow.api.v1.DeleteVolumeResponse);
 
   rpc BuildTemplate(NodeBuildRequest) returns (stream burrow.api.v1.BuildLog);
+  rpc ImportDisk(stream burrow.api.v1.ImportDiskInput) returns (burrow.api.v1.ImportDiskResponse);
   rpc ListTemplates(burrow.api.v1.ListTemplatesRequest) returns (burrow.api.v1.ListTemplatesResponse);
   rpc DeleteTemplate(burrow.api.v1.DeleteTemplateRequest) returns (burrow.api.v1.DeleteTemplateResponse);
 

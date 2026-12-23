@@ -449,12 +449,16 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "burrow-proto",
+ "burrow-qcow2",
  "bytes",
  "clap",
+ "flate2",
  "mimalloc",
  "nix 0.32.0",
+ "roxmltree",
  "serde_json",
  "sha1",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -510,6 +514,7 @@ dependencies = [
  "burrow-net",
  "burrow-proto",
  "burrow-proxy",
+ "burrow-qcow2",
  "burrow-store",
  "burrow-vmm",
  "clap",
@@ -719,6 +724,16 @@ dependencies = [
  "tracing",
  "webpki-roots",
  "x509-parser",
+]
+
+[[package]]
+name = "burrow-qcow2"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "ruzstd",
+ "tempfile",
+ "zstd",
 ]
 
 [[package]]
@@ -3697,6 +3712,12 @@ dependencies = [
  "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "roxmltree"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "rtnetlink"

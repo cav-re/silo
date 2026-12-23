@@ -18,6 +18,7 @@ burrow-net = { workspace = true }
 burrow-proxy = { workspace = true }
 burrow-store = { workspace = true }
 burrow-diskread = { workspace = true }
+burrow-qcow2 = { workspace = true }
 tailcat-rs = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

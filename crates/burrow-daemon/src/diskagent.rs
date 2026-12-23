@@ -1,5 +1,5 @@
 //! Finds a Linux disk image's root filesystem, the largest ext4 partition on
-//! the GPT disk, and puts the node's agent into it as a systemd service for a
+//! the GPT or MBR disk, and puts the node's agent into it as a systemd service for a
 //! disk import that asks for it. The filesystem is edited with debugfs at the
 //! partition's offset, so nothing is mounted.
 
@@ -27,7 +27,7 @@ WantedBy=multi-user.target
 const GPT_BYTES: usize = 512 * 34;
 const EXT4_MAGIC: u16 = 0xef53;
 
-/// A partition of a GPT disk.
+/// A partition of a GPT or MBR disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Partition {
     /// Its first byte, and its length in bytes.
@@ -46,7 +46,9 @@ pub async fn root_partition(image: &Path) -> Result<Partition, Status> {
     let io = |err: std::io::Error| Status::internal(format!("reading the disk: {err}"));
     let disk = read_at(image, 0, GPT_BYTES).await.map_err(io)?;
     let mut root: Option<Partition> = None;
-    for partition in partitions(&disk).ok_or_else(|| refuse("the disk has no GPT"))? {
+    for partition in
+        partitions(&disk).ok_or_else(|| refuse("the disk has no GPT or MBR partition table"))?
+    {
         let superblock = read_at(image, partition.offset + 1024, 1024)
             .await
             .map_err(io)?;
@@ -136,7 +138,7 @@ fn mkdirs(dir: &str) -> String {
 fn partitions(disk: &[u8]) -> Option<Vec<Partition>> {
     let header = disk.get(512..512 + 92)?;
     if &header[..8] != b"EFI PART" {
-        return None;
+        return mbr_partitions(disk);
     }
     let entries = u64::from_le_bytes(header[72..80].try_into().ok()?);
     let count = u32::from_le_bytes(header[80..84].try_into().ok()?) as usize;
@@ -156,6 +158,28 @@ fn partitions(disk: &[u8]) -> Option<Vec<Partition>> {
             })
             .collect(),
     )
+}
+
+/// The primary partitions of an MBR disk, as a VM installed to boot by
+/// BIOS often has, named as the kernel names them: the disk signature and
+/// the partition's number. Extended partitions and the partitions inside
+/// them are not read.
+fn mbr_partitions(disk: &[u8]) -> Option<Vec<Partition>> {
+    if disk.get(510..512)? != [0x55, 0xaa] {
+        return None;
+    }
+    let signature = u32::from_le_bytes(disk[440..444].try_into().ok()?);
+    let le = |entry: &[u8], at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap());
+    let partitions: Vec<Partition> = (0..4)
+        .map(|index| (index, &disk[446 + index * 16..446 + (index + 1) * 16]))
+        .filter(|(_, entry)| !matches!(entry[4], 0x00 | 0x05 | 0x0f | 0x85 | 0xee))
+        .map(|(index, entry)| Partition {
+            offset: u64::from(le(entry, 8)) * 512,
+            bytes: u64::from(le(entry, 12)) * 512,
+            partuuid: format!("{signature:08x}-{:02x}", index + 1),
+        })
+        .collect();
+    (!partitions.is_empty()).then_some(partitions)
 }
 
 /// A GUID as GPT stores it, its first three fields little-endian, in the
@@ -260,6 +284,37 @@ mod tests {
             ])
         );
         assert_eq!(partitions(&vec![0; GPT_BYTES]), None);
+    }
+
+    #[test]
+    fn primary_partitions_are_read_from_an_mbr() {
+        let mut disk = vec![0u8; GPT_BYTES];
+        disk[440..444].copy_from_slice(&0x1234_abcdu32.to_le_bytes());
+        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+        for (index, kind, start, sectors) in [
+            (0, 0x83u8, 2048u32, 4096u32),
+            (1, 0x05, 8192, 100),
+            (2, 0x83, 10240, 2048),
+        ] {
+            let entry = &mut disk[446 + index * 16..446 + (index + 1) * 16];
+            entry[4] = kind;
+            entry[8..12].copy_from_slice(&start.to_le_bytes());
+            entry[12..16].copy_from_slice(&sectors.to_le_bytes());
+        }
+        let partition = |offset, bytes, number: &str| Partition {
+            offset,
+            bytes,
+            partuuid: format!("1234abcd-{number}"),
+        };
+        assert_eq!(
+            partitions(&disk),
+            Some(vec![
+                partition(2048 * 512, 4096 * 512, "01"),
+                partition(10240 * 512, 2048 * 512, "03"),
+            ])
+        );
+        disk[510] = 0;
+        assert_eq!(partitions(&disk), None);
     }
 
     #[test]

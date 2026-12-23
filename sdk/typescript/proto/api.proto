@@ -176,6 +176,10 @@ service Burrow {
 
   // Templates: build a reusable guest image by running steps in a sandbox.
   rpc BuildTemplate(BuildTemplateRequest) returns (stream BuildLog);
+  // Streams a disk to the node that builds from it, for a disk source to
+  // name as `upload`: the first message starts the import, chunks follow,
+  // and the last ends it. A stream that ends otherwise leaves nothing.
+  rpc ImportDisk(stream ImportDiskInput) returns (ImportDiskResponse);
   rpc ListTemplates(ListTemplatesRequest) returns (ListTemplatesResponse);
   // One template's builds, tag history and the nodes holding each build.
   rpc GetTemplate(GetTemplateRequest) returns (TemplateDetail);
@@ -791,18 +795,21 @@ message ImageSource {
   repeated string registry_secrets = 2;
 }
 
-// An installed operating system's disk kept as a `disk` template: a GPT
+// An installed operating system's disk kept as a `disk` template: a GPT or MBR
 // disk, raw or qcow2, whose agent runs as a service. The node converts it to
 // a raw image, and the build is distributed to other nodes as any other is.
+// The disk is one of `file`, `url`, `image` and `upload`.
 message DiskSource {
   // The disk's file name in the `imports` directory under `node_id`'s data
-  // directory. One of `file` and `url`.
+  // directory. A qcow2 file's backing files are taken from the same
+  // directory, by file name.
   string file = 1;
   // An HTTPS URL the node downloads the disk from, resuming an interrupted
-  // download. One of `file` and `url`.
+  // download.
   string url = 2;
   // The SHA-256 of the file or the download, as hex. The disk is checked
   // against it, and a download is kept by it for later builds naming it.
+  // Taken with `file` and `url`.
   string sha256 = 3;
   // The OS on the disk: "linux" or "windows". Required.
   string guest_os = 4;
@@ -820,6 +827,53 @@ message DiskSource {
   // disk has to run the agent already, installed as a `windows` source
   // installs it, and is taken as it is.
   bool is_agent_installed = 6;
+  // An OCI image holding the disk as the one file under `/disk`, as a
+  // KubeVirt containerDisk does, `[registry/]repository[:tag|@digest]`.
+  string image = 7;
+  // Secrets holding registry credentials for `image`, as an image source
+  // takes them.
+  repeated string registry_secrets = 8;
+  // A disk streamed with ImportDisk to `node_id`, by the name it returned.
+  // The build removes it once read.
+  string upload = 9;
+}
+
+message ImportDiskInput {
+  oneof input {
+    // First, and only first.
+    ImportDiskStart start = 1;
+    ImportDiskChunk chunk = 2;
+    // Last: the import is complete.
+    ImportDiskEnd end = 3;
+  }
+}
+
+message ImportDiskStart {
+  // The build the disk is for, which places it as BuildTemplate would: on
+  // its `node_id`, or a node its hypervisor, labels and lessee allow. Its
+  // disk source names the OS and boot method and no disk.
+  BuildTemplateRequest build = 1;
+  // The disk's size in bytes as far as it is known, which the node makes
+  // room for before taking any of it. Zero when it is not known.
+  uint64 size_bytes = 2;
+}
+
+// Part of the disk, at its offset. What no chunk covers reads as zeros.
+message ImportDiskChunk {
+  uint64 offset = 1;
+  bytes data = 2;
+}
+
+message ImportDiskEnd {
+  // The disk's size in bytes.
+  uint64 size_bytes = 1;
+}
+
+message ImportDiskResponse {
+  // The node holding the disk, which builds from it.
+  string node_id = 1;
+  // The name a disk source gives as `upload`.
+  string upload = 2;
 }
 
 // Another template, which `steps` run on.

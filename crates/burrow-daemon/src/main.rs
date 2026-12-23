@@ -44,7 +44,6 @@ mod objstore;
 mod oci;
 mod opreport;
 mod publicip;
-mod qcow2;
 mod record;
 mod resizer;
 mod rfb;

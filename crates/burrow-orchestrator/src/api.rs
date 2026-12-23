@@ -4506,9 +4506,8 @@ impl Burrow for ApiService {
         crate::source::validate(&req)?;
         let registry_secrets = match crate::source::of(&req)? {
             Source::Image(image) => image.registry_secrets.clone(),
-            Source::Disk(_) | Source::Template(_) | Source::Ipsw(_) | Source::Windows(_) => {
-                Vec::new()
-            }
+            Source::Disk(disk) => disk.registry_secrets.clone(),
+            Source::Template(_) | Source::Ipsw(_) | Source::Windows(_) => Vec::new(),
         };
         let registry_credentials = self
             .registry_credentials_for(&registry_secrets, &req.lessee)
@@ -4540,17 +4539,7 @@ impl Burrow for ApiService {
         let node_id = match crate::source::held_file(crate::source::of(&req)?) {
             // The file is on one node, which builds from it.
             Some(_) => {
-                let labels = self.0.nodes.labels(&req.node_id);
-                if let Some((key, value)) = req
-                    .node_labels
-                    .iter()
-                    .find(|(key, value)| labels.get(*key) != Some(*value))
-                {
-                    return Err(Status::failed_precondition(format!(
-                        "node {} does not carry the label {key}={value}",
-                        req.node_id
-                    )));
-                }
+                self.require_build_labels(&req.node_id, &req.node_labels)?;
                 req.node_id.clone()
             }
             None => self
@@ -4634,6 +4623,60 @@ impl Burrow for ApiService {
         Ok(Response::new(Box::pin(
             tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
+    }
+
+    /// Places the disk as the build it is for would be placed, and streams
+    /// it to that node.
+    async fn import_disk(
+        &self,
+        req: Request<tonic::Streaming<api::ImportDiskInput>>,
+    ) -> Result<Response<api::ImportDiskResponse>, Status> {
+        use api::import_disk_input::Input;
+        let mut inbound = req.into_inner();
+        let start = match inbound.message().await? {
+            Some(api::ImportDiskInput {
+                input: Some(Input::Start(start)),
+            }) => start,
+            _ => return Err(Status::invalid_argument("an import starts with its start")),
+        };
+        let build = start.build.clone().unwrap_or_default();
+        leases::validate_lessee(&build.lessee)?;
+        let source = match &build.source {
+            Some(source @ Source::Disk(disk))
+                if [&disk.file, &disk.url, &disk.image, &disk.upload]
+                    .iter()
+                    .all(|field| field.is_empty()) =>
+            {
+                source
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "an import's build has a disk source naming no disk",
+                ));
+            }
+        };
+        crate::source::guest(source)?;
+        let node_id = match build.node_id.is_empty() {
+            true => self
+                .0
+                .nodes
+                .place_for(&build_placement(&build))
+                .map_err(placement_status)?,
+            false => {
+                self.require_build_labels(&build.node_id, &build.node_labels)?;
+                build.node_id.clone()
+            }
+        };
+        let mut client = self.node_client(&node_id).await?;
+        let first = api::ImportDiskInput {
+            input: Some(Input::Start(start)),
+        };
+        // A client that fails mid-stream ends it without its end, which the
+        // node takes as an abandoned import.
+        let outbound = tokio_stream::once(first).chain(inbound.map_while(Result::ok));
+        let mut imported = client.import_disk(outbound).await?.into_inner();
+        imported.node_id = node_id;
+        Ok(Response::new(imported))
     }
 
     async fn list_templates(
@@ -5208,6 +5251,27 @@ impl Burrow for ApiService {
 /// the same rules, which keeps chosen and generated ids interchangeable
 /// everywhere downstream.
 /// The status a caller is given for a placement that found nowhere to go.
+impl ApiService {
+    /// Refuses a build on `node_id`, which holds its disk, unless the node
+    /// carries every one of `labels`.
+    fn require_build_labels(
+        &self,
+        node_id: &str,
+        labels: &std::collections::HashMap<String, String>,
+    ) -> Result<(), Status> {
+        let carried = self.0.nodes.labels(node_id);
+        match labels
+            .iter()
+            .find(|(key, value)| carried.get(*key) != Some(*value))
+        {
+            Some((key, value)) => Err(Status::failed_precondition(format!(
+                "node {node_id} does not carry the label {key}={value}"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Where a build can run: on a node holding the template it starts from,
 /// offering the hypervisor it asks for. A restore image is installed only
 /// on a Mac, which is a node offering vz.

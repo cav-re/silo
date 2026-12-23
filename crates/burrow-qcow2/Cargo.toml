@@ -1,0 +1,15 @@
+[package]
+name = "burrow-qcow2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2 = { workspace = true }
+# Pure Rust, so the command line builds for every platform without a C
+# toolchain for zstd.
+ruzstd = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+zstd = { workspace = true }

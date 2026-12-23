@@ -1606,6 +1606,26 @@ impl NodeService for NodeApi {
         )))
     }
 
+    async fn import_disk(
+        &self,
+        req: Request<tonic::Streaming<api::ImportDiskInput>>,
+    ) -> Result<Response<api::ImportDiskResponse>, Status> {
+        let mut inbound = req.into_inner();
+        let start = match inbound.message().await? {
+            Some(api::ImportDiskInput {
+                input: Some(api::import_disk_input::Input::Start(start)),
+            }) => start,
+            _ => return Err(Status::invalid_argument("an import starts with its start")),
+        };
+        let upload =
+            crate::template::from_disk::receive(&self.sandboxes, &self.data_dir, &start, inbound)
+                .await?;
+        Ok(Response::new(api::ImportDiskResponse {
+            node_id: self.node_id(),
+            upload,
+        }))
+    }
+
     async fn list_templates(
         &self,
         _req: Request<api::ListTemplatesRequest>,

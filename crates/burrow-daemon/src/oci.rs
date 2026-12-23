@@ -1319,21 +1319,25 @@ fn sniff(layer: &Path) -> std::io::Result<Compression> {
 }
 
 pub(crate) fn unpack_layer(layer: &Path, dest: &Path) -> std::io::Result<()> {
+    apply_entries(layer_archive(layer)?, dest)
+}
+
+/// A layer's tar archive, decompressed as its bytes say.
+pub(crate) fn layer_archive(
+    layer: &Path,
+) -> std::io::Result<tar::Archive<Budgeted<Box<dyn std::io::Read>>>> {
     let file = std::fs::File::open(layer)?;
-    match sniff(layer)? {
-        Compression::Gzip => apply_entries(
-            tar::Archive::new(Budgeted::new(flate2::read::GzDecoder::new(file))),
-            dest,
-        ),
+    let reader: Box<dyn std::io::Read> = match sniff(layer)? {
+        Compression::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
         // A pure-Rust decoder, so the cross-compiled node build needs no C
         // toolchain for a format most registries do not use yet.
-        Compression::Zstd => {
-            let decoder = ruzstd::decoding::StreamingDecoder::new(file)
-                .map_err(|err| std::io::Error::other(format!("zstd layer: {err}")))?;
-            apply_entries(tar::Archive::new(Budgeted::new(decoder)), dest)
-        }
-        Compression::None => apply_entries(tar::Archive::new(Budgeted::new(file)), dest),
-    }
+        Compression::Zstd => Box::new(
+            ruzstd::decoding::StreamingDecoder::new(file)
+                .map_err(|err| std::io::Error::other(format!("zstd layer: {err}")))?,
+        ),
+        Compression::None => Box::new(file),
+    };
+    Ok(tar::Archive::new(Budgeted::new(reader)))
 }
 
 /// A reader that refuses to produce more than [`MAX_LAYER_UNPACKED`] bytes.
@@ -1341,7 +1345,7 @@ pub(crate) fn unpack_layer(layer: &Path, dest: &Path) -> std::io::Result<()> {
 /// The cap is on the *decompressed* stream, which is the only place it means
 /// anything: the compressed body is bounded at download time and says nothing
 /// about what it expands to.
-struct Budgeted<R> {
+pub(crate) struct Budgeted<R> {
     inner: R,
     remaining: u64,
 }

@@ -632,6 +632,8 @@ pub mod from_disk {
     pub const IMPORTS_DIR: &str = "imports";
     /// Where a node keeps disks it downloaded, by checksum.
     const DOWNLOADS_DIR: &str = "downloads";
+    /// Where a node keeps disks streamed to it until a build reads one.
+    const UPLOADS_DIR: &str = "uploads";
 
     /// The request's disk source.
     fn source(request: &api::BuildTemplateRequest) -> Result<&api::DiskSource, Status> {
@@ -661,29 +663,45 @@ pub mod from_disk {
                 "a disk source takes no steps; the disk is the whole image",
             ));
         }
-        match (disk.file.as_str(), disk.url.as_str()) {
-            ("", "") => {
+        let named = [&disk.file, &disk.url, &disk.image, &disk.upload]
+            .iter()
+            .filter(|field| !field.is_empty())
+            .count();
+        match named {
+            0 => {
                 return Err(Status::invalid_argument(
-                    "a disk source names a file or a url",
+                    "a disk source names a file, a url, an image or an upload",
                 ));
             }
-            (file, "") if super::validate_name(file).is_err() => {
-                return Err(Status::invalid_argument(format!(
-                    "disk.file {file:?} names a file in the node's {IMPORTS_DIR} directory, not \
-                     a path"
-                )));
-            }
-            ("", url) if !url.starts_with("https://") || url.chars().any(char::is_whitespace) => {
-                return Err(Status::invalid_argument(format!(
-                    "disk.url {url:?} is not an https URL"
-                )));
-            }
-            (_, "") | ("", _) => {}
+            1 => {}
             _ => {
                 return Err(Status::invalid_argument(
-                    "disk.file and disk.url are two disks; give one",
+                    "a disk source names one of a file, a url, an image and an upload",
                 ));
             }
+        }
+        if !disk.file.is_empty() && super::validate_name(&disk.file).is_err() {
+            return Err(Status::invalid_argument(format!(
+                "disk.file {:?} names a file in the node's {IMPORTS_DIR} directory, not a path",
+                disk.file
+            )));
+        }
+        if !disk.url.is_empty()
+            && (!disk.url.starts_with("https://") || disk.url.chars().any(char::is_whitespace))
+        {
+            return Err(Status::invalid_argument(format!(
+                "disk.url {:?} is not an https URL",
+                disk.url
+            )));
+        }
+        if !disk.upload.is_empty() && uuid::Uuid::parse_str(&disk.upload).is_err() {
+            return Err(Status::invalid_argument(format!(
+                "disk.upload {:?} is not a disk imported to this node",
+                disk.upload
+            )));
+        }
+        if !disk.image.is_empty() {
+            crate::oci::Reference::parse(&disk.image)?;
         }
         if !disk.sha256.is_empty() && !burrow_common::windows::is_sha256(&disk.sha256) {
             return Err(Status::invalid_argument(format!(
@@ -766,15 +784,23 @@ pub mod from_disk {
         Ok(environment)
     }
 
+    /// What pulling a disk held in an OCI image takes.
+    pub(crate) struct Puller<'a> {
+        pub manager: &'a crate::sandbox::SandboxManager,
+        pub credentials: &'a crate::oci::auth::Store,
+        pub insecure: &'a [String],
+    }
+
     /// Builds the disk `request` names and publishes it, with the Linux
     /// agent at `agent` installed in it unless the disk runs one already.
     pub(crate) async fn import(
-        manager: &crate::sandbox::SandboxManager,
+        puller: &Puller<'_>,
         data_dir: &Path,
         request: &api::BuildTemplateRequest,
         agent: &Path,
         tx: &LogTx,
     ) -> Result<Built, Status> {
+        let manager = puller.manager;
         let environment = plan(request, "")?;
         let (default, guest_os) = environment.machine()?;
         let hypervisor = super::chosen_hypervisor(manager, &request.hypervisor, default.as_str())?;
@@ -789,23 +815,63 @@ pub mod from_disk {
             burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::Vz => None,
         };
         let agent = installs_agent(guest_os, source(request)?).then_some(agent);
-        stage(data_dir, request, &environment, kernel.as_ref(), agent, tx).await
+        stage(
+            data_dir,
+            request,
+            &environment,
+            kernel.as_ref(),
+            agent,
+            Some(puller),
+            tx,
+        )
+        .await
     }
 
-    /// The disk file the build reads, and whether it is a download to remove
-    /// afterwards: one kept under no checksum the caller gave, which no later
-    /// build could name.
+    /// The disk file a build reads.
+    struct Fetched {
+        path: PathBuf,
+        /// Removed once read: an upload, a disk taken out of an image, or a
+        /// download kept under no checksum the caller gave, which no later
+        /// build could name.
+        is_discarded: bool,
+        /// Where a qcow2 disk's backing files are, by file name, if it may
+        /// have any.
+        backing_dir: Option<PathBuf>,
+    }
+
     async fn fetch(
         data_dir: &Path,
         disk: &api::DiskSource,
+        puller: Option<&Puller<'_>>,
         tx: &LogTx,
-    ) -> Result<(PathBuf, bool), Status> {
+    ) -> Result<Fetched, Status> {
         let say = |line: String| {
             let _ = tx.try_send(event(api::build_log::Event::Stdout(
                 format!("{line}\n").into_bytes(),
             )));
         };
         let sha256 = (!disk.sha256.is_empty()).then(|| disk.sha256.to_ascii_lowercase());
+        if !disk.upload.is_empty() {
+            let path = data_dir
+                .join(UPLOADS_DIR)
+                .join(format!("{}.raw", disk.upload));
+            if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                return Err(Status::not_found(format!(
+                    "no disk {} was imported to this node, or a build has read it already",
+                    disk.upload
+                )));
+            }
+            return Ok(Fetched {
+                path,
+                is_discarded: true,
+                backing_dir: None,
+            });
+        }
+        if !disk.image.is_empty() {
+            let puller = puller
+                .ok_or_else(|| Status::internal("no registry to pull the disk image from"))?;
+            return from_image(data_dir, &disk.image, puller, tx).await;
+        }
         if disk.url.is_empty() {
             let dir = data_dir.join(IMPORTS_DIR);
             let path = dir.join(&disk.file);
@@ -832,7 +898,11 @@ pub mod from_disk {
                     )));
                 }
             }
-            return Ok((path, false));
+            return Ok(Fetched {
+                path,
+                is_discarded: false,
+                backing_dir: Some(dir),
+            });
         }
         let _ = tx
             .send(event(api::build_log::Event::Step(format!(
@@ -849,13 +919,258 @@ pub mod from_disk {
             &say,
         )
         .await?;
-        Ok((path, sha256.is_none()))
+        Ok(Fetched {
+            path,
+            is_discarded: sha256.is_none(),
+            backing_dir: None,
+        })
+    }
+
+    /// Pulls `image` and takes out the disk it holds under `/disk`, as a
+    /// KubeVirt containerDisk does.
+    async fn from_image(
+        data_dir: &Path,
+        image: &str,
+        puller: &Puller<'_>,
+        tx: &LogTx,
+    ) -> Result<Fetched, Status> {
+        let reference = crate::oci::Reference::parse(image)?;
+        let mut progress = |line: String| {
+            let _ = tx.try_send(event(api::build_log::Event::Step(line)));
+        };
+        let pulled = crate::oci::pull(
+            &reference,
+            data_dir,
+            puller.credentials,
+            puller.insecure,
+            Some(puller.manager),
+            &mut progress,
+        )
+        .await?;
+        let dir = data_dir.join(DOWNLOADS_DIR);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|err| Status::internal(format!("{}: {err}", dir.display())))?;
+        let path = dir.join(format!("image-disk-{}", uuid::Uuid::new_v4()));
+        let _ = tx.try_send(event(api::build_log::Event::Step(format!(
+            "taking the disk out of {image}"
+        ))));
+        let (layers, dest) = (pulled.layers, path.clone());
+        let taken = tokio::task::spawn_blocking(move || disk_in_layers(&layers, &dest))
+            .await
+            .map_err(|err| Status::internal(format!("taking the disk out did not run: {err}")))?;
+        match taken {
+            Ok(Some(name)) => {
+                let _ = tx.try_send(event(api::build_log::Event::Stdout(
+                    format!("the disk is /disk/{name}\n").into_bytes(),
+                )));
+                Ok(Fetched {
+                    path,
+                    is_discarded: true,
+                    backing_dir: None,
+                })
+            }
+            Ok(None) => Err(Status::invalid_argument(format!(
+                "{image} holds no file under /disk; a disk image holds its disk there"
+            ))),
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&path).await;
+                Err(match err.kind() {
+                    std::io::ErrorKind::InvalidData => {
+                        Status::invalid_argument(format!("{image}: {err}"))
+                    }
+                    _ => Status::internal(format!("taking the disk out of {image}: {err}")),
+                })
+            }
+        }
+    }
+
+    /// Writes the one file under `disk/` that `layers`, applied in order,
+    /// leave to `dest`, and returns its name; `None` if they leave none.
+    fn disk_in_layers(layers: &[PathBuf], dest: &Path) -> std::io::Result<Option<String>> {
+        use std::path::Component;
+        let mut deleted = std::collections::HashSet::new();
+        for layer in layers.iter().rev() {
+            let mut found: Option<String> = None;
+            let mut is_opaque = false;
+            let mut archive = crate::oci::layer_archive(layer)?;
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                let path = entry.path()?.into_owned();
+                let mut parts = path
+                    .components()
+                    .filter(|part| !matches!(part, Component::CurDir | Component::RootDir));
+                let (Some(dir), Some(name), None) = (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                if dir.as_os_str() != "disk" {
+                    continue;
+                }
+                let name = name.as_os_str().to_string_lossy().into_owned();
+                if name == ".wh..wh..opq" {
+                    is_opaque = true;
+                    continue;
+                }
+                if let Some(gone) = name.strip_prefix(".wh.") {
+                    deleted.insert(gone.to_string());
+                    continue;
+                }
+                if !entry.header().entry_type().is_file() || deleted.contains(&name) {
+                    continue;
+                }
+                if let Some(first) = &found {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("/disk holds {first} and {name}; a disk image holds one disk"),
+                    ));
+                }
+                let mut out = std::fs::File::create(dest)?;
+                std::io::copy(&mut entry, &mut out)?;
+                out.sync_all()?;
+                found = Some(name);
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+            if is_opaque {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Takes a disk streamed to this node: chunks at their offsets, then
+    /// its size, into a file a build names by the name returned. Room for
+    /// the size the start gives is made first, and an import that ends
+    /// without its end leaves nothing.
+    pub(crate) async fn receive(
+        manager: &crate::sandbox::SandboxManager,
+        data_dir: &Path,
+        start: &api::ImportDiskStart,
+        mut inbound: impl tokio_stream::Stream<Item = Result<api::ImportDiskInput, Status>> + Unpin,
+    ) -> Result<String, Status> {
+        let dir = data_dir.join(UPLOADS_DIR);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|err| Status::internal(format!("{}: {err}", dir.display())))?;
+        sweep_uploads(&dir).await;
+        if start.size_bytes > 0 {
+            manager
+                .make_disk_room("importing a disk", start.size_bytes, &[])
+                .await?;
+        }
+        write_upload(&dir, &mut inbound).await
+    }
+
+    async fn write_upload(
+        dir: &Path,
+        inbound: &mut (impl tokio_stream::Stream<Item = Result<api::ImportDiskInput, Status>> + Unpin),
+    ) -> Result<String, Status> {
+        use api::import_disk_input::Input;
+        use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+        use tokio_stream::StreamExt as _;
+        let name = uuid::Uuid::new_v4().to_string();
+        let partial = dir.join(format!("{name}.partial"));
+        let io = |err: std::io::Error| Status::internal(format!("writing the disk: {err}"));
+        let received = async {
+            let mut file = tokio::fs::File::create(&partial).await.map_err(io)?;
+            let (mut end, mut written) = (None, 0u64);
+            while let Some(input) = inbound.next().await {
+                match (input?.input, end) {
+                    (Some(Input::Chunk(chunk)), None) => {
+                        file.seek(std::io::SeekFrom::Start(chunk.offset))
+                            .await
+                            .map_err(io)?;
+                        file.write_all(&chunk.data).await.map_err(io)?;
+                        written = written.max(chunk.offset + chunk.data.len() as u64);
+                    }
+                    (Some(Input::End(last)), None) => end = Some(last.size_bytes),
+                    _ => {
+                        return Err(Status::invalid_argument(
+                            "an import is its start, chunks and its end, in that order",
+                        ));
+                    }
+                }
+            }
+            let size = end.ok_or_else(|| Status::aborted("the import ended before its end"))?;
+            if written > size || size == 0 || !size.is_multiple_of(512) {
+                return Err(Status::invalid_argument(format!(
+                    "a {size} byte disk is not whole 512-byte sectors holding the {written} \
+                     bytes sent"
+                )));
+            }
+            file.set_len(size).await.map_err(io)?;
+            file.sync_all().await.map_err(io)?;
+            tokio::fs::rename(&partial, dir.join(format!("{name}.raw")))
+                .await
+                .map_err(io)?;
+            Ok(name)
+        }
+        .await;
+        if received.is_err() {
+            let _ = tokio::fs::remove_file(&partial).await;
+        }
+        received
+    }
+
+    /// Removes imports no build read within a day.
+    async fn sweep_uploads(dir: &Path) {
+        let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+            return;
+        };
+        let day = std::time::Duration::from_secs(24 * 3600);
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let stale = entry
+                .metadata()
+                .await
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > day));
+            if stale {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
+
+    /// The backing file `backing` names, by its file name in `dir`.
+    fn backing_in(dir: Option<&Path>, backing: &burrow_qcow2::Backing) -> std::io::Result<PathBuf> {
+        let invalid =
+            |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        let dir = dir.ok_or_else(|| {
+            invalid(format!(
+                "the image has a backing file {:?}; give a standalone image",
+                backing.name
+            ))
+        })?;
+        let name = Path::new(&backing.name)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| super::validate_name(name).is_ok())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "the backing file {:?} has no file name",
+                    backing.name
+                ))
+            })?;
+        match dir.join(name) {
+            path if path.is_file() => Ok(path),
+            _ => Err(invalid(format!(
+                "the backing file {name} is not in {}",
+                dir.display()
+            ))),
+        }
     }
 
     /// Writes the disk at `from` to `image` as a raw disk: converted from
-    /// qcow2, or cloned as it is.
-    async fn write_raw(from: &Path, image: &Path, tx: &LogTx) -> Result<(), Status> {
-        let qcow2 = crate::qcow2::is_qcow2(from)
+    /// qcow2, through its backing files in `backing_dir` where it may have
+    /// any, or cloned as it is.
+    async fn write_raw(
+        from: &Path,
+        backing_dir: Option<&Path>,
+        image: &Path,
+        tx: &LogTx,
+    ) -> Result<(), Status> {
+        let qcow2 = burrow_qcow2::is_qcow2(from)
             .map_err(|err| Status::internal(format!("reading {}: {err}", from.display())))?;
         if qcow2 {
             let _ = tx
@@ -864,8 +1179,12 @@ pub mod from_disk {
                 )))
                 .await;
             let (from, image, tx) = (from.to_path_buf(), image.to_path_buf(), tx.clone());
+            let backing_dir = backing_dir.map(Path::to_path_buf);
             return tokio::task::spawn_blocking(move || {
-                crate::qcow2::convert(&from, &image, &mut |done| {
+                let mut disk = burrow_qcow2::Image::open_chain(&from, None, &mut |_, backing| {
+                    backing_in(backing_dir.as_deref(), backing)
+                })?;
+                burrow_qcow2::convert(&mut disk, &image, &mut |done| {
                     if done % 10 == 0 {
                         let _ = tx.try_send(event(api::build_log::Event::Stdout(
                             format!("converted {done}%\n").into_bytes(),
@@ -906,14 +1225,27 @@ pub mod from_disk {
         environment: &crate::oci::ImageEnvironment,
         kernel: Option<&super::KernelSource>,
         agent: Option<&Path>,
+        puller: Option<&Puller<'_>>,
         tx: &LogTx,
     ) -> Result<Built, Status> {
         let disk = source(request)?;
-        let (from, is_discarded) = fetch(data_dir, disk, tx).await?;
-        let staging = super::staging_dir(data_dir, "disk").await?;
+        let Fetched {
+            path: from,
+            is_discarded,
+            backing_dir,
+        } = fetch(data_dir, disk, puller, tx).await?;
+        let staging = match super::staging_dir(data_dir, "disk").await {
+            Ok(staging) => staging,
+            Err(err) => {
+                if is_discarded {
+                    let _ = tokio::fs::remove_file(&from).await;
+                }
+                return Err(err);
+            }
+        };
         let imported = async {
             let image = staging.join(crate::rootdisk::IMAGE);
-            write_raw(&from, &image, tx).await?;
+            write_raw(&from, backing_dir.as_deref(), &image, tx).await?;
             let bytes = tokio::fs::metadata(&image)
                 .await
                 .map_err(|err| Status::internal(format!("the disk: {err}")))?
@@ -1193,6 +1525,242 @@ pub mod from_disk {
             );
         }
 
+        /// A disk is one of a file, a url, an image and an upload, and an
+        /// upload is named as ImportDisk names it.
+        #[test]
+        fn a_disk_source_names_one_disk() {
+            let linux = |disk: api::DiskSource| {
+                plan(
+                    &with(api::DiskSource {
+                        guest_os: "linux".into(),
+                        ..disk
+                    }),
+                    "",
+                )
+                .map(drop)
+                .map_err(|err| err.code())
+            };
+            let upload = uuid::Uuid::new_v4().to_string();
+            for disk in [
+                api::DiskSource {
+                    image: "quay.io/containerdisks/fedora:40".into(),
+                    ..Default::default()
+                },
+                api::DiskSource {
+                    upload: upload.clone(),
+                    ..Default::default()
+                },
+            ] {
+                assert_eq!(linux(disk), Ok(()));
+            }
+            for disk in [
+                api::DiskSource {
+                    upload: "../../etc/passwd".into(),
+                    ..Default::default()
+                },
+                api::DiskSource {
+                    image: "quay.io/containerdisks/fedora:40".into(),
+                    upload,
+                    ..Default::default()
+                },
+                api::DiskSource {
+                    image: "quay.io/containerdisks/fedora:40".into(),
+                    file: "noble.raw".into(),
+                    ..Default::default()
+                },
+            ] {
+                assert_eq!(
+                    linux(disk.clone()),
+                    Err(tonic::Code::InvalidArgument),
+                    "{disk:?}"
+                );
+            }
+        }
+
+        fn layer(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
+            let file = std::fs::File::create(path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            for (name, data) in entries {
+                let mut header = tar::Header::new_gnu();
+                match data {
+                    Some(data) => {
+                        header.set_entry_type(tar::EntryType::Regular);
+                        header.set_size(data.len() as u64);
+                        header.set_mode(0o644);
+                        header.set_cksum();
+                        tar.append_data(&mut header, name, *data).unwrap();
+                    }
+                    None => {
+                        header.set_entry_type(tar::EntryType::Directory);
+                        header.set_size(0);
+                        header.set_mode(0o755);
+                        header.set_cksum();
+                        tar.append_data(&mut header, name, std::io::empty())
+                            .unwrap();
+                    }
+                }
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+
+        /// The disk is the one file under /disk the layers leave, as a
+        /// KubeVirt containerDisk holds it; a later layer's copy or
+        /// deletion wins, and two disks are refused.
+        #[test]
+        fn a_container_disk_is_the_one_file_under_disk() {
+            let dir = tempfile::tempdir().unwrap();
+            let (base, top, dest) = (
+                dir.path().join("base.tar.gz"),
+                dir.path().join("top.tar.gz"),
+                dir.path().join("disk"),
+            );
+            layer(
+                &base,
+                &[
+                    ("disk/", None),
+                    ("disk/old.qcow2", Some(b"old")),
+                    ("etc/hostname", Some(b"x")),
+                ],
+            );
+            layer(&top, &[("./disk/fedora.qcow2", Some(b"new"))]);
+            assert_eq!(
+                disk_in_layers(std::slice::from_ref(&base), &dest)
+                    .unwrap()
+                    .as_deref(),
+                Some("old.qcow2")
+            );
+            assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+            assert_eq!(
+                disk_in_layers(&[base.clone(), top.clone()], &dest)
+                    .unwrap()
+                    .as_deref(),
+                Some("fedora.qcow2")
+            );
+            assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+            layer(&top, &[("disk/.wh.old.qcow2", Some(b""))]);
+            assert_eq!(
+                disk_in_layers(&[base.clone(), top.clone()], &dest).unwrap(),
+                None
+            );
+            layer(
+                &top,
+                &[("disk/a.img", Some(b"a")), ("disk/b.img", Some(b"b"))],
+            );
+            let err = disk_in_layers(&[base, top], &dest).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        }
+
+        fn chunk(offset: u64, data: &[u8]) -> Result<api::ImportDiskInput, Status> {
+            Ok(api::ImportDiskInput {
+                input: Some(api::import_disk_input::Input::Chunk(api::ImportDiskChunk {
+                    offset,
+                    data: data.to_vec(),
+                })),
+            })
+        }
+
+        fn end(size_bytes: u64) -> Result<api::ImportDiskInput, Status> {
+            Ok(api::ImportDiskInput {
+                input: Some(api::import_disk_input::Input::End(api::ImportDiskEnd {
+                    size_bytes,
+                })),
+            })
+        }
+
+        /// An import writes its chunks where they go and its size last, and
+        /// a build reads it once and removes it. One cut short leaves
+        /// nothing.
+        #[tokio::test]
+        async fn an_upload_is_written_sparse_and_read_once() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join(UPLOADS_DIR);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut inbound = tokio_stream::iter(vec![
+                chunk(4096, &[7; 512]),
+                chunk(0, &[1; 512]),
+                end(1 << 20),
+            ]);
+            let name = write_upload(&dir, &mut inbound).await.unwrap();
+            let written = std::fs::read(dir.join(format!("{name}.raw"))).unwrap();
+            let mut want = vec![0u8; 1 << 20];
+            want[..512].fill(1);
+            want[4096..4608].fill(7);
+            assert_eq!(written, want);
+
+            for inputs in [
+                vec![chunk(0, &[1; 512])],
+                vec![chunk(0, &[1; 1024]), end(512)],
+                vec![end(512), chunk(0, &[1; 512])],
+                vec![chunk(0, &[1; 512]), Err(Status::cancelled("gone"))],
+            ] {
+                let mut inbound = tokio_stream::iter(inputs);
+                assert!(write_upload(&dir, &mut inbound).await.is_err());
+            }
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let source = api::DiskSource {
+                upload: name.clone(),
+                ..disk("", "windows")
+            };
+            let fetched = fetch(root.path(), &source, None, &tx).await.unwrap();
+            assert!(fetched.is_discarded);
+            let built = stage(
+                root.path(),
+                &with(api::DiskSource {
+                    upload: name.clone(),
+                    ..disk("", "windows")
+                }),
+                &windows_environment(),
+                None,
+                None,
+                None,
+                &tx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                std::fs::read(
+                    super::super::builds_dir(root.path())
+                        .join(&built.key)
+                        .join(crate::rootdisk::IMAGE)
+                )
+                .unwrap(),
+                want
+            );
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            let err = fetch(root.path(), &source, None, &tx).await.err().unwrap();
+            assert_eq!(err.code(), tonic::Code::NotFound);
+        }
+
+        /// A qcow2 file in the imports directory takes its backing files
+        /// from there by file name, and a download takes none.
+        #[test]
+        fn backing_files_are_taken_from_the_imports_directory_by_name() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("base.qcow2"), b"").unwrap();
+            let backing = |name: &str| burrow_qcow2::Backing {
+                name: name.into(),
+                format: None,
+            };
+            assert_eq!(
+                backing_in(
+                    Some(dir.path()),
+                    &backing("/var/lib/libvirt/images/base.qcow2")
+                )
+                .unwrap(),
+                dir.path().join("base.qcow2")
+            );
+            for name in ["missing.qcow2", "/", ".."] {
+                assert!(
+                    backing_in(Some(dir.path()), &backing(name)).is_err(),
+                    "{name}"
+                );
+            }
+            assert!(backing_in(None, &backing("base.qcow2")).is_err());
+        }
+
         fn windows_environment() -> crate::oci::ImageEnvironment {
             crate::oci::ImageEnvironment {
                 cmd: vec!["cmd.exe".into()],
@@ -1217,6 +1785,7 @@ pub mod from_disk {
                 &a,
                 &request("win.raw"),
                 &windows_environment(),
+                None,
                 None,
                 None,
                 &tx,
@@ -1267,15 +1836,24 @@ pub mod from_disk {
                 })),
                 ..request("win.raw")
             };
-            let err = stage(root.path(), &wrong, &windows_environment(), None, None, &tx)
-                .await
-                .err()
-                .unwrap();
+            let err = stage(
+                root.path(),
+                &wrong,
+                &windows_environment(),
+                None,
+                None,
+                None,
+                &tx,
+            )
+            .await
+            .err()
+            .unwrap();
             assert_eq!(err.code(), tonic::Code::DataLoss, "{err}");
             let err = stage(
                 root.path(),
                 &request("odd.raw"),
                 &windows_environment(),
+                None,
                 None,
                 None,
                 &tx,
@@ -1288,6 +1866,7 @@ pub mod from_disk {
                 root.path(),
                 &request("gone.raw"),
                 &windows_environment(),
+                None,
                 None,
                 None,
                 &tx,
@@ -1322,7 +1901,12 @@ pub async fn build(
             crate::winbuild::build(&manager, &data_dir, &request, &tx).await
         }
         Some(Source::Disk(_)) => {
-            from_disk::import(&manager, &data_dir, &request, &guest_binary, &tx).await
+            let puller = from_disk::Puller {
+                manager: &manager,
+                credentials: &credentials,
+                insecure: &insecure,
+            };
+            from_disk::import(&puller, &data_dir, &request, &guest_binary, &tx).await
         }
         // A macOS template is a whole installed machine, not a rootfs, and is
         // neither captured nor warmed like one.

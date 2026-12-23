@@ -382,6 +382,11 @@ class BurrowStub:
                 request_serializer=api__pb2.BuildTemplateRequest.SerializeToString,
                 response_deserializer=api__pb2.BuildLog.FromString,
                 _registered_method=True)
+        self.ImportDisk = channel.stream_unary(
+                '/burrow.api.v1.Burrow/ImportDisk',
+                request_serializer=api__pb2.ImportDiskInput.SerializeToString,
+                response_deserializer=api__pb2.ImportDiskResponse.FromString,
+                _registered_method=True)
         self.ListTemplates = channel.unary_unary(
                 '/burrow.api.v1.Burrow/ListTemplates',
                 request_serializer=api__pb2.ListTemplatesRequest.SerializeToString,
@@ -978,6 +983,15 @@ class BurrowServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ImportDisk(self, request_iterator, context):
+        """Streams a disk to the node that builds from it, for a disk source to
+        name as `upload`: the first message starts the import, chunks follow,
+        and the last ends it. A stream that ends otherwise leaves nothing.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def ListTemplates(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -1450,6 +1464,11 @@ def add_BurrowServicer_to_server(servicer, server):
                     servicer.BuildTemplate,
                     request_deserializer=api__pb2.BuildTemplateRequest.FromString,
                     response_serializer=api__pb2.BuildLog.SerializeToString,
+            ),
+            'ImportDisk': grpc.stream_unary_rpc_method_handler(
+                    servicer.ImportDisk,
+                    request_deserializer=api__pb2.ImportDiskInput.FromString,
+                    response_serializer=api__pb2.ImportDiskResponse.SerializeToString,
             ),
             'ListTemplates': grpc.unary_unary_rpc_method_handler(
                     servicer.ListTemplates,
@@ -3402,6 +3421,33 @@ class Burrow:
             '/burrow.api.v1.Burrow/BuildTemplate',
             api__pb2.BuildTemplateRequest.SerializeToString,
             api__pb2.BuildLog.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ImportDisk(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/burrow.api.v1.Burrow/ImportDisk',
+            api__pb2.ImportDiskInput.SerializeToString,
+            api__pb2.ImportDiskResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -82,11 +82,12 @@ pub(crate) fn default_hypervisor(source: &Source) -> &'static str {
     }
 }
 
-/// The file a source takes from a node's imports directory, with the field
-/// naming it.
+/// The file a source takes from one node, its imports directory or an
+/// upload to it, with the field naming it.
 pub(crate) fn held_file(source: &Source) -> Option<(&'static str, &str)> {
     match source {
         Source::Disk(disk) if !disk.file.is_empty() => Some(("disk.file", &disk.file)),
+        Source::Disk(disk) if !disk.upload.is_empty() => Some(("disk.upload", &disk.upload)),
         Source::Windows(windows) if !windows.iso_file.is_empty() => {
             Some(("windows.iso_file", &windows.iso_file))
         }
@@ -163,19 +164,51 @@ pub(crate) fn validate(req: &api::BuildTemplateRequest) -> Result<(), Status> {
             }
         }
         Source::Disk(disk) => {
-            match (disk.file.as_str(), disk.url.as_str()) {
-                ("", "") => return invalid("a disk source names a file or a url".into()),
-                (file, "") if burrow_common::build::validate_name(file).is_err() => {
+            let named: Vec<&str> = [
+                ("file", &disk.file),
+                ("url", &disk.url),
+                ("image", &disk.image),
+                ("upload", &disk.upload),
+            ]
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(field, _)| field)
+            .collect();
+            match named.as_slice() {
+                [] => {
+                    return invalid(
+                        "a disk source names a file, a url, an image or an upload".into(),
+                    );
+                }
+                [_] => {}
+                [..] => {
                     return invalid(format!(
-                        "disk.file {file:?} names a file in the node's imports directory, not a \
-                         path"
+                        "disk.{} are {} disks; give one",
+                        named.join(" and disk."),
+                        named.len()
                     ));
                 }
-                ("", url) if !is_https_url(url) => {
-                    return invalid(format!("disk.url {url:?} is not an https URL"));
-                }
-                (_, "") | ("", _) => {}
-                _ => return invalid("disk.file and disk.url are two disks; give one".into()),
+            }
+            if !disk.file.is_empty() && burrow_common::build::validate_name(&disk.file).is_err() {
+                return invalid(format!(
+                    "disk.file {:?} names a file in the node's imports directory, not a path",
+                    disk.file
+                ));
+            }
+            if !disk.url.is_empty() && !is_https_url(&disk.url) {
+                return invalid(format!("disk.url {:?} is not an https URL", disk.url));
+            }
+            if !disk.upload.is_empty() && uuid::Uuid::parse_str(&disk.upload).is_err() {
+                return invalid(format!(
+                    "disk.upload {:?} is not a name ImportDisk returned",
+                    disk.upload
+                ));
+            }
+            if !disk.sha256.is_empty() && disk.file.is_empty() && disk.url.is_empty() {
+                return invalid("disk.sha256 is taken with disk.file or disk.url".into());
+            }
+            if !disk.registry_secrets.is_empty() && disk.image.is_empty() {
+                return invalid("disk.registry_secrets is taken with disk.image".into());
             }
             if !disk.sha256.is_empty() && !is_sha256(&disk.sha256) {
                 return invalid(format!(
@@ -279,8 +312,8 @@ pub(crate) fn validate(req: &api::BuildTemplateRequest) -> Result<(), Status> {
         }
         (None, false) => {
             return invalid(
-                "node_id is taken only with disk.file or windows.iso_file; other builds are \
-                 placed"
+                "node_id is taken only with disk.file, disk.upload or windows.iso_file; other \
+                 builds are placed"
                     .into(),
             );
         }
@@ -537,6 +570,29 @@ mod tests {
                 guest_os: "linux".into(),
                 ..Default::default()
             }),
+            Source::Disk(api::DiskSource {
+                image: "quay.io/containerdisks/fedora:40".into(),
+                upload: uuid::Uuid::new_v4().to_string(),
+                guest_os: "linux".into(),
+                ..Default::default()
+            }),
+            Source::Disk(api::DiskSource {
+                upload: "../disk.raw".into(),
+                guest_os: "linux".into(),
+                ..Default::default()
+            }),
+            Source::Disk(api::DiskSource {
+                image: "quay.io/containerdisks/fedora:40".into(),
+                sha256: "a".repeat(64),
+                guest_os: "linux".into(),
+                ..Default::default()
+            }),
+            Source::Disk(api::DiskSource {
+                url: "https://example.com/disk.raw".into(),
+                registry_secrets: vec!["quay".into()],
+                guest_os: "linux".into(),
+                ..Default::default()
+            }),
             disk("", ""),
             disk("macos", ""),
             Source::Template(api::TemplateSource::default()),
@@ -582,7 +638,12 @@ mod tests {
             iso_file: "w.iso".into(),
             ..Default::default()
         });
-        for source in [file, iso] {
+        let upload = Source::Disk(api::DiskSource {
+            upload: uuid::Uuid::new_v4().to_string(),
+            guest_os: "linux".into(),
+            ..Default::default()
+        });
+        for source in [file, iso, upload] {
             assert_eq!(code(&request(source.clone())), tonic::Code::InvalidArgument);
             assert_eq!(
                 code(&api::BuildTemplateRequest {
@@ -592,7 +653,19 @@ mod tests {
                 tonic::Code::Ok
             );
         }
-        for source in [image(&["alpine"]), disk("linux", ""), windows()] {
+        let container_disk = Source::Disk(api::DiskSource {
+            image: "quay.io/containerdisks/fedora:40".into(),
+            registry_secrets: vec!["quay".into()],
+            guest_os: "linux".into(),
+            ..Default::default()
+        });
+        assert_eq!(code(&request(container_disk.clone())), tonic::Code::Ok);
+        for source in [
+            image(&["alpine"]),
+            disk("linux", ""),
+            windows(),
+            container_disk,
+        ] {
             assert_eq!(
                 code(&api::BuildTemplateRequest {
                     node_id: "n1".into(),
