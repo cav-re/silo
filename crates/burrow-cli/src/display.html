@@ -69,7 +69,7 @@ let onPeer = false;
 let lastRtc = null;
 let frameCallback = 0;
 let surface = canvas;
-let cursor = null;
+let cursor = null, shape = null, cursorStyle = "";
 
 function send(type, ...fields) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -192,6 +192,9 @@ function onMode(view) {
   height = view.getUint16(3);
   control = (view.getUint8(5) & 1) === 1;
   isHidpi = (view.getUint8(5) & 2) === 2;
+  // With control the browser draws the pointer; the drawn one is for
+  // watching only.
+  if (control) pointerEl.style.display = "none";
   resetDecoder();
   if (!width || !height) {
     statusEl.textContent = "The display is off";
@@ -207,44 +210,77 @@ function onMode(view) {
   if (control && !isSized) sendSize();
 }
 
+// The node sends the cursor again whenever the guest shows it, and a shape
+// the page already has is kept, so the browser's cursor is set only when it
+// changes: setting it again makes some browsers redraw it, which flickers.
 function onCursor(view, data) {
   const w = view.getUint16(1), h = view.getUint16(3);
-  const hx = view.getUint16(5), hy = view.getUint16(7);
   if (!w || !h) {
     cursor = null;
-    canvas.style.cursor = video.style.cursor = "none";
-    pointerEl.removeAttribute("src");
+    setCursorStyle("none");
+    pointerEl.style.display = "none";
     return;
   }
-  const image = document.createElement("canvas");
-  image.width = w;
-  image.height = h;
-  image.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset + 9, w * h * 4), w, h), 0, 0);
-  cursor = { url: image.toDataURL("image/png"), w, hx, hy };
-  pointerEl.src = cursor.url;
+  const bytes = data.subarray(1, 9 + w * h * 4);
+  if (!shape || !sameBytes(bytes, shape.bytes)) {
+    const image = document.createElement("canvas");
+    image.width = w;
+    image.height = h;
+    image.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset + 9, w * h * 4), w, h), 0, 0);
+    shape = { bytes: bytes.slice(), image, url: image.toDataURL("image/png"), w, h, hx: view.getUint16(5), hy: view.getUint16(7), styles: new Map() };
+    pointerEl.src = shape.url;
+  }
+  cursor = shape;
   showCursor();
 }
 
-// The pointer is drawn at the frame's scale, as the guest drew it.
+function sameBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function setCursorStyle(style) {
+  if (style === cursorStyle) return;
+  cursorStyle = style;
+  canvas.style.cursor = video.style.cursor = style;
+}
+
+// The pointer is drawn at the frame's scale, as the guest drew it, at most
+// 128 CSS pixels a side, the largest cursor browsers show. The image is
+// redrawn at that size so that its pixels are CSS pixels, which is how every
+// browser reads a cursor's hotspot; image-set() leaves the hotspot's units
+// to the browser. The image is shifted by the rounding of the hotspot, so
+// the hotspot falls on the frame pixel the guest's does.
+function cursorStyleAt(scale) {
+  const { image, w, h, hx, hy, styles } = cursor;
+  scale = Math.min(scale, 128 / w, 128 / h);
+  const key = scale.toFixed(4);
+  if (!styles.has(key)) {
+    const x = Math.round(hx * scale), y = Math.round(hy * scale);
+    const sized = document.createElement("canvas");
+    sized.width = Math.max(1, Math.round(w * scale));
+    sized.height = Math.max(1, Math.round(h * scale));
+    const draw = sized.getContext("2d");
+    draw.imageSmoothingQuality = "high";
+    draw.drawImage(image, x - hx * scale, y - hy * scale, w * scale, h * scale);
+    styles.set(key, `url(${sized.toDataURL("image/png")}) ${x} ${y}, default`);
+  }
+  return styles.get(key);
+}
+
 function showCursor() {
   if (!cursor) return;
   const scale = surface.getBoundingClientRect().width / (width || 1) || 1;
-  const { url, w, hx, hy } = cursor;
-  let style = "default";
-  if (control) {
-    style = `url(${url}) ${hx} ${hy}, default`;
-    const set = `image-set(url(${url}) ${1 / scale}x) ${Math.round(hx * scale)} ${Math.round(hy * scale)}, default`;
-    if (CSS.supports("cursor", set)) style = set;
-  }
-  canvas.style.cursor = video.style.cursor = style;
-  pointerEl.style.width = `${w * scale}px`;
-  pointerEl.dataset.hx = hx * scale;
-  pointerEl.dataset.hy = hy * scale;
+  setCursorStyle(control ? cursorStyleAt(scale) : "default");
+  pointerEl.style.width = `${cursor.w * scale}px`;
+  pointerEl.dataset.hx = cursor.hx * scale;
+  pointerEl.dataset.hy = cursor.hy * scale;
 }
 
 function onCursorAt(view) {
   if (control) return;
-  const visible = view.getUint8(5) === 1 && pointerEl.getAttribute("src");
+  const visible = view.getUint8(5) === 1 && cursor;
   pointerEl.style.display = visible ? "block" : "none";
   const rect = surface.getBoundingClientRect();
   const scale = rect.width / (width || 1);
