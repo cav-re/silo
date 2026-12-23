@@ -2056,7 +2056,10 @@ pub struct RunningSandbox {
     state: std::sync::atomic::AtomicI32,
     /// `None` while suspended: the VMM process is gone and the sandbox lives
     /// only as a snapshot on disk.
-    vm: Mutex<Option<Vm>>,
+    vm: Arc<Mutex<Option<Vm>>>,
+    /// Held by a suspend's [`running::Retire`] until its VMM is gone and its
+    /// memory chain settled, which a resume or start waits for.
+    retiring: Arc<Mutex<()>>,
     /// Kept so a suspended sandbox can be restored with byte-identical
     /// resource paths, which a restore requires. Replaced by a boot from a
     /// stop, which describes the drives afresh.
@@ -2892,10 +2895,14 @@ impl SandboxManager {
                 continue;
             }
             match sandbox
-                .suspend(self.config.version(sandbox.hypervisor))
+                .suspend(
+                    self.config.version(sandbox.hypervisor),
+                    &crate::opreport::OpTrace::off(),
+                )
                 .await
             {
-                Ok(()) => {
+                Ok(retire) => {
+                    retire.await;
                     self.resync_public(&sandbox).await;
                     self.storage.volumes.release_all(sandbox.id());
                     self.sample_last(&sandbox).await;
@@ -3253,6 +3260,25 @@ impl SandboxManager {
             .await;
         self.emit(sandbox, ended_by.event_kind(), Fact::ended(ended_by))
             .await;
+    }
+
+    /// [`Self::close_session`] without waiting for its rows, for a suspend
+    /// whose caller should not wait on them. Queued, so a session opened
+    /// after it still lands after it.
+    fn close_session_behind(&self, sandbox: &RunningSandbox, ended_by: common::SessionEnd) {
+        let Some(id) = sandbox.session.lock().unwrap().take() else {
+            return;
+        };
+        let (store, sandbox_id) = (self.store.clone(), sandbox.id().to_string());
+        self.journal.queue(async move {
+            if let Err(err) = store
+                .end_session(&id, burrow_common::unix_now_ms(), ended_by as i32)
+                .await
+            {
+                tracing::error!(sandbox = sandbox_id, %err, "could not close a session");
+            }
+        });
+        self.emit_behind(sandbox, ended_by.event_kind(), Fact::ended(ended_by));
     }
 
     /// Every VM a sandbox has run, newest first.

@@ -30,10 +30,11 @@ impl SandboxManager {
             self.config.slow_operation_threshold,
         );
         trace.set_hypervisor(&sandbox.hypervisor.to_string());
-        opreport::watch(
-            &trace,
-            Some(burrow_vmm::GuestAddr::in_workdir(&sandbox.workdir)),
-        );
+        // A suspend's guest is not asked about itself: a connection opened
+        // while its memory is captured would be captured with it.
+        let guest = (operation != Operation::Suspend)
+            .then(|| burrow_vmm::GuestAddr::in_workdir(&sandbox.workdir));
+        opreport::watch(&trace, guest);
         self.reports.begin(&trace);
         trace
     }

@@ -1,4 +1,4 @@
-//! Where a sandbox's create, boot, resume or exec start spends its time, and
+//! Where a sandbox's create, boot, resume, suspend or exec start spends its time, and
 //! what the host and guest looked like while it did.
 //!
 //! An operation carries an [`OpTrace`] that its steps mark as they finish.
@@ -41,6 +41,7 @@ pub enum Operation {
     Create,
     Boot,
     Resume,
+    Suspend,
     Exec,
 }
 
@@ -50,6 +51,7 @@ impl Operation {
             Self::Create => "create",
             Self::Boot => "boot",
             Self::Resume => "resume",
+            Self::Suspend => "suspend",
             Self::Exec => "exec",
         }
     }
@@ -897,15 +899,15 @@ pub fn record_metrics(report: &api::OperationReport) {
         Instruments {
             took: meter
                 .f64_histogram("burrow.sandbox.operation_ms")
-                .with_description("How long a create, boot, resume or exec start took")
+                .with_description("How long a create, boot, resume, suspend or exec start took")
                 .with_boundaries(vec![
-                    50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0, 30_000.0,
-                    60_000.0, 120_000.0, 180_000.0, 300_000.0,
+                    10.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0,
+                    10_000.0, 30_000.0, 60_000.0, 120_000.0, 180_000.0, 300_000.0,
                 ])
                 .build(),
             stage: meter
                 .f64_histogram("burrow.sandbox.operation_stage_ms")
-                .with_description("How long each stage of a create, boot or resume took")
+                .with_description("How long each stage of a create, boot, resume or suspend took")
                 .with_boundaries(vec![
                     1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0,
                     5_000.0, 10_000.0, 30_000.0, 60_000.0, 180_000.0,

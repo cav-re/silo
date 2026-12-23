@@ -99,13 +99,14 @@ impl SandboxManager {
                 continue;
             }
             match sandbox
-                .suspend(self.config.version(sandbox.hypervisor))
+                .suspend(self.config.version(sandbox.hypervisor), &OpTrace::off())
                 .await
             {
                 // Persisted before the event is sent: a stop that runs out of
                 // time waiting on the control plane must not leave the store
                 // saying `Running` over a snapshot that is on disk.
-                Ok(()) => {
+                Ok(retire) => {
+                    retire.await;
                     self.storage.volumes.release_all(sandbox.id());
                     self.sample_last(&sandbox).await;
                     self.persist(&sandbox).await;
@@ -125,18 +126,53 @@ impl SandboxManager {
         self.require_settled(id)?;
         let sandbox = self.get(id).await?;
         self.require_vmm(&sandbox).await?;
-        sandbox
-            .suspend(self.config.version(sandbox.hypervisor))
+        let trace = self.trace(Operation::Suspend, &sandbox);
+        let suspended = self.suspend_traced(&sandbox, &trace).await;
+        self.finish_trace(
+            &sandbox,
+            &trace,
+            suspended.as_ref().err().map(Status::message),
+        );
+        suspended
+    }
+
+    async fn suspend_traced(
+        &self,
+        sandbox: &Arc<RunningSandbox>,
+        trace: &OpTrace,
+    ) -> Result<common::Sandbox, Status> {
+        let id = sandbox.id();
+        let retire = sandbox
+            .suspend(self.config.version(sandbox.hypervisor), trace)
             .await?;
-        self.resync_public(&sandbox).await;
+        self.resync_public(sandbox).await;
         self.net.usernets.detach(id, false);
-        // The VM is stopped, so nothing is touching the volumes; a suspended
-        // sandbox holding them would make a volume unusable until deleted.
+        // The VM is paused and its snapshot on the disk, so nothing is
+        // touching the volumes; a suspended sandbox holding them would make a
+        // volume unusable until deleted.
         self.storage.volumes.release_all(id);
-        self.sample_last(&sandbox).await;
-        self.persist(&sandbox).await;
-        self.close_session(&sandbox, ENDED_SUSPENDED).await;
-        self.storage.spawn_upload(&sandbox);
+        self.sample_last(sandbox).await;
+        self.persist(sandbox).await;
+        trace.mark("persist");
+        // What is left runs behind the reply: the VMM's exit, the memory
+        // chain's file work, the session's rows and the upload. The VMM's
+        // exit holds the slot a resume, start or delete waits on, and the
+        // upload follows it, so it reads the chain as it is left.
+        self.close_session_behind(sandbox, ENDED_SUSPENDED);
+        let (manager, retired) = (self.clone(), Arc::clone(sandbox));
+        tokio::spawn(async move {
+            let sandbox = retired;
+            retire.await;
+            let is_listed = manager
+                .sandboxes
+                .lock()
+                .await
+                .get(sandbox.id())
+                .is_some_and(|listed| Arc::ptr_eq(listed, &sandbox));
+            if is_listed && sandbox.is_suspended() {
+                manager.storage.spawn_upload(&sandbox);
+            }
+        });
         tracing::info!(sandbox = id, "sandbox suspended");
         Ok(sandbox.record())
     }
@@ -217,6 +253,7 @@ impl SandboxManager {
         }
         self.require_vmm(&sandbox).await?;
         self.fence_if_lapsed().await;
+        sandbox.retired().await;
         drop(sandbox.clear_stale_vmm(std::time::Duration::ZERO).await?);
         if sandbox.durable.is_fenced() {
             return Err(Status::unavailable(format!(
@@ -473,6 +510,7 @@ impl SandboxManager {
                  it; try again shortly"
             )));
         }
+        sandbox.retired().await;
         drop(sandbox.clear_stale_vmm(std::time::Duration::ZERO).await?);
         let record = sandbox.record();
         let is_held = record.state == common::SandboxState::Stopped as i32

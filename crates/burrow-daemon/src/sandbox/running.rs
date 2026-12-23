@@ -26,6 +26,10 @@ use super::{
 /// sandbox's VMM slot. The slot is held only across a state transition.
 const VMM_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What a suspend leaves to do once it is reported: the paused VMM's exit,
+/// sealing and flattening its memory chain. It holds the VMM slot throughout.
+pub(super) type Retire = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 const SCROLL_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Listed by a guest agent that scrolls its desktop as a trackpad does.
 const SCROLL: &str = "scroll";
@@ -457,6 +461,12 @@ impl RunningSandbox {
             == common::SandboxState::Suspended as i32
     }
 
+    /// Waits for a suspend's VMM to be gone and its memory chain settled,
+    /// which happen behind the suspend's reply.
+    pub(super) async fn retired(&self) {
+        let _ = tokio::time::timeout(VMM_SLOT_WAIT, self.retiring.lock()).await;
+    }
+
     /// Takes the VMM slot within `wait` and kills a handle the sandbox should
     /// not have: any while it is not running, and one whose process has
     /// exited. A handle left behind would make every later resume or boot
@@ -688,11 +698,20 @@ impl RunningSandbox {
         });
     }
 
-    /// Snapshots to disk and stops the VMM. The sandbox keeps its address,
-    /// tap device, and disks, so resuming restores it exactly. `vmm_version`
-    /// is what its VMM reports, recorded as the only one that restores it.
+    /// Snapshots to disk and records the sandbox suspended. The sandbox keeps
+    /// its address, tap device, and disks, so resuming restores it exactly.
+    /// `vmm_version` is what its VMM reports, recorded as the only one that
+    /// restores it.
+    ///
+    /// Returns once the snapshot is on the disk, with what is left: stopping
+    /// the paused VMM and the file work behind it. That holds the VMM slot
+    /// until it is done, so a resume, start or delete waits for it.
     #[tracing::instrument(skip_all, fields(sandbox = %self.id(), diff))]
-    pub(super) async fn suspend(&self, vmm_version: &str) -> Result<(), Status> {
+    pub(super) async fn suspend(
+        self: &Arc<Self>,
+        vmm_version: &str,
+        trace: &OpTrace,
+    ) -> Result<Retire, Status> {
         let began = std::time::Instant::now();
         // A warm create or an adopt returns before its handshake lands. A
         // snapshot taken under it captures a guest half reconfigured, and the
@@ -700,9 +719,13 @@ impl RunningSandbox {
         // deadline: the next VM at that path, a resume or an adopt back onto
         // this node, would be handshaken twice at once.
         self.await_handshake().await?;
+        trace.mark("handshake wait");
         self.sync_guest().await;
+        trace.mark("guest sync");
         self.forget_agent().await;
-        let mut slot = self.vm.lock().await;
+        let retiring = Arc::clone(&self.retiring).lock_owned().await;
+        let mut slot = Arc::clone(&self.vm).lock_owned().await;
+        trace.mark("vmm slot");
         let Some(vm) = slot.take() else {
             let state = self.state.load(std::sync::atomic::Ordering::Relaxed);
             return Err(Status::failed_precondition(
@@ -727,6 +750,7 @@ impl RunningSandbox {
         let next = Layout::diff(chain.len());
         let result = async {
             vm.pause().await?;
+            trace.mark("pause");
             if diff {
                 vm.snapshot_diff(&next, &chain).await
             } else {
@@ -742,6 +766,7 @@ impl RunningSandbox {
             *slot = Some(vm);
             return Err(Status::internal(format!("snapshot failed: {err}")));
         }
+        trace.mark_with("snapshot", if diff { "diff" } else { "full" }.to_string());
         self.logs.clear_checkpoint();
 
         // On the disk before anything says suspended. The guest is still
@@ -757,6 +782,7 @@ impl RunningSandbox {
             *slot = Some(vm);
             return Err(err);
         }
+        trace.mark("sync");
 
         // Recorded only after the snapshot succeeded: a chain naming a file
         // that was never written would fail every later restore. But recorded
@@ -781,21 +807,6 @@ impl RunningSandbox {
         // The cgroup goes with the VMM, so this is the last chance to read what
         // it spent.
         self.retire_cpu(&vm);
-
-        // A VMM that will not die is a leak, not a lost snapshot: the sandbox
-        // is suspended either way, and the state above already says so.
-        if let Err(err) = vm.kill().await {
-            tracing::error!(sandbox = self.id(), %err, "vmm did not stop after snapshotting");
-        }
-        self.seal_plain_layers().await;
-
-        // Flattened here rather than by taking a full snapshot: the VM is gone,
-        // so this is sequential file work instead of faulting the whole guest
-        // back through the page-fault handler.
-        if flattened {
-            self.compact_memory_chain().await;
-        }
-        secrets::sandbox_keys().forget(self.id());
         tracing::info!(
             sandbox = self.id(),
             took_ms = began.elapsed().as_millis() as u64,
@@ -803,7 +814,24 @@ impl RunningSandbox {
             "suspend timing"
         );
 
-        Ok(())
+        let sandbox = Arc::clone(self);
+        Ok(Box::pin(async move {
+            // A VMM that will not die is a leak, not a lost snapshot: the
+            // sandbox is suspended either way, and its state already says so.
+            if let Err(err) = vm.kill().await {
+                tracing::error!(sandbox = sandbox.id(), %err, "vmm did not stop after snapshotting");
+            }
+            sandbox.seal_plain_layers().await;
+            // Flattened here rather than by taking a full snapshot: the VM is
+            // gone, so this is sequential file work instead of faulting the
+            // whole guest back through the page-fault handler.
+            if flattened {
+                sandbox.compact_memory_chain().await;
+            }
+            secrets::sandbox_keys().forget(sandbox.id());
+            drop(slot);
+            drop(retiring);
+        }))
     }
 
     /// Has the guest write back what its page cache holds before its memory

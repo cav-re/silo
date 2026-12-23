@@ -65,8 +65,8 @@ pub struct InspectArgs {
     /// Emit the record as JSON instead of the readable field list.
     #[arg(long = "json")]
     is_json_requested: bool,
-    /// Show where the sandbox's latest create, boot, resume and exec
-    /// start spent their time instead, with the latest slow one of each
+    /// Show where the sandbox's latest create, boot, resume, suspend
+    /// and exec start spent their time instead, with the latest slow one of each
     /// and the host and guest evidence its node gathered for it.
     #[arg(long = "operations")]
     is_operations_requested: bool,

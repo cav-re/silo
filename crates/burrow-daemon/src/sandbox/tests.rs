@@ -2331,7 +2331,8 @@ pub(super) fn running(id: &str) -> Arc<RunningSandbox> {
         generation: std::sync::atomic::AtomicU64::new(FIRST_GENERATION),
         base_record: std::sync::Mutex::new(common::Sandbox::default()),
         state: std::sync::atomic::AtomicI32::new(common::SandboxState::Running as i32),
-        vm: Mutex::new(None),
+        vm: Arc::new(Mutex::new(None)),
+        retiring: Default::default(),
         spec: std::sync::Mutex::new(MachineSpec::new(
             id,
             &workdir,
@@ -2652,7 +2653,12 @@ async fn a_suspend_waits_for_a_handshake_in_flight() {
 
     let mut suspending = tokio::spawn({
         let sandbox = sandbox.clone();
-        async move { sandbox.suspend("").await }
+        async move {
+            sandbox
+                .suspend("", &crate::opreport::OpTrace::off())
+                .await
+                .map(drop)
+        }
     });
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(50), &mut suspending)
@@ -2812,6 +2818,76 @@ async fn a_suspend_whose_caller_gives_up_mid_snapshot_still_lands() {
     assert!(sandbox.is_suspended());
     assert!(sandbox.vm.lock().await.is_none());
     assert_eq!(*sandbox.memory_chain.lock().await, vec!["snapshot.mem"]);
+    let _ = std::fs::remove_dir_all(&workdir);
+}
+
+/// A suspend replies once its snapshot is synced and the store says
+/// suspended. Its paused VMM exits behind the reply, holding the slot until
+/// it has, so a node lost in between finds a suspended row over a synced
+/// snapshot, and a resume finds no VMM left.
+#[tokio::test]
+async fn a_suspend_replies_once_its_snapshot_is_synced_and_retires_its_vmm_behind() {
+    let manager = manager().await;
+    let (sandbox, workdir) = under_fake_vmm(&manager, 0).await;
+    sandbox.base_record.lock().unwrap().id = sandbox.id().to_string();
+
+    let record = manager.suspend(sandbox.id()).await.unwrap();
+    assert_eq!(record.state, common::SandboxState::Suspended as i32);
+    let synced = crate::fsync::record::under(&workdir);
+    for file in ["snapshot.mem", burrow_vmm::firecracker::SNAPSHOT_FILE] {
+        assert!(
+            synced.contains(&crate::fsync::Synced::File(workdir.join(file))),
+            "{file} was not synced before the reply: {synced:?}"
+        );
+    }
+    assert!(synced.contains(&crate::fsync::Synced::Dir(workdir.clone())));
+    let rows = manager.store.list_sandboxes().await.unwrap();
+    let row = rows.iter().find(|row| row.id == sandbox.id()).unwrap();
+    assert_eq!(row.state, common::SandboxState::Suspended as i32);
+
+    sandbox.retired().await;
+    assert!(sandbox.vm.lock().await.is_none());
+    assert!(
+        std::os::unix::net::UnixStream::connect(workdir.join(burrow_vmm::firecracker::API_SOCK))
+            .is_err(),
+        "the VMM is gone once the suspend has retired it"
+    );
+    let _ = std::fs::remove_dir_all(&workdir);
+}
+
+/// A resume behind a suspend whose VMM is still exiting waits for it, rather
+/// than refusing the slot as busy.
+#[tokio::test]
+async fn a_resume_waits_for_the_last_suspend_to_retire_its_vmm() {
+    let manager = manager().await;
+    let (sandbox, workdir) = under_fake_vmm(&manager, 0).await;
+    sandbox.set_state(common::SandboxState::Suspended);
+    // Memory no VMM here restores, so the resume stops at that check, just
+    // past the wait.
+    sandbox.base_record.lock().unwrap().hypervisor_version = "Firecracker v0.0.0".to_string();
+    let retiring = Arc::clone(&sandbox.retiring).lock_owned().await;
+    let slot = Arc::clone(&sandbox.vm).lock_owned().await;
+    let (resumer, id) = (manager.clone(), sandbox.id().to_string());
+    let mut resuming = tokio::spawn(async move { resumer.resume_now(&id).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut resuming)
+            .await
+            .is_err(),
+        "a resume must wait for the retiring VMM"
+    );
+    drop(slot);
+    drop(retiring);
+    let err = tokio::time::timeout(std::time::Duration::from_secs(10), resuming)
+        .await
+        .expect("the resume goes on once the VMM is retired")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        tonic::Code::FailedPrecondition,
+        "{}",
+        err.message()
+    );
     let _ = std::fs::remove_dir_all(&workdir);
 }
 
@@ -3456,7 +3532,8 @@ fn sandbox_in(workdir: std::path::PathBuf) -> RunningSandbox {
         generation: std::sync::atomic::AtomicU64::new(FIRST_GENERATION),
         base_record: std::sync::Mutex::new(common::Sandbox::default()),
         state: std::sync::atomic::AtomicI32::new(common::SandboxState::Running as i32),
-        vm: Mutex::new(None),
+        vm: Arc::new(Mutex::new(None)),
+        retiring: Default::default(),
         spec: std::sync::Mutex::new(MachineSpec::new(
             "sbx_a",
             &workdir,

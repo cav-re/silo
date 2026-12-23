@@ -223,8 +223,8 @@ pub struct ServeArgs {
     /// macOS); this only raises it, never lowers it.
     #[arg(long, default_value_t = 0)]
     pub agent_timeout: u64,
-    /// Seconds after which a create, boot, resume or exec start counts as
-    /// slow: the node then reads the sandbox's host side once a second, asks
+    /// Seconds after which a create, boot, resume, suspend or exec start
+    /// counts as slow: the node then reads the sandbox's host side once a second, asks
     /// its guest about itself, and keeps a report announced as a
     /// `slow_operation` event. 0 reports every operation.
     #[arg(long, default_value_t = crate::opreport::DEFAULT_THRESHOLD.as_secs(), env = "BURROW_SLOW_OPERATION_SECS")]
