@@ -105,13 +105,21 @@ const FILL_CHUNK: u64 = 64 << 10;
 /// many.
 const STRIPES: u64 = 64;
 
-/// The most pages of a plan installed before the guest runs: 64 MiB, a few
-/// milliseconds of copying. The rest is filled once it runs.
-const PRIME_PAGES: usize = 16 << 10;
+/// The most pages of a plan installed before the guest runs: 512 MiB. Once
+/// the guest runs every page it reaches for that is not in place is a fault,
+/// a round trip through this process and an exit to the hypervisor of
+/// hundreds of microseconds, where a page installed ahead in a long copy
+/// costs a fraction of one. The rest is filled once it runs.
+const PRIME_PAGES: usize = 128 << 10;
 
 /// How long a restore waits for the head of its plan before resuming the
 /// guest regardless.
-pub const PRIME_WAIT: Duration = Duration::from_millis(50);
+pub const PRIME_WAIT: Duration = Duration::from_millis(250);
+
+/// The longest the plan holds back for faults being served, each step: a
+/// vCPU stalled on a fault goes first, but a guest faulting without pause
+/// must not stop the plan that would end its faults.
+const YIELD_MAX: Duration = Duration::from_millis(2);
 
 /// How long collapsing is left alone once the kernel has no huge page to
 /// give. Each refusal is a compaction stall with a vCPU waiting on it, and on
@@ -1884,31 +1892,38 @@ impl<'a> Serving<'a> {
     /// pages, with the rest to fault in on their own.
     fn fill_block(&self, blocks: &Blocks, region: &RegionMapping, at: u64) {
         let (start, end) = region.block_of(at);
+        if self.fill_pieces(region, start, end) && end - start == BLOCK {
+            blocks.collapse.lock().unwrap().run(start, end);
+        }
+    }
+
+    /// Fills every page of `[start, end)`, inside one block, not served
+    /// yet, a piece at a time. Returns whether all of it is filled.
+    fn fill_pieces(&self, region: &RegionMapping, start: u64, end: u64) -> bool {
         let offset = region.offset_of(start);
         if let Some(source) = self.layers.first().and_then(|layer| layer.source.as_ref())
             && source.ensure_ahead(offset, end - start).is_err()
         {
-            return;
+            return false;
         }
         let mut piece = start;
         while piece < end {
             if self.is_over() {
-                return;
+                return false;
             }
             let piece_end = region.piece_end(piece, end);
             match self.fill_missing(region, piece, piece_end) {
                 Ok(Some(_)) => piece = piece_end,
                 Ok(None) => std::thread::sleep(Duration::from_millis(1)),
-                Err(_) => return,
+                Err(_) => return false,
             }
         }
-        if end - start == BLOCK {
-            blocks.collapse.lock().unwrap().run(start, end);
-        }
+        true
     }
 
     /// Fills the plan's pages until it is done or the VM stops, waiting out
-    /// a snapshot's hold.
+    /// a snapshot's hold, and records how long after the guest resumed its
+    /// memory settled: the plan in place, and the guest's faults its own.
     fn prefetch_behind(&self, mut prefetch: Prefetch) {
         while prefetch.is_pending() && !self.is_over() {
             if self.stop.is_held() {
@@ -1918,6 +1933,70 @@ impl<'a> Serving<'a> {
             prefetch.step(self);
             self.stats.set_prefetch_pending(prefetch.pending());
         }
+        if self.is_over() {
+            return;
+        }
+        let restored_at = self.recorder.lock().unwrap().restored_at;
+        let settled = restored_at.map_or(Duration::ZERO, |at| at.elapsed());
+        self.stats.settled(settled);
+        let reading = self.stats.read();
+        tracing::info!(
+            settled_ms = settled.as_millis() as u64,
+            pages = prefetch.filled,
+            faults = reading.served.count,
+            late = reading.late,
+            "guest memory settled"
+        );
+    }
+
+    /// Holds the plan back while faults are being served, at most
+    /// [`YIELD_MAX`]: a stalled vCPU goes first.
+    fn yield_to_faults(&self) {
+        let until = Instant::now() + YIELD_MAX;
+        while self.stats.is_faulting() && Instant::now() < until && !self.is_over() {
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+
+    /// Populates the blocks the pages `offsets` names fall in, whole, in the
+    /// order it first names them, and collapses each into a huge page. A
+    /// plan's pages filled one by one would break up the blocks faults fill
+    /// whole, and leave the guest on small pages.
+    fn prefetch_blocks(&self, blocks: &Blocks, offsets: &[u64]) -> usize {
+        let mut filled = 0;
+        let mut last = None;
+        for &offset in offsets {
+            let Some(region) = self
+                .regions
+                .iter()
+                .find(|r| offset >= r.offset && offset < r.offset + r.size as u64)
+            else {
+                continue;
+            };
+            let address = region.base_host_virt_addr + (offset - region.offset);
+            let (start, end) = region.block_of(address);
+            if last == Some(start) {
+                continue;
+            }
+            last = Some(start);
+            if self.stop.is_held() || self.is_over() {
+                return filled;
+            }
+            self.yield_to_faults();
+            // Collapsed only once the VM is restored: until then its few
+            // faults are Firecracker and KVM putting it back together, one
+            // after another, and the filler collapses it after.
+            match self.stop.is_restored() {
+                true => self.fill_block(blocks, region, start),
+                false => {
+                    if self.fill_pieces(region, start, end) {
+                        self.defer(region, start);
+                    }
+                }
+            }
+            filled += ((end - start) / memfile::PAGE) as usize;
+        }
+        filled
     }
 
     /// Has the disk read the pages `offsets` names, sorted, without waiting
@@ -1953,6 +2032,14 @@ impl<'a> Serving<'a> {
     /// to fill, and leaves their blocks for the filler when huge pages are
     /// on. Stops at a snapshot's hold, returning how many it filled.
     fn prefetch(&self, offsets: &[u64]) -> usize {
+        if let Some(blocks) = self.blocks
+            && self
+                .regions
+                .iter()
+                .all(|r| r.page_size as u64 == memfile::PAGE)
+        {
+            return self.prefetch_blocks(blocks, offsets);
+        }
         let mut filled = 0;
         let mut at = 0;
         while at < offsets.len() {
@@ -1983,6 +2070,7 @@ impl<'a> Serving<'a> {
             let start = region.base_host_virt_addr + (offset - region.offset);
             let len = (end - at) as u64 * page_size;
             at = end;
+            self.yield_to_faults();
             // A missing page is simply skipped, and with it the rest of its run.
             if ensure(region, start, len, layer, self.layers, true).is_err() {
                 continue;

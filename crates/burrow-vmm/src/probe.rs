@@ -124,6 +124,9 @@ pub struct FaultStats {
     late: AtomicU64,
     threads: AtomicU64,
     is_huge_page_fill: AtomicBool,
+    /// From the guest's resume until its plan was in place, plus one so
+    /// that zero means not yet.
+    settled_us: AtomicU64,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -169,6 +172,16 @@ impl FaultStats {
         self.prefetched.fetch_add(pages, Ordering::Relaxed);
     }
 
+    /// Whether a fault is being served right now.
+    pub(crate) fn is_faulting(&self) -> bool {
+        self.in_flight.load(Ordering::Relaxed) > 0
+    }
+
+    pub(crate) fn settled(&self, after: Duration) {
+        self.settled_us
+            .store(after.as_micros() as u64 + 1, Ordering::Relaxed);
+    }
+
     pub(crate) fn late(&self) {
         self.late.fetch_add(1, Ordering::Relaxed);
     }
@@ -187,6 +200,7 @@ impl FaultStats {
             late: self.late.load(Ordering::Relaxed),
             threads: self.threads.load(Ordering::Relaxed),
             is_huge_page_fill: self.is_huge_page_fill.load(Ordering::Relaxed),
+            settled_us: self.settled_us.load(Ordering::Relaxed).checked_sub(1),
         }
     }
 }
@@ -207,6 +221,10 @@ pub struct FaultReading {
     pub late: u64,
     pub threads: u64,
     pub is_huge_page_fill: bool,
+    /// How long after the guest resumed its plan was in place: its memory
+    /// settled. `None` while the plan is still being filled, or when there
+    /// was none.
+    pub settled_us: Option<u64>,
 }
 
 impl FaultReading {

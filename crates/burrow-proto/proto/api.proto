@@ -2787,6 +2787,10 @@ message MemoryServing {
   uint64 lock_waits = 19;
   uint64 lock_wait_usec = 20;
   uint64 lock_wait_max_usec = 21;
+  // How long after the guest resumed its prefetch plan was in place, so its
+  // faults were its own again: its memory settled. Unset while the plan is
+  // still being filled, or when it had none.
+  optional uint64 settled_usec = 22;
 }
 
 // What the guest agent reported about itself. Diagnostic only: none of it

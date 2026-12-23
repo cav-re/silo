@@ -523,6 +523,7 @@ fn memory_serving(window: &burrow_vmm::probe::FaultReading) -> api::MemoryServin
         lock_waits: window.lock_waits.count,
         lock_wait_usec: window.lock_waits.total_us,
         lock_wait_max_usec: window.lock_waits.max_us(),
+        settled_usec: window.settled_us,
     }
 }
 

@@ -196,6 +196,17 @@ fn host_text(out: &mut String, host: &api::HostEvidence) {
             "                {} planned pages filled ahead of the guest, {} faults on planned pages not yet in place",
             memory.prefetched_pages, memory.late_faults,
         );
+        let _ = match memory.settled_usec {
+            Some(usec) => writeln!(
+                out,
+                "                memory settled {} after the guest resumed",
+                secs_us(usec)
+            ),
+            None if memory.prefetch_pending_pages > 0 => {
+                writeln!(out, "                memory not settled yet")
+            }
+            None => Ok(()),
+        };
     }
     if host.host_cpus > 0 {
         let _ = writeln!(
@@ -413,6 +424,7 @@ fn host_json(host: &api::HostEvidence) -> serde_json::Value {
             "lock_waits": memory.lock_waits,
             "lock_wait_usec": memory.lock_wait_usec,
             "lock_wait_max_usec": memory.lock_wait_max_usec,
+            "settled_usec": memory.settled_usec,
         })),
         "host_steal_percent": host.host_steal_percent,
         "host_busy_percent": host.host_busy_percent,
