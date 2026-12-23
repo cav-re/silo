@@ -325,6 +325,10 @@ pub struct LoadSnapshot {
     pub is_vm_resumed: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network_overrides: Vec<NetworkOverride>,
+    /// Map the memory present into KVM's page tables on the first resume:
+    /// Cav's build from [`super::PREFAULT_PATCHES`] on.
+    #[serde(rename = "prefault_memory", skip_serializing_if = "std::ops::Not::not")]
+    pub is_memory_prefaulted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

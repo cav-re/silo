@@ -66,6 +66,21 @@ pub fn transport_version(version: &str, is_pci_enabled: bool) -> String {
     }
 }
 
+/// The first build of Firecracker's cav-re fork that maps a restored
+/// guest's memory into KVM's page tables before its first resume when asked
+/// to: the series' eighth commit.
+pub const PREFAULT_PATCHES: u32 = 8;
+
+/// Whether the Firecracker that reports `version` pre-faults restored memory
+/// on request ([`PREFAULT_PATCHES`]).
+pub fn is_prefault_supported(version: &str) -> bool {
+    version
+        .rsplit_once("-burrow.")
+        .and_then(|(_, series)| series.split_once('+'))
+        .and_then(|(count, _)| count.parse::<u32>().ok())
+        .is_some_and(|count| count >= PREFAULT_PATCHES)
+}
+
 /// Firecracker's block I/O engine.
 ///
 /// `Async` submits a drive's requests through io_uring, so the guest's queue
@@ -681,6 +696,15 @@ impl MicroVm {
             }
         };
         self.phases.mark("uffd");
+        // Memory filled before the guest runs is mapped into KVM's tables
+        // too, so the guest takes no second-level fault on it either.
+        let is_memory_prefaulted = self.spec.restore.memory.is_filled
+            && self.is_lazy_memory_active()
+            && self
+                .api
+                .instance_info()
+                .await
+                .is_ok_and(|info| is_prefault_supported(&info.vmm_version));
         let req = LoadSnapshot {
             snapshot_path: SNAPSHOT_FILE.into(),
             mem_backend,
@@ -704,6 +728,7 @@ impl MicroVm {
                     }]
                 })
                 .unwrap_or_default(),
+            is_memory_prefaulted,
         };
         if let Err(err) = self.api.load_snapshot(&req).await {
             let _ = self.process.kill().await;
@@ -1141,6 +1166,14 @@ impl Driver for MicroVm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefaulting_is_asked_of_cavs_build_from_its_eighth_commit() {
+        assert!(is_prefault_supported("v1.16.2-burrow.8+0123abcd"));
+        assert!(is_prefault_supported("v1.17.0-burrow.12+0123abcd"));
+        assert!(!is_prefault_supported("v1.16.2-burrow.7+9453d60f"));
+        assert!(!is_prefault_supported("v1.16.2"));
+    }
 
     #[test]
     fn mmio_state_is_recorded_apart_from_pci_state() {
