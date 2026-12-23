@@ -141,8 +141,8 @@ const STATES: readonly SandboxState[] = [
   "deleted",
   "failed",
 ];
-const SESSION_STARTS: readonly SessionStart[] = ["boot", "restore", "resume"];
-const SESSION_ENDS: readonly SessionEnd[] = [
+export const SESSION_STARTS: readonly SessionStart[] = ["boot", "restore", "resume"];
+export const SESSION_ENDS: readonly SessionEnd[] = [
   "suspended",
   "deleted",
   "failed",

@@ -55,6 +55,11 @@ impl Delivery {
         }
     }
 
+    /// The highest node position the orchestrator has committed.
+    pub fn acked(&self) -> u64 {
+        *self.acked.borrow()
+    }
+
     pub fn is_reachable(&self) -> bool {
         self.is_reachable.load(Ordering::Relaxed)
     }

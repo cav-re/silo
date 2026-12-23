@@ -277,6 +277,15 @@ struct Args {
         env = "BURROW_ORCHESTRATOR_HEALTH_LISTEN"
     )]
     health_listen: std::net::SocketAddr,
+    /// Days of the fleet's event log to keep, once the usage ledger has read
+    /// it. 0 disables pruning, which lets the log grow without bound.
+    #[arg(long, default_value_t = 30, env = "BURROW_EVENT_RETENTION_DAYS")]
+    event_retention_days: u32,
+    /// Days of the orchestrator's own audit records to keep: Access tokens
+    /// issued and revoked, and secrets used, set and deleted. Nodes keep
+    /// their own. 0 disables pruning.
+    #[arg(long, default_value_t = 30, env = "BURROW_AUDIT_RETENTION_DAYS")]
+    audit_retention_days: u32,
 }
 
 pub struct OrchestratorState {
@@ -1480,6 +1489,40 @@ async fn reap_dead_nodes(state: Arc<OrchestratorState>, expiry: Option<std::time
     }
 }
 
+/// Drops events and audit records past their retention, hourly, on the
+/// leader. An event goes only once the usage ledger has consumed it; see
+/// [`burrow_store::Store::prune_events`].
+async fn prune(state: Arc<OrchestratorState>, event_days: u32, audit_days: u32) {
+    if event_days == 0 {
+        tracing::warn!("event retention disabled; the event log will grow without bound");
+    }
+    if audit_days == 0 {
+        tracing::warn!("audit retention disabled; records will accumulate without bound");
+    }
+    let Some(store) = state.store.clone() else {
+        return;
+    };
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        if !state.leader.is_leader() {
+            continue;
+        }
+        let now_ms = burrow_common::unix_now_ms();
+        if event_days > 0 {
+            let cutoff_ms = now_ms - i64::from(event_days) * 86_400_000;
+            let pruned = store.prune_events(cutoff_ms, u64::MAX).await;
+            burrow_common::telemetry::record_pruned("burrow-orchestrator", "events", pruned);
+        }
+        if audit_days > 0 {
+            let cutoff_ms = now_ms - i64::from(audit_days) * 86_400_000;
+            let pruned = store.prune_audit(cutoff_ms).await;
+            burrow_common::telemetry::record_pruned("burrow-orchestrator", "audit", pruned);
+        }
+    }
+}
+
 /// How long deleted placement ids are kept for replicas catching up, far
 /// past the furthest back one reads.
 const PLACEMENT_DELETES_KEPT_MS: i64 = 600_000;
@@ -1863,6 +1906,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .context("reading the nodes' call keys")?;
     tokio::spawn(refresh_node_keys(Arc::clone(&state)));
     tokio::spawn(reap_dead_nodes(Arc::clone(&state), expiry));
+    tokio::spawn(prune(
+        Arc::clone(&state),
+        args.event_retention_days,
+        args.audit_retention_days,
+    ));
     tokio::spawn(builds::retain_forever(Arc::clone(&state)));
     tokio::spawn(collect::run(Arc::clone(&state)));
     tokio::spawn(cpubase::log_at_startup(Arc::clone(&state)));

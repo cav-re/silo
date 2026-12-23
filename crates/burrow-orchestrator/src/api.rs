@@ -16,6 +16,7 @@ use burrow_common::nodecall;
 use burrow_proto::api::v1 as api;
 use burrow_proto::api::v1::build_template_request::Source;
 use burrow_proto::api::v1::burrow_server::Burrow;
+use burrow_proto::audit::{ACTOR_API, Payload, Record};
 use burrow_proto::common::v1 as common;
 use burrow_proto::node::v1 as nodepb;
 use burrow_proto::node::v1::node_service_client::NodeServiceClient;
@@ -1225,6 +1226,52 @@ impl ApiService {
         )))
     }
 
+    /// Keeps one of the orchestrator's own audit records, behind the call
+    /// that made it. Without a store there is nowhere to keep it, and the
+    /// tracing line is all there is.
+    fn audit(&self, record: Record) {
+        tracing::info!(
+            kind = record.kind().label(),
+            sandbox = record.sandbox_id,
+            token_id = record.token_id,
+            allowed = record.is_allowed,
+            "audit"
+        );
+        let Some(store) = self.0.store.clone() else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Err(err) = store.insert_audit(&record).await {
+                tracing::error!(%err, "failed to record an audit row");
+            }
+        });
+    }
+
+    /// Records that the secret `name` was handed on for `purpose`, to
+    /// `sandbox_id` when there is one, or refused for `refusal`.
+    fn audit_secret_used(
+        &self,
+        sandbox_id: &str,
+        name: &str,
+        purpose: &str,
+        refusal: Option<&Status>,
+    ) {
+        self.audit(Record {
+            is_allowed: refusal.is_none(),
+            reason: refusal
+                .map(|status| status.message().to_string())
+                .unwrap_or_default(),
+            ..Record::now(
+                ACTOR_API,
+                sandbox_id,
+                Payload::SecretUsed(api::SecretAudit {
+                    name: name.to_string(),
+                    purpose: purpose.to_string(),
+                }),
+            )
+        });
+    }
+
     fn secrets(&self) -> Result<&crate::secrets::Secrets, Status> {
         self.0
             .secrets
@@ -1267,7 +1314,11 @@ impl ApiService {
                 stored.insert(name, secret);
             }
         }
-        apply_secrets(network, subject, &stored)
+        let applied = apply_secrets(network, subject, &stored);
+        for name in stored.keys() {
+            self.audit_secret_used(subject.id, name, "network_policy", applied.as_ref().err());
+        }
+        applied
     }
 
     /// The registry credentials a build names, read for its node.
@@ -1305,6 +1356,9 @@ impl ApiService {
             }
             credentials.push(credential);
         }
+        for name in names {
+            self.audit_secret_used("", name, "registry", None);
+        }
         Ok(credentials)
     }
 
@@ -1333,8 +1387,9 @@ impl ApiService {
                             "no product-key secret {name} this sandbox may use; store one with \
                              `burrow secret set {name} --product-key`"
                         ))
-                    })?;
-                secret.value
+                    });
+                self.audit_secret_used(subject.id, name, "product_key", secret.as_ref().err());
+                secret?.value
             }
         };
         Ok(Some(nodepb::NodeActivation {
@@ -1399,6 +1454,7 @@ impl ApiService {
             if let Some(secret) = secrets.get_scoped(&service).await.map_err(internal)?
                 && secret.scope.admits(&subject)
             {
+                self.audit_secret_used(subject.id, &service, "kit_service", None);
                 out.insert(service, secret.value);
             }
         }
@@ -1547,14 +1603,18 @@ impl ApiService {
         let token = signer
             .sign(&claims)
             .map_err(|err| Status::internal(err.to_string()))?;
-        tracing::info!(
-            sandbox = id,
-            node = node_id,
-            ops = ?claims.ops,
-            ttl_secs,
-            jti = claims.jti,
-            "issued an access token"
-        );
+        self.audit(Record {
+            token_id: claims.jti.clone(),
+            ..Record::now(
+                ACTOR_API,
+                id,
+                Payload::AccessIssued(api::AccessIssuedAudit {
+                    ops: claims.ops.clone(),
+                    user: claims.user.clone(),
+                    expires_at_unix_ms: claims.exp as i64 * 1000,
+                }),
+            )
+        });
         Ok(common::AccessGrant {
             endpoint,
             token,
@@ -1562,6 +1622,18 @@ impl ApiService {
             sandbox_id: claims.sub,
             expires_at_unix_ms: claims.exp as i64 * 1000,
         })
+    }
+
+    fn audit_revoke(&self, sandbox_id: &str, revoked: &api::RevokeAccessResponse) {
+        self.audit(Record::now(
+            ACTOR_API,
+            sandbox_id,
+            Payload::AccessRevoked(api::AccessRevokedAudit {
+                revoked_at_unix_ms: revoked.revoked_at_ms,
+                ended_sessions: revoked.ended_sessions,
+                killed_commands: revoked.killed_commands,
+            }),
+        ));
     }
 
     /// The node holding `sandbox_id` now.
@@ -3382,6 +3454,14 @@ impl Burrow for ApiService {
             .set_scoped(&req.name, &req.value, &scope)
             .await
             .map_err(internal)?;
+        self.audit(Record::now(
+            ACTOR_API,
+            "",
+            Payload::SecretSet(api::SecretAudit {
+                name: req.name,
+                purpose: String::new(),
+            }),
+        ));
         Ok(Response::new(api::SetSecretResponse {}))
     }
 
@@ -3414,6 +3494,14 @@ impl Burrow for ApiService {
         if !removed {
             return Err(Status::not_found(format!("no secret {name}")));
         }
+        self.audit(Record::now(
+            ACTOR_API,
+            "",
+            Payload::SecretDeleted(api::SecretAudit {
+                name,
+                purpose: String::new(),
+            }),
+        ));
         Ok(Response::new(api::DeleteSecretResponse {}))
     }
 
@@ -4797,12 +4885,13 @@ impl Burrow for ApiService {
         ))
     }
 
-    type QueryAuditStream = BoxStream<api::AuditEvent>;
+    type QueryAuditStream = BoxStream<api::AuditRecord>;
 
-    /// Merges audit records from every node into one newest-first stream.
+    /// Merges the orchestrator's own audit records and every node's into one
+    /// newest-first stream.
     ///
-    /// Records live on the node that produced them, so answering means asking
-    /// each node and interleaving the results. `limit` is applied per node and
+    /// Records live where they were made, so answering means asking each
+    /// node and interleaving the results. `limit` is applied per source and
     /// again after merging, so a fleet cannot return more than was asked for.
     async fn query_audit(
         &self,
@@ -4824,16 +4913,23 @@ impl Burrow for ApiService {
             }
         }))
         .await;
-        let mut events = Vec::new();
+        let mut records = Vec::new();
+        if let Some(store) = &self.0.store {
+            let own = store
+                .query_audit(&burrow_store::AuditFilter::from(&query))
+                .await
+                .map_err(|err| Status::internal(format!("reading audit: {err}")))?;
+            records.extend(own.into_iter().map(api::AuditRecord::from));
+        }
         for page in pages.into_iter().flatten() {
-            events.extend(page.into_inner().events);
+            records.extend(page.into_inner().records);
         }
 
-        events.sort_by_key(|event| std::cmp::Reverse(event.at_unix_ms));
-        events.truncate(limit);
+        records.sort_by_key(|record| std::cmp::Reverse(record.at_unix_ms));
+        records.truncate(limit);
 
         Ok(Response::new(Box::pin(tokio_stream::iter(
-            events.into_iter().map(Ok),
+            records.into_iter().map(Ok),
         ))))
     }
 
@@ -5099,12 +5195,13 @@ impl Burrow for ApiService {
             let revoked_at_ms = revoked_at_ms.max(sandbox.access_revoked_at_ms);
             sandbox.access_revoked_at_ms = revoked_at_ms;
             self.0.sandboxes.update(sandbox).await;
-            tracing::info!(sandbox = id, revoked_at_ms, "access tokens revoked");
-            return Ok(Response::new(api::RevokeAccessResponse {
+            let revoked = api::RevokeAccessResponse {
                 ended_sessions: 0,
                 revoked_at_ms,
                 killed_commands: 0,
-            }));
+            };
+            self.audit_revoke(&id, &revoked);
+            return Ok(Response::new(revoked));
         }
         let mut client = self.node_for(&id).await?;
         let revoked = client
@@ -5114,13 +5211,7 @@ impl Burrow for ApiService {
             })
             .await?
             .into_inner();
-        tracing::info!(
-            sandbox = id,
-            revoked_at_ms = revoked.revoked_at_ms,
-            ended_sessions = revoked.ended_sessions,
-            killed_commands = revoked.killed_commands,
-            "access tokens revoked"
-        );
+        self.audit_revoke(&id, &revoked);
         Ok(Response::new(revoked))
     }
 

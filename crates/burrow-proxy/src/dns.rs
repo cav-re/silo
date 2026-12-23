@@ -311,7 +311,6 @@ impl Resolver {
             },
             bytes_sent: query.len() as u64,
             bytes_received: answer.as_ref().map(|a| a.len() as u64).unwrap_or(0),
-            dropped_records: 0,
         });
         answer
     }

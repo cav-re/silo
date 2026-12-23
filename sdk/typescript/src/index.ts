@@ -50,8 +50,9 @@ export type { ConnectionOptions, TransportOptions } from "./transport.js";
 export type {
   AllocateIpOptions,
   AppliedRule,
-  AuditEvent,
+  AuditKind,
   AuditQuery,
+  AuditRecord,
   BandwidthLimit,
   BandwidthOptions,
   BandwidthPolicy,

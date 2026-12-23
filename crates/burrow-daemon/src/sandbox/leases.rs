@@ -8,7 +8,8 @@ use tonic::Status;
 use burrow_proto::common::v1 as common;
 
 use super::{
-    BootKernel, Destroy, EVENT_STOPPED, ExpiredRule, RunningSandbox, SandboxManager, clocks_due,
+    BootKernel, DETAIL_RELEASED, Destroy, EVENT_MOVED, ExpiredRule, RunningSandbox, SandboxManager,
+    clocks_due,
 };
 
 const CLOCK_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -159,15 +160,16 @@ impl SandboxManager {
                 .map(|sandbox| {
                     let record = sandbox.record();
                     crate::metrics::Reading {
-                        mem_mib: match sandbox.is_running() {
+                        memory_mib: match sandbox.is_running() {
                             true => sandbox.mem_mib().into(),
                             false => 0,
                         },
-                        mem_resident_mib: sandbox.resident_bytes() >> 20,
+                        memory_resident_bytes: sandbox.resident_bytes(),
                         vcpus: sandbox.vcpus(),
                         cpu_percent: 0.0,
                         sandbox_id: record.id,
                         template: record.template,
+                        lessee: record.lessee,
                         tags: record.tags,
                         cpu_usage_usec: record.cpu_usage_usec,
                         rx_bytes: record.rx_bytes,
@@ -180,6 +182,11 @@ impl SandboxManager {
                 })
                 .collect(),
         );
+
+        self.metrics.publish_warm(crate::metrics::WarmReading::of(
+            &self.warm_shapes().await,
+            self.standbys.count(),
+        ));
 
         self.sweep_expired_rules().await;
 
@@ -699,7 +706,7 @@ impl SandboxManager {
                 );
             }
         }
-        self.emit(&sandbox, EVENT_STOPPED, "released").await;
+        self.emit(&sandbox, EVENT_MOVED, DETAIL_RELEASED).await;
         // Behind the response: the sandbox is out of the map and its state is
         // in the store, so the node adopting it has nothing to wait for here.
         let gate = Arc::new(tokio::sync::Mutex::new(()));

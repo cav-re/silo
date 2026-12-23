@@ -1658,37 +1658,85 @@ export interface DrainOptions extends CallOptions {
   keepPinned?: boolean;
 }
 
-/** One recorded egress attempt or DNS lookup. */
-export interface AuditEvent {
+/**
+ * What an audit record is about. `egress` is a connection or DNS lookup a
+ * sandbox made; `exec` a command started or attached to; `file` a file
+ * operation or watch; `access` an Access token a node refused; `display` a
+ * display session or screenshot; `recording` a recording started or stopped;
+ * `access_issued` and `access_revoked` Access tokens issued and revoked;
+ * `secret_used`, `secret_set` and `secret_deleted` a secret handed on, stored
+ * or deleted.
+ */
+export type AuditKind =
+  | "egress"
+  | "exec"
+  | "file"
+  | "access"
+  | "display"
+  | "recording"
+  | "access_issued"
+  | "access_revoked"
+  | "secret_used"
+  | "secret_set"
+  | "secret_deleted"
+  | "unknown";
+
+/**
+ * One audit record. Every kind has the same fields, and carries what is
+ * particular to it in `payload`:
+ *
+ * - `egress`: `sourceIp`, `destination`, `host`, `port`, `bytesSent`, `bytesReceived`
+ * - `exec`: `commandId`, `program`, `user`, `isAttach`
+ * - `file`: `op`, `path`, `destination`, `user`
+ * - `access`: `op`, `user`
+ * - `display`: `access`, `protocol`
+ * - `recording`: `recordingId`, `action`, `path`
+ * - `access_issued`: `ops`, `user`, `expiresAtUnixMs`
+ * - `access_revoked`: `revokedAtUnixMs`, `endedSessions`, `killedCommands`
+ * - `secret_used`, `secret_set`, `secret_deleted`: `name`, `purpose`
+ *
+ * No record holds a secret's value or a token, only their names and ids.
+ */
+export interface AuditRecord {
   at: Date;
+  kind: AuditKind;
+  /** The node that recorded it; `""` for a record the orchestrator made. */
+  nodeId: string;
+  /** `""` for a record about no one sandbox, such as a secret being set. */
   sandboxId: string;
-  sourceIp: string;
-  destination: string;
-  /** Hostname when burrow could identify one, otherwise empty. */
-  host: string;
-  port: number;
+  /**
+   * Who acted: `sandbox` for a sandbox's own traffic, `api` for a caller of
+   * the API, `access_token` for the holder of an Access token.
+   */
+  actor: string;
+  /** The id of the Access token the actor presented or was issued. */
+  tokenId: string;
   allowed: boolean;
   reason: string;
-  bytesSent: number;
-  bytesReceived: number;
-  nodeId: string;
+  /** Records of this sandbox the node could not keep since the one before. */
+  droppedRecords: number;
+  payload: Record<string, unknown>;
 }
 
 export interface AuditQuery extends CallOptions {
   sandboxId?: string;
-  /** Only attempts that were refused. */
+  /** Only what was refused. */
   deniedOnly?: boolean;
   /** Lower bound. */
   since?: Date | number;
+  /** Only records of these kinds. Omitted reads every kind. */
+  kinds?: Exclude<AuditKind, "unknown">[];
   limit?: number;
 }
 
 /**
  * What happened to a sandbox. Lifecycle events are named after the
- * transition: `suspended` and `resumed` for a suspend and a resume, `stopped`
- * and `started` for a stop and a cold start (`started` also for a VM restored
- * from a fork or a snapshot, and `stopped` for a guest that shut itself down
- * or crashed). `recovered` is one a node found on restart;
+ * transition: `created` and `forked` for a create and a fork, `suspended` and
+ * `resumed` for a suspend and a resume, `stopped` and `started` for a stop and
+ * a cold start (`started` also for a VM restored from a fork or a snapshot,
+ * and `stopped` for a guest that shut itself down or crashed), `failed` for a
+ * VM the node could not run, `moved` on each node a move passes, and
+ * `deleted`. `recovered` is one a node found on restart;
  * `ip_attached` and `ip_detached` carry the address as their detail, and
  * `memory_discarded` why saved memory could not be restored. `resized` is a
  * running sandbox's vCPUs or memory changing, with the new shape.
@@ -1710,6 +1758,9 @@ export type EventKind =
   | "memory_discarded"
   | "resized"
   | "slow_operation"
+  | "moved"
+  | "forked"
+  | "failed"
   | "unknown";
 
 /**
@@ -1728,11 +1779,17 @@ export interface LifecycleEvent {
   sandboxId: string;
   kind: EventKind;
   state: SandboxState;
+  /** How the VM started, on `started` and `resumed`; `null` otherwise. */
+  startedBy: SessionStart | null;
+  /** How the VM ended, on `stopped`, `suspended` and `failed`; `null` otherwise. */
+  endedBy: SessionEnd | null;
+  /** The sandbox a `forked` sandbox was made from; `""` otherwise. */
+  sourceSandboxId: string;
   /**
-   * How a VM started (`boot`, `restore`, `resume`) or stopped (`suspended`,
-   * `deleted`, `stopped`, `guest_exited`, `crashed`, `failed`, or `lost` for a
-   * VM a node found gone on restart), what a sandbox was created from (`fork:<id>`,
-   * `snapshot:<id>`), or the snapshot a commit produced.
+   * Free text: `lost` for a VM a node found gone on restart, `snapshot:<id>`
+   * for a sandbox created from a snapshot, the snapshot a `snapshot_created`
+   * produced, `released` or the source node on `moved`, the address on
+   * `ip_attached` and `ip_detached`, or why saved memory was discarded.
    */
   detail: string;
   template: string;

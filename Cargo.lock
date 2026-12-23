@@ -691,6 +691,8 @@ version = "0.1.0"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
+ "serde",
+ "serde_json",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -703,7 +705,6 @@ dependencies = [
  "base64 0.23.1",
  "burrow-common",
  "burrow-proto",
- "burrow-store",
  "bytes",
  "h2",
  "hex",

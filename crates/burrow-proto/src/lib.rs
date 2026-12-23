@@ -22,6 +22,8 @@ pub mod guest {
     }
 }
 
+pub mod audit;
+
 /// The most file data one Fs read or write carries, and the most the node puts
 /// in one upload chunk to a guest.
 pub const MAX_FILE_CHUNK: usize = 4 << 20;
@@ -101,6 +103,9 @@ impl common::v1::EventKind {
             Self::SlowOperation => "slow_operation",
             Self::Suspended => "suspended",
             Self::Resumed => "resumed",
+            Self::Moved => "moved",
+            Self::Forked => "forked",
+            Self::Failed => "failed",
         }
     }
 }
@@ -140,10 +145,11 @@ impl common::v1::SessionEnd {
     }
 
     /// The event a session ended this way logs: a suspend keeps the memory
-    /// and is `suspended`, anything else `stopped`.
+    /// and is `suspended`, a failure is `failed`, anything else `stopped`.
     pub fn event_kind(self) -> common::v1::EventKind {
         match self {
             Self::Suspended => common::v1::EventKind::Suspended,
+            Self::Failed => common::v1::EventKind::Failed,
             _ => common::v1::EventKind::Stopped,
         }
     }

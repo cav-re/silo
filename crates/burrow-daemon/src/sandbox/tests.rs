@@ -1331,7 +1331,7 @@ async fn a_sandbox_whose_vm_died_with_the_node_is_kept_stopped() {
     manager.store.put_sandbox(&stale).await.unwrap();
     let started = burrow_store::EventRow {
         sandbox_id: id.to_string(),
-        kind: EVENT_STARTED.into(),
+        kind: common::EventKind::Started.into(),
         cpu_usage_usec: 7_000,
         vcpus: 2,
         mem_mib: 1024,
@@ -1631,7 +1631,7 @@ async fn a_sandbox_with_nothing_on_disk_is_recorded_destroyed() {
     manager.store.put_sandbox(&stale).await.unwrap();
     let started = burrow_store::EventRow {
         sandbox_id: id.to_string(),
-        kind: EVENT_STARTED.into(),
+        kind: common::EventKind::Started.into(),
         cpu_usage_usec: 9_000,
         rx_bytes: 40,
         vcpus: 1,

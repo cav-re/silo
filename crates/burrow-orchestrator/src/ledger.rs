@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use burrow_proto::api::v1 as api;
-use burrow_proto::common::v1::{EventKind, SandboxState};
+use burrow_proto::common::v1::{EventKind, SandboxState, SessionEnd};
 use burrow_proto::node::v1 as nodepb;
 use burrow_store::{EventRow, OpenUsageChange, OpenUsageRow, Outage, Store, UsageCommit, UsageRow};
 
@@ -50,7 +50,7 @@ const VANISHED_AFTER_MS: i64 = 120_000;
 /// passed, and the VM stopped somewhere after that heartbeat.
 const DETAIL_LOST: &str = "lost";
 
-/// The detail of the `stopped` event a node logs as it lets go of a sandbox
+/// The detail of the `moved` event a node logs as it lets go of a sandbox
 /// for a move, its state in the object store.
 const DETAIL_RELEASED: &str = "released";
 
@@ -78,24 +78,31 @@ fn kind(event: &EventRow) -> EventKind {
     EventKind::try_from(event.kind).unwrap_or_default()
 }
 
+fn is_released(event: &EventRow) -> bool {
+    kind(event) == EventKind::Moved && event.detail == DETAIL_RELEASED
+}
+
 fn effect(event: &EventRow) -> Effect {
     match kind(event) {
-        EventKind::Created | EventKind::Started | EventKind::Resumed | EventKind::AgentReady => {
-            Effect::Enter(RUNNING)
-        }
+        EventKind::Created
+        | EventKind::Forked
+        | EventKind::Started
+        | EventKind::Resumed
+        | EventKind::AgentReady => Effect::Enter(RUNNING),
         EventKind::Suspended => Effect::Enter(SUSPENDED),
         // The VM of a sandbox being deleted; `deleted` follows at once.
-        EventKind::Stopped if event.detail == "deleted" => Effect::Keep,
-        // A node letting go of a suspended sandbox for a move is `stopped`
-        // in the state it left it in.
-        EventKind::Stopped => Effect::Enter(match counted(event.state) {
+        EventKind::Stopped if event.ended_by == SessionEnd::Deleted as i32 => Effect::Keep,
+        // Counted in the state the node left the sandbox in.
+        EventKind::Stopped | EventKind::Failed => Effect::Enter(match counted(event.state) {
             Some(SUSPENDED) => SUSPENDED,
             _ => STOPPED,
         }),
         EventKind::Deleted => Effect::End,
-        // A node's restart reporting each sandbox it holds, in the state it
-        // found it.
-        EventKind::Recovered => counted(event.state).map_or(Effect::Keep, Effect::Enter),
+        // A move, on either node, and a node's restart reporting each sandbox
+        // it holds, in the state the sandbox is in.
+        EventKind::Moved | EventKind::Recovered => {
+            counted(event.state).map_or(Effect::Keep, Effect::Enter)
+        }
         _ => Effect::Keep,
     }
 }
@@ -103,18 +110,23 @@ fn effect(event: &EventRow) -> Effect {
 /// Only an event that puts a sandbox on a node can move it there: a node that
 /// lets go of a sandbox another node adopted reports that after the adoption.
 fn places(event: &EventRow) -> bool {
-    matches!(
-        kind(event),
-        EventKind::Created | EventKind::Started | EventKind::Resumed | EventKind::AgentReady
-    )
+    match kind(event) {
+        EventKind::Created
+        | EventKind::Forked
+        | EventKind::Started
+        | EventKind::Resumed
+        | EventKind::AgentReady => true,
+        EventKind::Moved => !is_released(event),
+        _ => false,
+    }
 }
 
 /// The node holding the sandbox after `event`: none once its node released
 /// it for a move, until a node takes it up.
 fn holder(event: &EventRow) -> &str {
-    match kind(event) {
-        EventKind::Stopped if event.detail == DETAIL_RELEASED => "",
-        _ => &event.node_id,
+    match is_released(event) {
+        true => "",
+        false => &event.node_id,
     }
 }
 
@@ -793,7 +805,7 @@ mod tests {
             event(EventKind::Suspended, Suspended, 60_000, 30_000_000, 5_000),
             event(EventKind::Resumed, Running, 120_000, 30_000_000, 5_000),
             EventRow {
-                detail: "deleted".into(),
+                ended_by: SessionEnd::Deleted as i32,
                 ..event(EventKind::Stopped, Running, 150_000, 40_000_000, 9_000)
             },
             event(EventKind::Deleted, Running, 150_005, 40_000_000, 9_000),
@@ -877,9 +889,9 @@ mod tests {
     #[test]
     fn a_late_report_from_a_node_the_sandbox_left_moves_nothing() {
         use SandboxState::*;
-        let mut adopted = event(EventKind::Started, Running, 2_000, 500, 0);
+        let mut adopted = event(EventKind::Moved, Running, 2_000, 500, 0);
         adopted.node_id = "node_b".into();
-        let released = event(EventKind::Stopped, Suspended, 3_000, 400, 0);
+        let released = released(3_000, 400, 0);
         let (rows, open) = replay(&[
             event(EventKind::Stopped, Suspended, 1_000, 400, 0),
             adopted,
@@ -1602,7 +1614,7 @@ mod tests {
     fn released(at: i64, cpu: u64, rx: u64) -> EventRow {
         EventRow {
             detail: DETAIL_RELEASED.into(),
-            ..event(EventKind::Stopped, SandboxState::Suspended, at, cpu, rx)
+            ..event(EventKind::Moved, SandboxState::Suspended, at, cpu, rx)
         }
     }
 
@@ -1612,7 +1624,7 @@ mod tests {
     #[test]
     fn a_released_sandbox_is_suspended_on_no_node_until_taken_up() {
         use SandboxState::*;
-        let mut adopted = event(EventKind::Started, Running, 200_000, 3_000, 70);
+        let mut adopted = event(EventKind::Moved, Running, 200_000, 3_000, 70);
         adopted.node_id = "node_b".into();
         let (rows, open) = replay(&[
             event(EventKind::Started, Running, 1_000, 0, 0),
@@ -1764,7 +1776,7 @@ mod tests {
         assert_eq!(
             of("sbx_waits"),
             [
-                ("n1", RUNNING, 1_000, 60_000, "stopped"),
+                ("n1", RUNNING, 1_000, 60_000, "moved"),
                 ("", SUSPENDED, 60_000, hour + 1_000, CLOSED_BY_CHECKPOINT),
                 ("", SUSPENDED, hour + 1_000, hour + 90_000, "started"),
             ]
@@ -1772,7 +1784,7 @@ mod tests {
         assert_eq!(
             of("sbx_removed"),
             [
-                ("n1", RUNNING, 1_000, 60_000, "stopped"),
+                ("n1", RUNNING, 1_000, 60_000, "moved"),
                 ("", SUSPENDED, 60_000, 60_000, CLOSED_BY_VANISHED),
             ]
         );

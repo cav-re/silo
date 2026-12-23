@@ -39,7 +39,7 @@ def test_events_maps_the_request_and_each_row():
                 sandbox_id="sbx_a",
                 kind=common_pb2.EVENT_KIND_STARTED,
                 state=common_pb2.SANDBOX_STATE_RUNNING,
-                detail="boot",
+                started_by=common_pb2.SESSION_START_BOOT,
                 template="python",
                 tags={"team": "ml"},
                 cpu_usage_usec=1200,
@@ -61,10 +61,45 @@ def test_events_maps_the_request_and_each_row():
     assert event.seq == 48
     assert event.kind == "started"
     assert event.state == "running"
-    assert event.detail == "boot"
+    assert event.started_by == "boot"
+    assert event.ended_by == ""
+    assert event.detail == ""
     assert event.at == datetime(2026, 9, 21, 14, 13, 20, tzinfo=timezone.utc)
     assert event.tags == {"team": "ml"}
     assert event.memory_mib == 1024
+
+
+def test_audit_maps_the_query_and_the_common_fields_and_payload():
+    burrow = burrow_streaming(
+        [
+            api_pb2.AuditRecord(
+                at_unix_ms=1_790_000_000_000,
+                kind=api_pb2.AUDIT_KIND_ACCESS_ISSUED,
+                sandbox_id="sbx_a",
+                actor="api",
+                token_id="4f1c",
+                is_allowed=True,
+                access_issued=api_pb2.AccessIssuedAudit(
+                    ops=["exec"], user="dev", expires_at_unix_ms=1_790_000_600_000
+                ),
+            )
+        ]
+    )
+    [record] = burrow.audit(kinds=["access_issued", "secret_used"], denied_only=True)
+    _, request, _ = burrow._transport.calls[0]
+    assert list(request.kinds) == [
+        api_pb2.AUDIT_KIND_ACCESS_ISSUED,
+        api_pb2.AUDIT_KIND_SECRET_USED,
+    ]
+    assert request.is_denied_only
+    assert record.kind == "access_issued"
+    assert record.node_id == ""
+    assert (record.actor, record.token_id, record.allowed) == ("api", "4f1c", True)
+    assert record.payload == {
+        "ops": ["exec"],
+        "user": "dev",
+        "expires_at_unix_ms": 1_790_000_600_000,
+    }
 
 
 def test_a_follow_has_no_deadline():

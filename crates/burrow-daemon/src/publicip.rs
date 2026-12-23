@@ -335,7 +335,6 @@ pub fn spawn_audit(manager: crate::sandbox::SandboxManager) {
                     ),
                     bytes_sent: 0,
                     bytes_received: 0,
-                    dropped_records: 0,
                 });
             }
             let _ = child.wait().await;

@@ -1,18 +1,24 @@
-//! Audit records for egress attempts.
+//! A node's audit trail.
 //!
 //! Every connection a sandbox opens produces exactly one record, whether it
-//! was allowed or denied. Records are appended as JSON lines, which a log
-//! shipper can tail without tooling.
+//! was allowed or denied, and so does every command, file operation, display
+//! session and refused token on the node. Records are appended as JSON lines
+//! of the one [`Record`] shape, which a log shipper can tail without tooling,
+//! and handed to a sink, which is how the node's store gets them.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
+use burrow_proto::api::v1 as api;
+use burrow_proto::audit::{Payload, Record};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// An egress attempt, as the data path describes it.
+#[derive(Debug, Clone)]
 pub struct EgressEvent {
     pub at_ms: i64,
     pub sandbox_id: String,
@@ -25,21 +31,33 @@ pub struct EgressEvent {
     pub reason: String,
     pub bytes_sent: u64,
     pub bytes_received: u64,
-    /// Records for this sandbox that the queue could not take since the last
-    /// one that got through.
-    ///
-    /// A dropped record is a gap in the log, and a gap that is not marked is
-    /// indistinguishable from a sandbox that was quiet. Carrying the count on
-    /// the next record that does get through makes the gap visible to whatever
-    /// reads the log, without a record of its own that would itself have to be
-    /// queued. Omitted from the JSON when it is zero, which is the normal case.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub dropped_records: u64,
 }
 
-fn is_zero(count: &u64) -> bool {
-    *count == 0
+impl From<EgressEvent> for Record {
+    fn from(event: EgressEvent) -> Self {
+        Self {
+            at_unix_ms: event.at_ms,
+            node_id: String::new(),
+            sandbox_id: event.sandbox_id,
+            actor: burrow_proto::audit::ACTOR_SANDBOX.into(),
+            token_id: String::new(),
+            is_allowed: event.is_allowed,
+            reason: event.reason,
+            dropped_records: 0,
+            payload: Payload::Egress(api::EgressAudit {
+                source_ip: event.source_ip,
+                destination: event.destination,
+                host: event.host.unwrap_or_default(),
+                port: u32::from(event.port),
+                bytes_sent: event.bytes_sent,
+                bytes_received: event.bytes_received,
+            }),
+        }
+    }
 }
+
+/// Where every record goes besides the file: the node's store.
+pub type Sink = Arc<dyn Fn(Record) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Queue depth for refusals, and for records of traffic that was allowed.
 ///
@@ -69,7 +87,7 @@ const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// a sandbox that is deliberately generating denials.
 const REFUSAL_WAITERS: usize = 256;
 
-/// Buffered writer for audit events.
+/// Buffered writer for audit records.
 ///
 /// Writes happen on a dedicated task so a slow or full disk slows logging
 /// rather than blocking the data path. If the queue fills, events are dropped:
@@ -79,26 +97,28 @@ const REFUSAL_WAITERS: usize = 256;
 /// that sandbox's next record rather than passing in silence.
 #[derive(Clone)]
 pub struct AuditLog {
-    refusals: mpsc::Sender<EgressEvent>,
-    allowed: mpsc::Sender<EgressEvent>,
+    refusals: mpsc::Sender<Record>,
+    allowed: mpsc::Sender<Record>,
     /// Records dropped since each sandbox's last successful one.
     dropped: Arc<Mutex<HashMap<String, u64>>>,
     waiters: Arc<tokio::sync::Semaphore>,
-    /// Shown every record as it is made, before the queue can drop it.
+    /// Shown every egress record as it is made, before the queue can drop it.
     observer: Option<Observer>,
+    /// The node's id, stamped on every record; empty until it has one.
+    node_id: Arc<Mutex<String>>,
 }
 
-/// A callback shown every audit record.
+/// A callback shown every egress record.
 pub type Observer = Arc<dyn Fn(&EgressEvent) + Send + Sync>;
 
 impl AuditLog {
-    /// Writes to a JSON-lines file, and to a store when one is given.
+    /// Writes to a JSON-lines file, and to `sink` when one is given.
     ///
-    /// Both: the file is what a log shipper tails, the store is what
+    /// Both: the file is what a log shipper tails, the sink is what
     /// `QueryAudit` reads. Neither is derivable from the other cheaply.
-    pub fn new(path: PathBuf, store: Option<std::sync::Arc<burrow_store::Store>>) -> Self {
-        let (refusals, mut refusal_rx) = mpsc::channel::<EgressEvent>(REFUSAL_QUEUE);
-        let (allowed, mut allowed_rx) = mpsc::channel::<EgressEvent>(ALLOWED_QUEUE);
+    pub fn new(path: PathBuf, sink: Option<Sink>) -> Self {
+        let (refusals, mut refusal_rx) = mpsc::channel::<Record>(REFUSAL_QUEUE);
+        let (allowed, mut allowed_rx) = mpsc::channel::<Record>(ALLOWED_QUEUE);
         tokio::spawn(async move {
             if let Some(parent) = path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
@@ -129,7 +149,7 @@ impl AuditLog {
                     // forever, so the loop ends when either does.
                     return;
                 };
-                write(&mut file, &store, event).await;
+                write(&mut file, &sink, event).await;
             }
         });
         Self {
@@ -138,7 +158,14 @@ impl AuditLog {
             dropped: Arc::new(Mutex::new(HashMap::new())),
             waiters: Arc::new(tokio::sync::Semaphore::new(REFUSAL_WAITERS)),
             observer: None,
+            node_id: Arc::default(),
         }
+    }
+
+    /// The same log, stamping `node_id`'s current value on every record.
+    pub fn for_node(mut self, node_id: Arc<Mutex<String>>) -> Self {
+        self.node_id = node_id;
+        self
     }
 
     /// The same log, also showing every record to `observer` as it is made.
@@ -150,7 +177,7 @@ impl AuditLog {
         self
     }
 
-    pub fn record(&self, mut event: EgressEvent) {
+    pub fn record(&self, event: EgressEvent) {
         tracing::info!(
             sandbox = event.sandbox_id,
             destination = event.destination,
@@ -159,14 +186,25 @@ impl AuditLog {
             reason = event.reason,
             "egress"
         );
-
-        // Whatever this sandbox lost since its last record travels with this
-        // one, so the gap is visible to whoever reads the log. Taken before
-        // the send, and put back if this record is itself dropped.
-        event.dropped_records = self.take_dropped(&event.sandbox_id);
         if let Some(observer) = &self.observer {
             observer(&event);
         }
+        self.log(event.into());
+    }
+
+    /// Queues a record of any kind, stamped with this node's id.
+    pub fn log(&self, mut event: Record) {
+        event.node_id = self.node_id.lock().unwrap().clone();
+        // Whatever this sandbox lost since its last record travels with this
+        // one, so the gap is visible to whoever reads the log. Taken before
+        // the send, and put back if this record is itself dropped.
+        //
+        // A dropped record is a gap in the log, and a gap that is not marked
+        // is indistinguishable from a sandbox that was quiet. Carrying the
+        // count on the next record that does get through makes the gap
+        // visible without a record of its own that would itself have to be
+        // queued.
+        event.dropped_records = self.take_dropped(&event.sandbox_id);
 
         let queue = if event.is_allowed {
             &self.allowed
@@ -223,7 +261,7 @@ impl AuditLog {
             .unwrap_or_default()
     }
 
-    fn count_drop(&self, event: EgressEvent) {
+    fn count_drop(&self, event: Record) {
         count_drop_in(&self.dropped, event);
     }
 }
@@ -232,7 +270,7 @@ impl AuditLog {
 ///
 /// The count the lost record was carrying goes back with it, so a run of drops
 /// accumulates rather than each one forgetting the last.
-fn count_drop_in(dropped: &Mutex<HashMap<String, u64>>, event: EgressEvent) {
+fn count_drop_in(dropped: &Mutex<HashMap<String, u64>>, event: Record) {
     let mut dropped = dropped.lock().unwrap();
     let count = dropped.entry(event.sandbox_id.clone()).or_insert(0);
     *count += 1 + event.dropped_records;
@@ -244,36 +282,18 @@ fn count_drop_in(dropped: &Mutex<HashMap<String, u64>>, event: EgressEvent) {
             sandbox = event.sandbox_id,
             dropped = *count,
             allowed = event.is_allowed,
-            "audit queue full; dropped an egress record"
+            kind = event.kind().label(),
+            "audit queue full; dropped a record"
         );
     }
 }
 
-async fn write(
-    file: &mut tokio::fs::File,
-    store: &Option<std::sync::Arc<burrow_store::Store>>,
-    event: EgressEvent,
-) {
-    if let Some(store) = store
-        && let Err(err) = store
-            .insert_egress(&burrow_store::EgressRow {
-                at_ms: event.at_ms,
-                sandbox_id: event.sandbox_id.clone(),
-                source_ip: event.source_ip.clone(),
-                destination: event.destination.clone(),
-                host: event.host.clone().unwrap_or_default(),
-                port: event.port as u32,
-                is_allowed: event.is_allowed,
-                reason: event.reason.clone(),
-                bytes_sent: event.bytes_sent as i64,
-                bytes_received: event.bytes_received as i64,
-            })
-            .await
-    {
-        tracing::error!(%err, "failed to record audit row");
+async fn write(file: &mut tokio::fs::File, sink: &Option<Sink>, event: Record) {
+    let line = serde_json::to_vec(&event);
+    if let Some(sink) = sink {
+        sink(event).await;
     }
-
-    let Ok(mut line) = serde_json::to_vec(&event) else {
+    let Ok(mut line) = line else {
         return;
     };
     line.push(b'\n');
@@ -298,17 +318,12 @@ mod tests {
             reason: if allowed { "allowed" } else { "denied" }.into(),
             bytes_sent: 0,
             bytes_received: 0,
-            dropped_records: 0,
         }
     }
 
     /// An `AuditLog` whose queues nothing is draining, so the drop paths can
     /// be exercised without racing a writer.
-    fn stalled() -> (
-        AuditLog,
-        mpsc::Receiver<EgressEvent>,
-        mpsc::Receiver<EgressEvent>,
-    ) {
+    fn stalled() -> (AuditLog, mpsc::Receiver<Record>, mpsc::Receiver<Record>) {
         let (refusals, refusal_rx) = mpsc::channel(2);
         let (allowed, allowed_rx) = mpsc::channel(2);
         (
@@ -318,6 +333,7 @@ mod tests {
                 dropped: Arc::new(Mutex::new(HashMap::new())),
                 waiters: Arc::new(tokio::sync::Semaphore::new(REFUSAL_WAITERS)),
                 observer: None,
+                node_id: Arc::new(Mutex::new("node_a".into())),
             },
             refusal_rx,
             allowed_rx,
@@ -339,6 +355,7 @@ mod tests {
         let received = refusals.try_recv().expect("the refusal must be queued");
         assert!(!received.is_allowed);
         assert_eq!(received.reason, "denied");
+        assert_eq!(received.node_id, "node_a");
     }
 
     /// A dropped record is a gap in the log, and an unmarked gap reads as a
@@ -414,22 +431,15 @@ mod tests {
         assert_eq!(*log.dropped.lock().unwrap().get("sbx").unwrap(), 1);
     }
 
-    /// Zero is the normal case, so the field is absent from an ordinary line.
+    /// An egress record is the common shape with an `egress` payload.
     #[test]
-    fn the_drop_count_is_absent_from_an_ordinary_record() {
-        let line = serde_json::to_string(&event("sbx", true)).unwrap();
-        assert!(!line.contains("dropped_records"), "{line}");
-
-        let mut lossy = event("sbx", true);
-        lossy.dropped_records = 7;
-        let line = serde_json::to_string(&lossy).unwrap();
-        assert!(line.contains("\"dropped_records\":7"), "{line}");
-
-        // A record with no drops omits the field, and reads back as zero.
-        let old = r#"{"at_ms":0,"sandbox_id":"s","source_ip":"1.2.3.4",
-            "destination":"d","host":null,"port":443,"is_allowed":true,
-            "reason":"allowed","bytes_sent":0,"bytes_received":0}"#;
-        let parsed: EgressEvent = serde_json::from_str(old).unwrap();
-        assert_eq!(parsed.dropped_records, 0);
+    fn an_egress_event_becomes_an_egress_record() {
+        let record = Record::from(event("sbx", false));
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(value["kind"], "egress");
+        assert_eq!(value["actor"], "sandbox");
+        assert_eq!(value["payload"]["host"], "example.com");
+        assert_eq!(value["payload"]["port"], 443);
+        assert!(value.get("dropped_records").is_none());
     }
 }

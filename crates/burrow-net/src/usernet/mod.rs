@@ -378,7 +378,6 @@ impl Flow<'_> {
             reason: self.reason,
             bytes_sent: self.sent,
             bytes_received: self.received,
-            dropped_records: 0,
         });
     }
 }

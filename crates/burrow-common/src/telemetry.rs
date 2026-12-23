@@ -463,6 +463,30 @@ pub fn init(
     }
 }
 
+/// Counts the rows a retention pruner removed from `table`, on the meter of
+/// `service`, and logs how the pass went.
+pub fn record_pruned<E: std::fmt::Display>(
+    service: &'static str,
+    table: &'static str,
+    pruned: Result<usize, E>,
+) {
+    match pruned {
+        Ok(0) => {}
+        Ok(removed) => {
+            tracing::info!(table, removed, "pruned rows past their retention");
+            opentelemetry::global::meter(service)
+                .u64_counter("burrow.store.pruned_rows_count")
+                .with_description("Rows removed from the store for being past their retention")
+                .build()
+                .add(
+                    removed as u64,
+                    &[opentelemetry::KeyValue::new("table", table)],
+                );
+        }
+        Err(err) => tracing::error!(table, %err, "pruning failed"),
+    }
+}
+
 /// W3C trace-context propagation from a caller to the orchestrator and from
 /// the orchestrator to nodes.
 ///

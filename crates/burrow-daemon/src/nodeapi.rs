@@ -9,6 +9,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 
 use burrow_proto::api::v1 as api;
+use burrow_proto::audit::{ACTOR_ACCESS_TOKEN, ACTOR_API, Payload, Record};
 use burrow_proto::common::v1 as common;
 use burrow_proto::guest::v1 as guestpb;
 use burrow_proto::node::v1 as nodepb;
@@ -36,7 +37,109 @@ pub struct NodeApi {
     pub access_sessions: std::sync::Arc<crate::access::Sessions>,
 }
 
+/// Who a command, file operation or display session on this node is for, as
+/// its audit record names them.
+#[derive(Debug, Clone)]
+pub(crate) struct Caller {
+    actor: &'static str,
+    token_id: String,
+    /// The guest user the caller's token confines it to; empty for none.
+    pub user: String,
+}
+
+impl Caller {
+    /// A call the orchestrator relayed for a caller of its API.
+    pub(crate) fn api() -> Self {
+        Self {
+            actor: ACTOR_API,
+            token_id: String::new(),
+            user: String::new(),
+        }
+    }
+
+    /// A call made directly with the Access token `token_id`.
+    pub(crate) fn access_token(token_id: &str, user: &str) -> Self {
+        Self {
+            actor: ACTOR_ACCESS_TOKEN,
+            token_id: token_id.to_string(),
+            user: user.to_string(),
+        }
+    }
+
+    /// The record of what this caller did to `sandbox_id`, refused when
+    /// `refusal` gives a reason.
+    pub(crate) fn record(
+        &self,
+        sandbox_id: &str,
+        payload: Payload,
+        refusal: Option<&str>,
+    ) -> Record {
+        Record {
+            token_id: self.token_id.clone(),
+            is_allowed: refusal.is_none(),
+            reason: refusal.unwrap_or_default().to_string(),
+            ..Record::now(self.actor, sandbox_id, payload)
+        }
+    }
+}
+
 impl NodeApi {
+    /// Records what `caller` did to `sandbox_id`.
+    pub(crate) fn audit(
+        &self,
+        caller: &Caller,
+        sandbox_id: &str,
+        payload: Payload,
+        refusal: Option<&str>,
+    ) {
+        self.sandboxes
+            .audit_record(caller.record(sandbox_id, payload, refusal));
+    }
+
+    /// One file operation for `caller`, audited.
+    pub(crate) async fn fs_audited(
+        &self,
+        req: api::FsRequest,
+        caller: &Caller,
+    ) -> Result<api::FsResponse, Status> {
+        let sandbox_id = req.sandbox_id.clone();
+        let (op, path, destination) = transcode::<_, guestpb::FsRequest>(&req)
+            .ok()
+            .and_then(|guest| guest.op)
+            .map(|op| {
+                let (syscall, path, dest) = op.describe();
+                (syscall, path.to_string(), dest.to_string())
+            })
+            .unwrap_or_default();
+        let user = match (caller.user.as_str(), req.user.as_str()) {
+            ("", requested) => requested.to_string(),
+            (token, _) => token.to_string(),
+        };
+        let result = self.fs_as(req, caller.user.clone()).await;
+        let refusal = match &result {
+            Err(status) => Some(status.message().to_string()),
+            Ok(api::FsResponse {
+                result: Some(api::fs_response::Result::Error(err)),
+            }) if err.code == "EACCES" => Some(format!("{} {}: EACCES", err.syscall, err.path)),
+            Ok(_) => None,
+        };
+        // A read, write or close on an open file names no path; its open did.
+        if !path.is_empty() || refusal.is_some() {
+            self.audit(
+                caller,
+                &sandbox_id,
+                Payload::File(api::FileAudit {
+                    op: op.to_string(),
+                    path,
+                    destination,
+                    user,
+                }),
+                refusal.as_deref(),
+            );
+        }
+        result
+    }
+
     /// Fails unless `id` is a Windows guest, for what only one has.
     async fn require_windows(&self, id: &str) -> Result<(), Status> {
         let sandbox = self.sandboxes.get(id).await?;
@@ -102,7 +205,7 @@ impl NodeApi {
     pub(crate) async fn attach_stream<S>(
         &self,
         mut inbound: S,
-        user: String,
+        caller: Caller,
     ) -> Result<BoxStream<api::ExecOutput>, Status>
     where
         S: Stream<Item = Result<api::AttachInput, Status>> + Send + Unpin + 'static,
@@ -118,7 +221,18 @@ impl NodeApi {
         };
         let command_id = check_command_id(&start.command_id)?;
         let sandbox = self.sandboxes.get(&start.sandbox_id).await?;
-        check_exec(&sandbox.policy())?;
+        let user = caller.user.clone();
+        let attached = Payload::Exec(api::ExecAudit {
+            command_id: command_id.clone(),
+            program: String::new(),
+            user: user.clone(),
+            is_attach: true,
+        });
+        if let Err(status) = check_exec(&sandbox.policy()) {
+            self.audit(&caller, sandbox.id(), attached, Some(status.message()));
+            return Err(status);
+        }
+        self.audit(&caller, sandbox.id(), attached, None);
 
         // A command whose whole log is on the node needs nothing from the
         // guest, which may be suspended; anything else is asked about, both
@@ -215,12 +329,23 @@ impl NodeApi {
     pub(crate) async fn watch_as(
         &self,
         req: api::WatchRequest,
-        user: String,
+        caller: Caller,
     ) -> Result<BoxStream<api::WatchEvent>, Status> {
         let sandbox = self.sandboxes.get(&req.sandbox_id).await?;
+        let user = caller.user.clone();
+        let watched = Payload::File(api::FileAudit {
+            op: "watch".into(),
+            path: req.path.clone(),
+            destination: String::new(),
+            user: user.clone(),
+        });
         // A watch reports every path under the one it is given, so it is held
         // to the same scopes a listing is.
-        check_read_path(&sandbox.policy(), &req.path)?;
+        if let Err(status) = check_read_path(&sandbox.policy(), &req.path) {
+            self.audit(&caller, sandbox.id(), watched, Some(status.message()));
+            return Err(status);
+        }
+        self.audit(&caller, sandbox.id(), watched, None);
         require_files_as_user(&sandbox, &user).await?;
         let mut agent = sandbox.agent().await?;
 
@@ -296,6 +421,7 @@ impl NodeApi {
     pub(crate) async fn exec_stream<S>(
         &self,
         mut inbound: S,
+        caller: Caller,
     ) -> Result<BoxStream<api::ExecOutput>, Status>
     where
         S: Stream<Item = Result<api::ExecInput, Status>> + Send + Unpin + 'static,
@@ -312,9 +438,23 @@ impl NodeApi {
         };
 
         let sandbox = self.sandboxes.get(&start.sandbox_id).await?;
+        let mut audited = api::ExecAudit {
+            command_id: String::new(),
+            program: start.cmd.first().cloned().unwrap_or_default(),
+            user: start.user.clone(),
+            is_attach: false,
+        };
         // Checked here rather than in the guest: the agent is inside the
         // boundary this policy draws, so it cannot be the thing that holds it.
-        check_exec(&sandbox.policy())?;
+        if let Err(status) = check_exec(&sandbox.policy()) {
+            self.audit(
+                &caller,
+                sandbox.id(),
+                Payload::Exec(audited),
+                Some(status.message()),
+            );
+            return Err(status);
+        }
         let trace = self.sandboxes.trace(Operation::Exec, &sandbox);
         if let Some(probe) = sandbox.probe() {
             trace.attach_if_slow(probe);
@@ -363,6 +503,7 @@ impl NodeApi {
         if !user.is_empty() {
             check_exec_user(&user)?;
         }
+        audited.user = user.clone();
 
         let agent_start = guestpb::ExecInput {
             input: Some(guestpb::exec_input::Input::Start(guestpb::ExecStart {
@@ -403,6 +544,17 @@ impl NodeApi {
                 trace.mark("start");
                 let error = res.as_ref().err().map(tonic::Status::message);
                 manager.finish_trace(&sandbox, &trace, error);
+                if let Ok(guestpb::ExecOutput {
+                    output: Some(guestpb::exec_output::Output::CommandId(id)),
+                }) = &res
+                {
+                    audited.command_id = bounded(id.clone(), MAX_COMMAND_ID);
+                }
+                manager.audit_record(caller.record(
+                    sandbox.id(),
+                    Payload::Exec(std::mem::take(&mut audited)),
+                    error,
+                ));
             }
             res.map(translate_exec_output)
         });
@@ -1749,7 +1901,9 @@ impl NodeService for NodeApi {
         &self,
         req: Request<tonic::Streaming<api::ExecInput>>,
     ) -> Result<Response<Self::ExecStream>, Status> {
-        self.exec_stream(req.into_inner()).await.map(Response::new)
+        self.exec_stream(req.into_inner(), Caller::api())
+            .await
+            .map(Response::new)
     }
 
     type AttachStream = BoxStream<api::ExecOutput>;
@@ -1758,7 +1912,7 @@ impl NodeService for NodeApi {
         &self,
         req: Request<tonic::Streaming<api::AttachInput>>,
     ) -> Result<Response<Self::AttachStream>, Status> {
-        self.attach_stream(req.into_inner(), String::new())
+        self.attach_stream(req.into_inner(), Caller::api())
             .await
             .map(Response::new)
     }
@@ -1769,13 +1923,13 @@ impl NodeService for NodeApi {
         &self,
         req: Request<api::WatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
-        self.watch_as(req.into_inner(), String::new())
+        self.watch_as(req.into_inner(), Caller::api())
             .await
             .map(Response::new)
     }
 
     async fn fs(&self, req: Request<api::FsRequest>) -> Result<Response<api::FsResponse>, Status> {
-        self.fs_as(req.into_inner(), String::new())
+        self.fs_audited(req.into_inner(), &Caller::api())
             .await
             .map(Response::new)
     }
@@ -1818,32 +1972,19 @@ impl NodeService for NodeApi {
     ) -> Result<Response<nodepb::AuditPage>, Status> {
         let req = req.into_inner();
         let node_id = self.node_id();
-        let rows = self
+        let records = self
             .store
-            .query_egress(&burrow_store::EgressFilter {
-                sandbox_id: (!req.sandbox_id.is_empty()).then(|| req.sandbox_id.clone()),
-                is_denied_only: req.is_denied_only,
-                since_ms: (req.since_unix_ms != 0).then_some(req.since_unix_ms),
-                limit: req.limit,
-            })
+            .query_audit(&burrow_store::AuditFilter::from(&req))
             .await
             .map_err(|err| Status::internal(format!("reading audit: {err}")))?;
-
         Ok(Response::new(nodepb::AuditPage {
-            events: rows
+            records: records
                 .into_iter()
-                .map(|r| api::AuditEvent {
-                    at_unix_ms: r.at_ms,
-                    sandbox_id: r.sandbox_id,
-                    source_ip: r.source_ip,
-                    destination: r.destination,
-                    host: r.host,
-                    port: r.port,
-                    is_allowed: r.is_allowed,
-                    reason: r.reason,
-                    bytes_sent: r.bytes_sent as u64,
-                    bytes_received: r.bytes_received as u64,
-                    node_id: node_id.clone(),
+                .map(|record| {
+                    api::AuditRecord::from(Record {
+                        node_id: node_id.clone(),
+                        ..record
+                    })
                 })
                 .collect(),
         }))

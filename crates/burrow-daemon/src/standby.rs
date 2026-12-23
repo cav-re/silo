@@ -99,6 +99,11 @@ impl Standbys {
         ready.remove(&dir)
     }
 
+    /// How many standbys are waiting.
+    pub fn count(&self) -> u64 {
+        self.ready.lock().unwrap().len() as u64
+    }
+
     /// Takes every standby, for a node stopping.
     pub fn drain(&self) -> Vec<Standby> {
         self.ready.lock().unwrap().drain().map(|(_, s)| s).collect()

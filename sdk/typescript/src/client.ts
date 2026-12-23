@@ -1,6 +1,6 @@
 import { BurrowError } from "./errors.js";
 import { Ips } from "./ip.js";
-import { Sandbox, toSandboxInfo } from "./sandbox.js";
+import { SESSION_ENDS, SESSION_STARTS, Sandbox, toSandboxInfo } from "./sandbox.js";
 import { Snapshot, type ListSnapshotsOptions } from "./snapshot.js";
 import {
   type BuildOptions,
@@ -15,8 +15,9 @@ import type {
   ClusterStatus,
   Migration,
   UpgradeCheck,
-  AuditEvent,
+  AuditKind,
   AuditQuery,
+  AuditRecord,
   CallOptions,
   CreateOptions,
   DrainOptions,
@@ -42,7 +43,7 @@ import type {
   UsageSum,
 } from "./types.js";
 import { Volume, type CreateVolumeOptions, type ListVolumesOptions } from "./volume.js";
-import { dateOf, dateOrNull, enumOf, msOf, toKernelInfo } from "./wire.js";
+import { dateOf, dateOrNull, enumOf, enumTo, msOf, toKernelInfo } from "./wire.js";
 
 /**
  * Runs `use` against a client opened for one call. Every handle `use` hands
@@ -353,7 +354,30 @@ const EVENT_KINDS: readonly EventKind[] = [
   "slow_operation",
   "suspended",
   "resumed",
+  "moved",
+  "forked",
+  "failed",
 ];
+
+const AUDIT_KINDS: readonly AuditKind[] = [
+  "egress",
+  "exec",
+  "file",
+  "access",
+  "display",
+  "recording",
+  "access_issued",
+  "access_revoked",
+  "secret_used",
+  "secret_set",
+  "secret_deleted",
+];
+
+/** The enum value `raw` names, or `null` for an unspecified one. */
+function causeOf<T extends string>(raw: unknown, prefix: string, known: readonly T[]): T | "unknown" | null {
+  const name = String(raw ?? "");
+  return name === "" || name === `${prefix}UNSPECIFIED` ? null : enumOf(raw, prefix, known);
+}
 
 const USAGE_STATES: readonly UsageState[] = ["running", "suspended", "stopped"];
 
@@ -423,12 +447,18 @@ export class Burrow {
   }
 
   /**
-   * Reads the egress audit trail, newest first.
+   * Reads the audit trail, newest first: egress attempts and DNS lookups,
+   * commands, file operations, display sessions and recordings, refused
+   * Access tokens, Access tokens issued and revoked, and every use and change
+   * of a secret.
    *
-   * Records cover both connection attempts and DNS lookups, so an attempt is
-   * visible even when the policy blocked it.
+   * ```ts
+   * for await (const record of burrow.audit({ kinds: ["exec"], deniedOnly: true })) {
+   *   console.log(record.at, record.sandboxId, record.payload);
+   * }
+   * ```
    */
-  async *audit(query: AuditQuery = {}): AsyncGenerator<AuditEvent> {
+  async *audit(query: AuditQuery = {}): AsyncGenerator<AuditRecord> {
     for await (const raw of this.transport.serverStream<any, any>(
       "QueryAudit",
       {
@@ -436,22 +466,27 @@ export class Burrow {
         isDeniedOnly: query.deniedOnly ?? false,
         sinceUnixMs: msOf(query.since),
         limit: query.limit ?? 0,
+        kinds: (query.kinds ?? []).map((kind) => enumTo("AUDIT_KIND_", kind)),
       },
       query.timeoutMs,
       query.signal,
     )) {
+      const field: string = raw.payload ?? "";
+      const payload: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(raw[field] ?? {})) {
+        payload[key] = typeof value === "bigint" ? Number(value) : value;
+      }
       yield {
         at: dateOf(raw.atUnixMs),
-        sandboxId: raw.sandboxId,
-        sourceIp: raw.sourceIp,
-        destination: raw.destination,
-        host: raw.host ?? "",
-        port: Number(raw.port ?? 0),
+        kind: enumOf(raw.kind, "AUDIT_KIND_", AUDIT_KINDS),
+        nodeId: raw.nodeId ?? "",
+        sandboxId: raw.sandboxId ?? "",
+        actor: raw.actor ?? "",
+        tokenId: raw.tokenId ?? "",
         allowed: Boolean(raw.isAllowed),
         reason: raw.reason ?? "",
-        bytesSent: Number(raw.bytesSent ?? 0),
-        bytesReceived: Number(raw.bytesReceived ?? 0),
-        nodeId: raw.nodeId ?? "",
+        droppedRecords: Number(raw.droppedRecords ?? 0),
+        payload,
       };
     }
   }
@@ -490,6 +525,9 @@ export class Burrow {
         sandboxId: raw.sandboxId ?? "",
         kind: enumOf(raw.kind, "EVENT_KIND_", EVENT_KINDS),
         state: Sandbox.stateOf(raw.state),
+        startedBy: causeOf(raw.startedBy, "SESSION_START_", SESSION_STARTS),
+        endedBy: causeOf(raw.endedBy, "SESSION_END_", SESSION_ENDS),
+        sourceSandboxId: raw.sourceSandboxId ?? "",
         detail: raw.detail ?? "",
         template: raw.template ?? "",
         tags: raw.tags ?? {},

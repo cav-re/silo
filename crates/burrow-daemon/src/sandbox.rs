@@ -677,15 +677,65 @@ const ENDED_GUEST_EXITED: common::SessionEnd = common::SessionEnd::GuestExited;
 const ENDED_CRASHED: common::SessionEnd = common::SessionEnd::Crashed;
 
 /// Event kinds, as the log records them. A sandbox's life reads
-/// created, started, agent_ready, then suspended and resumed per suspend and
-/// resume, stopped and started per stop and start, then deleted;
-/// snapshot_created sits wherever a snapshot was taken, and recovered
-/// wherever the node restarted.
+/// created (or forked), started, agent_ready, then suspended and resumed per
+/// suspend and resume, stopped and started per stop and start, moved on each
+/// node a move passes, then deleted; snapshot_created sits wherever a
+/// snapshot was taken, and recovered wherever the node restarted.
 const EVENT_CREATED: common::EventKind = common::EventKind::Created;
-const EVENT_STARTED: common::EventKind = common::EventKind::Started;
+const EVENT_FORKED: common::EventKind = common::EventKind::Forked;
 const EVENT_AGENT_READY: common::EventKind = common::EventKind::AgentReady;
 const EVENT_STOPPED: common::EventKind = common::EventKind::Stopped;
 const EVENT_DELETED: common::EventKind = common::EventKind::Deleted;
+const EVENT_MOVED: common::EventKind = common::EventKind::Moved;
+/// The detail of the `moved` event the node a sandbox leaves logs.
+const DETAIL_RELEASED: &str = "released";
+
+/// What an event says beyond its kind and the sandbox's figures.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Fact {
+    detail: String,
+    started_by: common::SessionStart,
+    ended_by: common::SessionEnd,
+    source_sandbox_id: String,
+}
+
+impl Fact {
+    fn started(by: common::SessionStart) -> Self {
+        Self {
+            started_by: by,
+            ..Self::default()
+        }
+    }
+
+    fn ended(by: common::SessionEnd) -> Self {
+        Self {
+            ended_by: by,
+            ..Self::default()
+        }
+    }
+
+    fn forked(source_sandbox_id: &str) -> Self {
+        Self {
+            source_sandbox_id: source_sandbox_id.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&str> for Fact {
+    fn from(detail: &str) -> Self {
+        Self {
+            detail: detail.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&String> for Fact {
+    fn from(detail: &String) -> Self {
+        Self::from(detail.as_str())
+    }
+}
 /// Why a sandbox is deleted here.
 #[derive(Clone, Copy)]
 enum Destroy {
@@ -2907,18 +2957,23 @@ impl SandboxManager {
     /// Written before it is broadcast, and with the position the store gave
     /// it, so a tail that replays and then follows sees every event exactly
     /// once. The usage figures are the sandbox's totals at this instant.
-    async fn emit(&self, sandbox: &RunningSandbox, kind: common::EventKind, detail: &str) {
+    async fn emit(&self, sandbox: &RunningSandbox, kind: common::EventKind, fact: impl Into<Fact>) {
         let shape = (sandbox.vcpus(), sandbox.mem_mib());
-        self.log_event(&sandbox.record(), shape, kind, detail).await;
+        self.log_event(&sandbox.record(), shape, kind, fact).await;
     }
 
     /// [`Self::emit`] without waiting for it: queued behind every event
     /// already queued, and written before any emitted after it.
-    fn emit_behind(&self, sandbox: &RunningSandbox, kind: common::EventKind, detail: &str) {
+    fn emit_behind(
+        &self,
+        sandbox: &RunningSandbox,
+        kind: common::EventKind,
+        fact: impl Into<Fact>,
+    ) {
         let (record, shape) = (sandbox.record(), (sandbox.vcpus(), sandbox.mem_mib()));
-        let (manager, detail) = (self.clone(), detail.to_string());
+        let (manager, fact) = (self.clone(), fact.into());
         self.journal
-            .queue(async move { manager.append_event(&record, shape, kind, &detail).await });
+            .queue(async move { manager.append_event(&record, shape, kind, fact).await });
     }
 
     /// [`Self::emit`] for a record, with the vcpus and memory its VM had.
@@ -2927,11 +2982,11 @@ impl SandboxManager {
         record: &common::Sandbox,
         shape: (u32, u32),
         kind: common::EventKind,
-        detail: &str,
+        fact: impl Into<Fact>,
     ) {
-        let (manager, record, detail) = (self.clone(), record.clone(), detail.to_string());
+        let (manager, record, fact) = (self.clone(), record.clone(), fact.into());
         self.journal
-            .write(async move { manager.append_event(&record, shape, kind, &detail).await })
+            .write(async move { manager.append_event(&record, shape, kind, fact).await })
             .await;
     }
 
@@ -2940,7 +2995,7 @@ impl SandboxManager {
         record: &common::Sandbox,
         (vcpus, mem_mib): (u32, u32),
         kind: common::EventKind,
-        detail: &str,
+        fact: Fact,
     ) {
         let row = burrow_store::EventRow {
             seq: 0,
@@ -2950,7 +3005,7 @@ impl SandboxManager {
             sandbox_id: record.id.clone(),
             kind: kind as i32,
             state: record.state,
-            detail: detail.to_string(),
+            detail: fact.detail,
             template: record.template.clone(),
             metadata_json: serde_json::to_string(&record.tags).unwrap_or_else(|_| "{}".into()),
             cpu_usage_usec: record.cpu_usage_usec,
@@ -2959,6 +3014,9 @@ impl SandboxManager {
             vcpus,
             mem_mib,
             lessee: record.lessee.clone(),
+            started_by: fact.started_by as i32,
+            ended_by: fact.ended_by as i32,
+            source_sandbox_id: fact.source_sandbox_id,
         };
         let seq = match self.store.append_event(&row).await {
             Ok(seq) => seq,
@@ -3158,7 +3216,12 @@ impl SandboxManager {
                 return;
             }
             manager
-                .append_event(&record, shape, started_by.event_kind(), started_by.label())
+                .append_event(
+                    &record,
+                    shape,
+                    started_by.event_kind(),
+                    Fact::started(started_by),
+                )
                 .await;
             // Applied as a session lands, which is the one moment the count grows.
             if let Err(err) = manager
@@ -3188,7 +3251,7 @@ impl SandboxManager {
                 }
             })
             .await;
-        self.emit(sandbox, ended_by.event_kind(), ended_by.label())
+        self.emit(sandbox, ended_by.event_kind(), Fact::ended(ended_by))
             .await;
     }
 
@@ -3566,6 +3629,12 @@ impl SandboxManager {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn audit(&self, event: burrow_proxy::EgressEvent) {
         self.net.audit(event)
+    }
+
+    /// Records what was done to a sandbox on this node: a command, a file
+    /// operation, a display session, a refused token.
+    pub fn audit_record(&self, record: burrow_proto::audit::Record) {
+        self.net.audit_record(record)
     }
 
     /// The audit log node-side policy events are written to.
@@ -4239,7 +4308,6 @@ impl ExpiredRule {
             ),
             bytes_sent: 0,
             bytes_received: 0,
-            dropped_records: 0,
         }
     }
 }

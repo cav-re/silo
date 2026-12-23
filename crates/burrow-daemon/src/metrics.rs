@@ -4,9 +4,11 @@
 //! reads the latest of them on the same period, so each sandbox gets one point
 //! per tick. The counters are the same totals the events and the ledger carry,
 //! so a chart and the ledger cannot disagree about what was counted, only
-//! about when it was read. The names carry their units, so a Prometheus
-//! export reads `burrow_sandbox_cpu_usec_total` rather than growing a suffix.
-//! Every figure is the host's: nothing the guest reports is exported.
+//! about when it was read. Each is named `burrow.<entity>.<field>` after the
+//! API field it exports, with its unit in the name and counts of events
+//! suffixed `_count`, so a Prometheus export reads
+//! `burrow_sandbox_cpu_usage_usec_total` rather than growing a suffix. Every
+//! figure is the host's: nothing the guest reports is exported.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,6 +19,7 @@ use opentelemetry::KeyValue;
 pub struct Reading {
     pub sandbox_id: String,
     pub template: String,
+    pub lessee: String,
     pub tags: HashMap<String, String>,
     pub cpu_usage_usec: u64,
     pub rx_bytes: u64,
@@ -26,9 +29,9 @@ pub struct Reading {
     pub disk_throttled: u64,
     /// Memory the running VM was given, its limit; 0 while it is suspended
     /// or stopped.
-    pub mem_mib: u64,
+    pub memory_mib: u64,
     /// Host memory the VMM holds, as its cgroup or process reads.
-    pub mem_resident_mib: u64,
+    pub memory_resident_bytes: u64,
     pub vcpus: u32,
     /// Over the time since the last publish; filled in by
     /// [`SandboxMetrics::publish`].
@@ -68,20 +71,92 @@ impl VmCounters {
 }
 
 impl Reading {
-    /// Every tag as an attribute of its own, so a collector can group by it,
-    /// then the fixed ones, which a tag of the same name does not replace.
+    /// The fixed attributes, then every label as `label.<key>`, so a collector
+    /// can group by it and no label can stand in for a fixed one.
     fn attributes(&self, node_id: &str) -> Vec<KeyValue> {
-        let mut attributes: Vec<KeyValue> = self
-            .tags
-            .iter()
-            .filter(|(key, _)| !matches!(key.as_str(), "sandbox_id" | "template" | "node_id"))
-            .map(|(key, value)| KeyValue::new(key.clone(), value.clone()))
-            .collect();
-        attributes.push(KeyValue::new("sandbox_id", self.sandbox_id.clone()));
-        attributes.push(KeyValue::new("template", self.template.clone()));
-        attributes.push(KeyValue::new("node_id", node_id.to_string()));
+        let mut attributes = vec![
+            KeyValue::new("sandbox_id", self.sandbox_id.clone()),
+            KeyValue::new("template", self.template.clone()),
+            KeyValue::new("node_id", node_id.to_string()),
+            KeyValue::new("lessee", self.lessee.clone()),
+        ];
+        attributes.extend(
+            self.tags
+                .iter()
+                .map(|(key, value)| KeyValue::new(format!("label.{key}"), value.clone())),
+        );
         attributes
     }
+}
+
+/// The node's warm snapshots and standbys at the reaper's last tick.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WarmReading {
+    /// How many snapshots, or builds of them, there are of each build
+    /// digest, shape and state.
+    pub snapshots: Vec<(WarmKey, u64)>,
+    pub standbys: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WarmKey {
+    pub build_digest: String,
+    /// `<vcpus>x<memory MiB>x<disk MiB>`.
+    pub shape: String,
+    /// ready, queued, warming or failed.
+    pub state: &'static str,
+}
+
+impl WarmReading {
+    pub fn of(shapes: &[burrow_proto::common::v1::WarmShape], standbys: u64) -> Self {
+        let mut counts: std::collections::BTreeMap<WarmKey, u64> = Default::default();
+        for shape in shapes {
+            let resources = shape.resources.clone().unwrap_or_default();
+            let key = WarmKey {
+                build_digest: shape.build_digest.clone(),
+                shape: format!(
+                    "{}x{}x{}",
+                    resources.vcpus, resources.mem_mib, resources.disk_mib
+                ),
+                state: match shape.state() {
+                    burrow_proto::common::v1::WarmState::Ready => "ready",
+                    burrow_proto::common::v1::WarmState::Queued => "queued",
+                    burrow_proto::common::v1::WarmState::Warming => "warming",
+                    burrow_proto::common::v1::WarmState::Failed => "failed",
+                    burrow_proto::common::v1::WarmState::Unspecified => "unspecified",
+                },
+            };
+            *counts.entry(key).or_default() += 1;
+        }
+        Self {
+            snapshots: counts.into_iter().collect(),
+            standbys,
+        }
+    }
+}
+
+/// How a create was served: from a standby, a warm snapshot, or a cold boot,
+/// and for a cold boot why no snapshot served it.
+pub fn record_create(path: &'static str, cold_reason: &'static str) {
+    static CREATES: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
+        std::sync::OnceLock::new();
+    CREATES
+        .get_or_init(|| {
+            opentelemetry::global::meter("burrowd")
+                .u64_counter("burrow.node.creates_count")
+                .with_description(
+                    "Creates by how they were served: standby, warm or cold, and for a cold \
+                     one why no warm snapshot served it",
+                )
+                .build()
+        })
+        .add(
+            1,
+            &[
+                KeyValue::new("path", path),
+                KeyValue::new("cold_reason", cold_reason),
+            ],
+        );
 }
 
 /// How the node's object-store collector is faring. A collector that cannot
@@ -147,6 +222,7 @@ pub struct SandboxMetrics {
     cpu_ledger: Arc<Mutex<(u64, u64)>>,
     /// Unix seconds the current drain began, or 0 when the node is not draining.
     drain_started: Arc<std::sync::atomic::AtomicI64>,
+    warm: Arc<Mutex<WarmReading>>,
     pub collector: Arc<Collector>,
 }
 
@@ -155,6 +231,11 @@ impl SandboxMetrics {
     /// operator can see a suspended sandbox still holding committed CPU.
     pub fn publish_cpu_ledger(&self, committed_millis: u64, sleeping_millis: u64) {
         *self.cpu_ledger.lock().unwrap() = (committed_millis, sleeping_millis);
+    }
+
+    /// Records the node's warm snapshots and standbys.
+    pub fn publish_warm(&self, warm: WarmReading) {
+        *self.warm.lock().unwrap() = warm;
     }
 
     /// Records a drain transition. The first second of a drain is kept until it
@@ -228,7 +309,7 @@ impl SandboxMetrics {
             }
         };
         meter
-            .u64_observable_counter("burrow.sandbox.cpu_usec")
+            .u64_observable_counter("burrow.sandbox.cpu_usage_usec")
             .with_description("Host CPU time the sandbox's VM has used")
             .with_callback(observe(|r| r.cpu_usage_usec))
             .build();
@@ -243,17 +324,17 @@ impl SandboxMetrics {
             .with_callback(observe(|r| r.tx_bytes))
             .build();
         meter
-            .u64_observable_counter("burrow.sandbox.egress_throttled")
+            .u64_observable_counter("burrow.sandbox.egress_throttled_count")
             .with_description("Times the sandbox's egress limit held back what it sent")
             .with_callback(observe(|r| r.egress_throttled))
             .build();
         meter
-            .u64_observable_counter("burrow.sandbox.ingress_throttled")
+            .u64_observable_counter("burrow.sandbox.ingress_throttled_count")
             .with_description("Times the sandbox's ingress limit held back what it received")
             .with_callback(observe(|r| r.ingress_throttled))
             .build();
         meter
-            .u64_observable_counter("burrow.sandbox.disk_throttled")
+            .u64_observable_counter("burrow.sandbox.disk_throttled_count")
             .with_description("Times the sandbox's disk limit held back its drives' requests")
             .with_callback(observe(|r| r.disk_throttled))
             .build();
@@ -265,7 +346,7 @@ impl SandboxMetrics {
             .with_callback(observe(|r| r.vm.cpu_throttled_usec))
             .build();
         meter
-            .u64_observable_counter("burrow.sandbox.cpu_throttled_periods")
+            .u64_observable_counter("burrow.sandbox.cpu_throttled_periods_count")
             .with_description(
                 "Scheduling periods in which the sandbox's VM used up its CPU cap, since the VM started",
             )
@@ -293,7 +374,7 @@ impl SandboxMetrics {
             .with_callback(observe(|r| r.vm.io_pressure_some_usec))
             .build();
         meter
-            .u64_observable_counter("burrow.sandbox.memory_faults")
+            .u64_observable_counter("burrow.sandbox.memory_faults_count")
             .with_description(
                 "Guest memory faults served from a snapshot on demand, since the VM was restored",
             )
@@ -307,14 +388,14 @@ impl SandboxMetrics {
             .with_callback(observe(|r| r.vm.memory_fault_usec))
             .build();
         meter
-            .u64_observable_gauge("burrow.sandbox.mem_mib")
+            .u64_observable_gauge("burrow.sandbox.memory_mib")
             .with_description("Memory the sandbox's running VM was given: its limit")
-            .with_callback(observe(|r| r.mem_mib))
+            .with_callback(observe(|r| r.memory_mib))
             .build();
         meter
-            .u64_observable_gauge("burrow.sandbox.mem_resident_mib")
+            .u64_observable_gauge("burrow.sandbox.memory_resident_bytes")
             .with_description("Host memory the sandbox's running VM holds")
-            .with_callback(observe(|r| r.mem_resident_mib))
+            .with_callback(observe(|r| r.memory_resident_bytes))
             .build();
         {
             let readings = Arc::clone(&self.readings);
@@ -342,11 +423,11 @@ impl SandboxMetrics {
             }
         };
         meter
-            .u64_observable_gauge("burrow.node.gc_succeeded_unix_s")
+            .u64_observable_gauge("burrow.node.gc_succeeded_at_unix_ms")
             .with_description(
                 "When the node's object-store collector last finished a pass; 0 before the first",
             )
-            .with_callback(node(|m| m.collector.succeeded_at().max(0) as u64))
+            .with_callback(node(|m| (m.collector.succeeded_at().max(0) as u64) * 1000))
             .build();
         meter
             .u64_observable_gauge("burrow.node.gc_stalled")
@@ -389,13 +470,44 @@ impl SandboxMetrics {
             .with_callback(node(|m| m.cpu_ledger.lock().unwrap().1))
             .build();
         meter
-            .u64_observable_gauge("burrow.node.drain_started_unix_s")
+            .u64_observable_gauge("burrow.node.drain_started_at_unix_ms")
             .with_description("When the node's current drain began; 0 when it is not draining")
             .with_callback(node(|m| {
                 u64::try_from(m.drain_started.load(std::sync::atomic::Ordering::Relaxed))
                     .unwrap_or(0)
+                    * 1000
             }))
             .build();
+        meter
+            .u64_observable_gauge("burrow.node.standbys")
+            .with_description("Warm snapshots restored and paused, waiting for a create")
+            .with_callback(node(|m| m.warm.lock().unwrap().standbys))
+            .build();
+        {
+            let warm = Arc::clone(&self.warm);
+            let node_id = Arc::clone(&node_id);
+            meter
+                .u64_observable_gauge("burrow.node.warm_snapshots")
+                .with_description(
+                    "Warm snapshots on the node, and builds of them, by build digest, shape and \
+                     state",
+                )
+                .with_callback(move |observer| {
+                    let node_id = node_id.lock().unwrap().clone();
+                    for (key, count) in &warm.lock().unwrap().snapshots {
+                        observer.observe(
+                            *count,
+                            &[
+                                KeyValue::new("node_id", node_id.clone()),
+                                KeyValue::new("build_digest", key.build_digest.clone()),
+                                KeyValue::new("shape", key.shape.clone()),
+                                KeyValue::new("state", key.state),
+                            ],
+                        );
+                    }
+                })
+                .build();
+        }
     }
 }
 
@@ -501,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn tags_become_attributes_and_cannot_replace_the_fixed_ones() {
+    fn labels_become_prefixed_attributes_beside_the_fixed_ones() {
         let reading = Reading {
             sandbox_id: "sbx_1".into(),
             template: "alpine".into(),
@@ -516,10 +628,12 @@ mod tests {
             .into_iter()
             .map(|kv| (kv.key.to_string(), kv.value.to_string()))
             .collect();
-        assert_eq!(attributes["customer"], "acme");
+        assert_eq!(attributes["label.customer"], "acme");
+        assert_eq!(attributes["label.template"], "spoofed");
         assert_eq!(attributes["template"], "alpine");
         assert_eq!(attributes["node_id"], "node_a");
         assert_eq!(attributes["sandbox_id"], "sbx_1");
-        assert_eq!(attributes.len(), 4);
+        assert_eq!(attributes["lessee"], "");
+        assert_eq!(attributes.len(), 6);
     }
 }

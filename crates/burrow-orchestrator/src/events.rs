@@ -70,6 +70,9 @@ impl EventLog {
             vcpus: event.vcpus,
             mem_mib: event.mem_mib,
             lessee: event.lessee.clone(),
+            started_by: event.started_by,
+            ended_by: event.ended_by,
+            source_sandbox_id: event.source_sandbox_id.clone(),
         };
         event.node_seq = event.seq;
         event.node_id = node_id.to_string();

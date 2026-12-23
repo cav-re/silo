@@ -141,6 +141,16 @@ pub struct EventRow {
     /// The lessee the sandbox runs for, empty for none.
     #[serde(default)]
     pub lessee: String,
+    /// A `burrow.common.v1.SessionStart`, on `started` and `resumed`.
+    #[serde(default)]
+    pub started_by: i32,
+    /// A `burrow.common.v1.SessionEnd`, on `stopped`, `suspended` and
+    /// `failed`.
+    #[serde(default)]
+    pub ended_by: i32,
+    /// The sandbox a `forked` sandbox was made from.
+    #[serde(default)]
+    pub source_sandbox_id: String,
 }
 
 impl From<EventRow> for burrow_proto::common::v1::Event {
@@ -162,33 +172,40 @@ impl From<EventRow> for burrow_proto::common::v1::Event {
             vcpus: row.vcpus,
             mem_mib: row.mem_mib,
             lessee: row.lessee,
+            started_by: row.started_by,
+            ended_by: row.ended_by,
+            source_sandbox_id: row.source_sandbox_id,
         }
     }
 }
 
-/// One recorded egress attempt.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EgressRow {
-    pub at_ms: i64,
-    pub sandbox_id: String,
-    pub source_ip: String,
-    pub destination: String,
-    pub host: String,
-    pub port: u32,
-    pub is_allowed: bool,
-    pub reason: String,
-    pub bytes_sent: i64,
-    pub bytes_received: i64,
-}
-
+/// Which audit records a query wants.
 #[derive(Debug, Clone, Default)]
-pub struct EgressFilter {
+pub struct AuditFilter {
     pub sandbox_id: Option<String>,
-    /// Only records the proxy refused.
+    /// Only what was refused.
     pub is_denied_only: bool,
     /// Unix milliseconds lower bound.
     pub since_ms: Option<i64>,
+    /// Only these kinds, by label; empty is every kind.
+    pub kinds: Vec<String>,
     pub limit: u32,
+}
+
+impl From<&burrow_proto::api::v1::AuditQuery> for AuditFilter {
+    fn from(query: &burrow_proto::api::v1::AuditQuery) -> Self {
+        Self {
+            sandbox_id: (!query.sandbox_id.is_empty()).then(|| query.sandbox_id.clone()),
+            is_denied_only: query.is_denied_only,
+            since_ms: (query.since_unix_ms != 0).then_some(query.since_unix_ms),
+            kinds: query
+                .kinds()
+                .filter(|kind| *kind != burrow_proto::api::v1::AuditKind::Unspecified)
+                .map(|kind| kind.label().to_string())
+                .collect(),
+            limit: query.limit,
+        }
+    }
 }
 
 /// A node's credential as the store keeps it: its digests.
@@ -575,24 +592,29 @@ fn split_json<T: serde::de::DeserializeOwned + Default>(text: &str) -> T {
     serde_json::from_str(text).unwrap_or_default()
 }
 
-type EventRaw = (
-    i64,
-    String,
-    i64,
-    i64,
-    String,
-    i64,
-    i64,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    i64,
-    i64,
-    i64,
-    String,
-);
+/// An `events` row as the database types it.
+#[derive(sqlx::FromRow)]
+struct EventRaw {
+    seq: i64,
+    node_id: String,
+    node_seq: i64,
+    at: i64,
+    sandbox_id: String,
+    kind: i64,
+    state: i64,
+    detail: String,
+    template: String,
+    metadata_json: String,
+    cpu_usage_usec: i64,
+    rx_bytes: i64,
+    tx_bytes: i64,
+    vcpus: i64,
+    mem_mib: i64,
+    lessee: String,
+    started_by: i64,
+    ended_by: i64,
+    source_sandbox_id: String,
+}
 
 /// A node's events past a point, and the last of them. Each repeats the
 /// condition of the partial index `events_by_origin`, without which SQLite
@@ -602,26 +624,30 @@ const NODE_EVENTS_AFTER: &str = "WHERE node_id=$1 AND node_id != '' AND node_seq
 const LAST_NODE_EVENT: &str = "SELECT MAX(node_seq) FROM events WHERE node_id=$1 AND node_id != ''";
 
 const EVENT_COLUMNS: &str = "seq, node_id, node_seq, at, sandbox_id, kind, state, detail,
-    template, metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib, lessee";
+    template, metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib, lessee,
+    started_by, ended_by, source_sandbox_id";
 
 fn event_row(r: EventRaw) -> EventRow {
     EventRow {
-        seq: r.0 as u64,
-        node_id: r.1,
-        node_seq: r.2 as u64,
-        at_unix_ms: r.3,
-        sandbox_id: r.4,
-        kind: r.5 as i32,
-        state: r.6 as i32,
-        detail: r.7,
-        template: r.8,
-        metadata_json: r.9,
-        cpu_usage_usec: r.10 as u64,
-        rx_bytes: r.11 as u64,
-        tx_bytes: r.12 as u64,
-        vcpus: r.13 as u32,
-        mem_mib: r.14 as u32,
-        lessee: r.15,
+        seq: r.seq as u64,
+        node_id: r.node_id,
+        node_seq: r.node_seq as u64,
+        at_unix_ms: r.at,
+        sandbox_id: r.sandbox_id,
+        kind: r.kind as i32,
+        state: r.state as i32,
+        detail: r.detail,
+        template: r.template,
+        metadata_json: r.metadata_json,
+        cpu_usage_usec: r.cpu_usage_usec as u64,
+        rx_bytes: r.rx_bytes as u64,
+        tx_bytes: r.tx_bytes as u64,
+        vcpus: r.vcpus as u32,
+        mem_mib: r.mem_mib as u32,
+        lessee: r.lessee,
+        started_by: r.started_by as i32,
+        ended_by: r.ended_by as i32,
+        source_sandbox_id: r.source_sandbox_id,
     }
 }
 
@@ -962,8 +988,10 @@ impl Store {
         let seq: Option<(i64,)> = on_pool!(self, pool => sqlx::query_as(
             "INSERT INTO events
                (node_id, node_seq, at, sandbox_id, kind, state, detail, template,
-                metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib, lessee)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib, lessee,
+                started_by, ended_by, source_sandbox_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                     $18)
              ON CONFLICT DO NOTHING
              RETURNING seq",
         )
@@ -982,6 +1010,9 @@ impl Store {
         .bind(row.vcpus as i64)
         .bind(row.mem_mib as i64)
         .bind(&row.lessee)
+        .bind(row.started_by as i64)
+        .bind(row.ended_by as i64)
+        .bind(&row.source_sandbox_id)
         .fetch_optional(pool)
         .await)?;
         Ok(seq.map_or(0, |(seq,)| seq as u64))
@@ -1051,47 +1082,66 @@ impl Store {
         Ok(last.0.unwrap_or(0) as u64)
     }
 
-    /// Drops events recorded before `before_unix_ms`, returning how many.
-    pub async fn prune_events(&self, before_unix_ms: i64) -> Result<usize> {
-        let done = on_pool!(self, pool => sqlx::query("DELETE FROM events WHERE at < $1")
+    /// Drops events recorded before `before_unix_ms` at or below `up_to_seq`,
+    /// returning how many.
+    ///
+    /// What is still needed stays whatever its age: an event the usage ledger
+    /// has not consumed, the latest event of each sandbox, which recovery
+    /// reads its last figures from, and the latest event copied from each
+    /// node, which is where that node's next push resumes.
+    pub async fn prune_events(&self, before_unix_ms: i64, up_to_seq: u64) -> Result<usize> {
+        let done = on_pool!(self, pool => sqlx::query(
+            "DELETE FROM events
+             WHERE at < $1 AND seq <= $2
+               AND (node_id = '' OR node_seq <= COALESCE(
+                    (SELECT node_seq FROM usage_cursors
+                     WHERE usage_cursors.node_id = events.node_id), 0))
+               AND seq NOT IN (SELECT MAX(seq) FROM events GROUP BY sandbox_id)
+               AND seq NOT IN
+                   (SELECT MAX(seq) FROM events WHERE node_id != '' GROUP BY node_id)",
+        )
             .bind(before_unix_ms)
+            .bind(up_to_seq.min(i64::MAX as u64) as i64)
             .execute(pool)
             .await
             .map(|done| done.rows_affected()))?;
         Ok(done as usize)
     }
 
-    pub async fn insert_egress(&self, row: &EgressRow) -> Result<()> {
+    pub async fn insert_audit(&self, record: &burrow_proto::audit::Record) -> Result<()> {
         on_pool!(self, pool => sqlx::query(
-            "INSERT INTO audit_egress
-               (at_ms, sandbox_id, source_ip, destination, host, port, allowed, reason,
-                bytes_sent, bytes_received)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            "INSERT INTO audit
+               (at_ms, kind, sandbox_id, actor, token_id, is_allowed, reason, dropped_records,
+                payload_json)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
-        .bind(row.at_ms)
-        .bind(&row.sandbox_id)
-        .bind(&row.source_ip)
-        .bind(&row.destination)
-        .bind(&row.host)
-        .bind(row.port as i64)
-        .bind(row.is_allowed as i64)
-        .bind(&row.reason)
-        .bind(row.bytes_sent)
-        .bind(row.bytes_received)
+        .bind(record.at_unix_ms)
+        .bind(record.kind().label())
+        .bind(&record.sandbox_id)
+        .bind(&record.actor)
+        .bind(&record.token_id)
+        .bind(record.is_allowed as i64)
+        .bind(&record.reason)
+        .bind(record.dropped_records.min(i64::MAX as u64) as i64)
+        .bind(record.payload_value().to_string())
         .execute(pool)
         .await
         .map(drop))?;
         Ok(())
     }
 
-    /// Most recent egress records first, optionally narrowed.
-    pub async fn query_egress(&self, filter: &EgressFilter) -> Result<Vec<EgressRow>> {
+    /// Most recent audit records first, optionally narrowed. `node_id` is
+    /// left empty: a store holds one node's records, or the orchestrator's.
+    pub async fn query_audit(
+        &self,
+        filter: &AuditFilter,
+    ) -> Result<Vec<burrow_proto::audit::Record>> {
         // Predicates are fixed strings with bound parameters; the filter never
         // reaches the SQL text.
         let mut sql = String::from(
-            "SELECT at_ms, sandbox_id, source_ip, destination, host, port, allowed, reason,
-                    bytes_sent, bytes_received
-             FROM audit_egress WHERE 1=1",
+            "SELECT at_ms, kind, sandbox_id, actor, token_id, is_allowed, reason,
+                    dropped_records, payload_json
+             FROM audit WHERE 1=1",
         );
         let mut next = 2;
         if filter.sandbox_id.is_some() {
@@ -1099,10 +1149,17 @@ impl Store {
             next += 1;
         }
         if filter.is_denied_only {
-            sql.push_str(" AND allowed = 0");
+            sql.push_str(" AND is_allowed = 0");
         }
         if filter.since_ms.is_some() {
             sql.push_str(&format!(" AND at_ms >= ${next}"));
+            next += 1;
+        }
+        if !filter.kinds.is_empty() {
+            let params: Vec<String> = (0..filter.kinds.len())
+                .map(|i| format!("${}", next + i))
+                .collect();
+            sql.push_str(&format!(" AND kind IN ({})", params.join(", ")));
         }
         sql.push_str(" ORDER BY id DESC LIMIT $1");
         let limit = if filter.limit == 0 { 100 } else { filter.limit } as i64;
@@ -1114,10 +1171,9 @@ impl Store {
             String,
             String,
             i64,
-            i64,
             String,
             i64,
-            i64,
+            String,
         );
         let rows: Vec<Raw> = on_pool!(self, pool => {
             let mut query = sqlx::query_as(AssertSqlSafe(&*sql)).bind(limit);
@@ -1127,21 +1183,27 @@ impl Store {
             if let Some(since) = filter.since_ms {
                 query = query.bind(since);
             }
+            for kind in &filter.kinds {
+                query = query.bind(kind);
+            }
             query.fetch_all(pool).await
         })?;
         Ok(rows
             .into_iter()
-            .map(|r| EgressRow {
-                at_ms: r.0,
-                sandbox_id: r.1,
-                source_ip: r.2,
-                destination: r.3,
-                host: r.4,
-                port: r.5 as u32,
-                is_allowed: r.6 != 0,
-                reason: r.7,
-                bytes_sent: r.8,
-                bytes_received: r.9,
+            .filter_map(|r| {
+                let payload = serde_json::from_str(&r.8).unwrap_or_default();
+                let payload = burrow_proto::audit::Record::payload_from(&r.1, payload)?;
+                Some(burrow_proto::audit::Record {
+                    at_unix_ms: r.0,
+                    node_id: String::new(),
+                    sandbox_id: r.2,
+                    actor: r.3,
+                    token_id: r.4,
+                    is_allowed: r.5 != 0,
+                    reason: r.6,
+                    dropped_records: r.7 as u64,
+                    payload,
+                })
             })
             .collect())
     }
@@ -1150,8 +1212,8 @@ impl Store {
     ///
     /// Audit volume is unbounded otherwise: a busy sandbox can generate
     /// thousands of records a minute and nothing else would ever remove them.
-    pub async fn prune_egress(&self, cutoff_ms: i64) -> Result<usize> {
-        let done = on_pool!(self, pool => sqlx::query("DELETE FROM audit_egress WHERE at_ms < $1")
+    pub async fn prune_audit(&self, cutoff_ms: i64) -> Result<usize> {
+        let done = on_pool!(self, pool => sqlx::query("DELETE FROM audit WHERE at_ms < $1")
             .bind(cutoff_ms)
             .execute(pool)
             .await
@@ -3620,7 +3682,45 @@ mod tests {
         assert_eq!(listed[0].kind, 2);
         assert_eq!(store.last_event_seq_for_node("node1").await.unwrap(), 2);
         assert_eq!(store.last_event_seq_for_node("node2").await.unwrap(), 0);
-        assert_eq!(store.prune_events(1_002).await.unwrap(), 1);
+        // Not consumed by the usage ledger yet, so kept.
+        assert_eq!(store.prune_events(1_002, u64::MAX).await.unwrap(), 0);
+        assert!(
+            store
+                .commit_usage(&UsageCommit {
+                    cursor: Some(("node1".into(), 0, 2)),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.prune_events(1_002, u64::MAX).await.unwrap(), 1);
+    }
+
+    /// Pruning keeps what something still reads: the last event of each
+    /// sandbox, and anything past the position the caller allows.
+    #[tokio::test]
+    async fn pruning_keeps_each_sandboxs_last_event_and_what_is_not_delivered() {
+        let store = Store::open_in_memory().await.unwrap();
+        let row = |sandbox: &str, at: i64| EventRow {
+            at_unix_ms: at,
+            sandbox_id: sandbox.into(),
+            kind: 1,
+            ..Default::default()
+        };
+        for (sandbox, at) in [("a", 1), ("a", 2), ("b", 3), ("a", 4), ("b", 5)] {
+            store.append_event(&row(sandbox, at)).await.unwrap();
+        }
+        // Only the first two are delivered.
+        assert_eq!(store.prune_events(100, 2).await.unwrap(), 2);
+        assert_eq!(store.prune_events(100, u64::MAX).await.unwrap(), 1);
+        let left: Vec<i64> = store
+            .list_events(0, None, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.at_unix_ms)
+            .collect();
+        assert_eq!(left, [4, 5]);
     }
     use super::*;
 
@@ -3870,14 +3970,13 @@ mod tests {
         assert_eq!(store.list_sessions("sbx_b").await.unwrap().len(), 1);
     }
 
-    fn egress(sandbox: &str, allowed: bool, at_ms: i64) -> EgressRow {
-        EgressRow {
-            at_ms,
+    fn egress(sandbox: &str, allowed: bool, at_ms: i64) -> burrow_proto::audit::Record {
+        burrow_proto::audit::Record {
+            at_unix_ms: at_ms,
+            node_id: String::new(),
             sandbox_id: sandbox.into(),
-            source_ip: "10.99.0.6".into(),
-            destination: "1.2.3.4:443".into(),
-            host: "example.com".into(),
-            port: 443,
+            actor: burrow_proto::audit::ACTOR_SANDBOX.into(),
+            token_id: String::new(),
             is_allowed: allowed,
             reason: if allowed {
                 "allowed"
@@ -3885,83 +3984,92 @@ mod tests {
                 "host not in allowlist"
             }
             .into(),
-            bytes_sent: 10,
-            bytes_received: 20,
+            dropped_records: 0,
+            payload: burrow_proto::audit::Payload::Egress(burrow_proto::api::v1::EgressAudit {
+                source_ip: "10.99.0.6".into(),
+                destination: "1.2.3.4:443".into(),
+                host: "example.com".into(),
+                port: 443,
+                bytes_sent: 10,
+                bytes_received: 20,
+            }),
         }
     }
 
     #[tokio::test]
-    async fn egress_records_come_back_newest_first() {
+    async fn audit_records_come_back_newest_first_as_they_went_in() {
         let store = Store::open_in_memory().await.unwrap();
+        store.insert_audit(&egress("a", true, 1_000)).await.unwrap();
         store
-            .insert_egress(&egress("a", true, 1_000))
+            .insert_audit(&egress("a", false, 2_000))
             .await
             .unwrap();
-        store
-            .insert_egress(&egress("a", false, 2_000))
-            .await
-            .unwrap();
-        let rows = store.query_egress(&EgressFilter::default()).await.unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].at_ms, 2_000);
+        let rows = store.query_audit(&AuditFilter::default()).await.unwrap();
+        assert_eq!(rows, [egress("a", false, 2_000), egress("a", true, 1_000)]);
     }
 
     #[tokio::test]
-    async fn egress_can_be_filtered() {
+    async fn audit_can_be_filtered() {
         let store = Store::open_in_memory().await.unwrap();
+        store.insert_audit(&egress("a", true, 1_000)).await.unwrap();
         store
-            .insert_egress(&egress("a", true, 1_000))
+            .insert_audit(&egress("b", false, 2_000))
             .await
             .unwrap();
-        store
-            .insert_egress(&egress("b", false, 2_000))
-            .await
-            .unwrap();
+        let mut set = burrow_proto::audit::Record::now(
+            burrow_proto::audit::ACTOR_API,
+            "",
+            burrow_proto::audit::Payload::SecretSet(burrow_proto::api::v1::SecretAudit {
+                name: "github".into(),
+                purpose: String::new(),
+            }),
+        );
+        set.at_unix_ms = 3_000;
+        store.insert_audit(&set).await.unwrap();
 
-        let by_sandbox = store
-            .query_egress(&EgressFilter {
-                sandbox_id: Some("a".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let filtered = |filter: AuditFilter| {
+            let store = &store;
+            async move { store.query_audit(&filter).await.unwrap() }
+        };
+        let by_sandbox = filtered(AuditFilter {
+            sandbox_id: Some("a".into()),
+            ..Default::default()
+        })
+        .await;
         assert_eq!(by_sandbox.len(), 1);
 
-        let denied = store
-            .query_egress(&EgressFilter {
-                is_denied_only: true,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let denied = filtered(AuditFilter {
+            is_denied_only: true,
+            ..Default::default()
+        })
+        .await;
         assert_eq!(denied.len(), 1);
         assert!(!denied[0].is_allowed);
 
-        let since = store
-            .query_egress(&EgressFilter {
-                since_ms: Some(2_000),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(since.len(), 1);
+        let since = filtered(AuditFilter {
+            since_ms: Some(2_000),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(since.len(), 2);
+
+        let secrets = filtered(AuditFilter {
+            kinds: vec!["secret_set".into(), "secret_used".into()],
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(secrets, [set]);
     }
 
     #[tokio::test]
     async fn pruning_removes_only_old_records() {
         let store = Store::open_in_memory().await.unwrap();
-        store
-            .insert_egress(&egress("a", true, 1_000))
-            .await
-            .unwrap();
-        store
-            .insert_egress(&egress("a", true, 6_000))
-            .await
-            .unwrap();
-        assert_eq!(store.prune_egress(3_000).await.unwrap(), 1);
+        store.insert_audit(&egress("a", true, 1_000)).await.unwrap();
+        store.insert_audit(&egress("a", true, 6_000)).await.unwrap();
+        assert_eq!(store.prune_audit(3_000).await.unwrap(), 1);
         assert_eq!(
             store
-                .query_egress(&EgressFilter::default())
+                .query_audit(&AuditFilter::default())
                 .await
                 .unwrap()
                 .len(),
@@ -4913,6 +5021,87 @@ mod tests {
         assert_eq!(
             store.node_call_keys().await.unwrap(),
             [("keyed".to_string(), vec![3])]
+        );
+    }
+
+    /// Stored events take the kinds and typed causes of their transition, and
+    /// egress rows become audit records of kind `egress`.
+    #[tokio::test]
+    async fn events_and_egress_rows_are_rewritten_in_the_new_shapes() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap())
+            .await
+            .unwrap();
+        SQLITE_MIGRATIONS.run_to(41, &pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO events (at, sandbox_id, kind, state, detail) VALUES
+               (1, 'a', 1, 1, ''), (2, 'a', 2, 1, 'boot'), (3, 'a', 13, 2, 'suspended'),
+               (4, 'a', 4, 2, 'released'), (5, 'a', 2, 1, 'adopted:node_b'),
+               (6, 'a', 14, 1, 'resume'), (7, 'a', 4, 3, 'crashed'),
+               (8, 'f', 1, 1, 'fork:a'), (9, 'f', 4, 5, 'failed'),
+               (10, 'g', 1, 1, 'snapshot:snap_1')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO audit_egress
+               (at_ms, sandbox_id, source_ip, destination, host, port, allowed, reason,
+                bytes_sent, bytes_received)
+             VALUES (5, 'a', '10.99.0.6', '1.2.3.4:443', 'example.com', 443, 0, 'denied', 1, 2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        SQLITE_MIGRATIONS.run(&pool).await.unwrap();
+        let store = Store {
+            db: Db::Sqlite(pool),
+        };
+        let events: Vec<(i32, String, i32, i32, String)> = store
+            .list_events(0, None, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                (
+                    e.kind,
+                    e.detail,
+                    e.started_by,
+                    e.ended_by,
+                    e.source_sandbox_id,
+                )
+            })
+            .collect();
+        let s = String::new;
+        assert_eq!(
+            events,
+            [
+                (1, s(), 0, 0, s()),
+                (2, s(), 1, 0, s()),
+                (13, s(), 0, 1, s()),
+                (15, "released".into(), 0, 0, s()),
+                (15, "node_b".into(), 0, 0, s()),
+                (14, s(), 3, 0, s()),
+                (4, s(), 0, 7, s()),
+                (16, s(), 0, 0, "a".into()),
+                (17, s(), 0, 3, s()),
+                (1, "snapshot:snap_1".into(), 0, 0, s()),
+            ]
+        );
+        let audit = store.query_audit(&AuditFilter::default()).await.unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].actor, "sandbox");
+        assert!(!audit[0].is_allowed);
+        let burrow_proto::audit::Payload::Egress(egress) = &audit[0].payload else {
+            panic!("{audit:?}");
+        };
+        assert_eq!(
+            (egress.host.as_str(), egress.port, egress.bytes_received),
+            ("example.com", 443, 2)
         );
     }
 

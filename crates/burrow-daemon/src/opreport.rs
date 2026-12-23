@@ -895,22 +895,23 @@ pub fn record_metrics(report: &api::OperationReport) {
         let meter = opentelemetry::global::meter("burrowd");
         Instruments {
             took: meter
-                .f64_histogram("burrow.sandbox.operation_seconds")
+                .f64_histogram("burrow.sandbox.operation_ms")
                 .with_description("How long a create, boot, resume or exec start took")
                 .with_boundaries(vec![
-                    0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 180.0, 300.0,
+                    50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0, 30_000.0,
+                    60_000.0, 120_000.0, 180_000.0, 300_000.0,
                 ])
                 .build(),
             stage: meter
-                .f64_histogram("burrow.sandbox.operation_stage_seconds")
+                .f64_histogram("burrow.sandbox.operation_stage_ms")
                 .with_description("How long each stage of a create, boot or resume took")
                 .with_boundaries(vec![
-                    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
-                    30.0, 60.0, 180.0,
+                    1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0,
+                    5_000.0, 10_000.0, 30_000.0, 60_000.0, 180_000.0,
                 ])
                 .build(),
             slow: meter
-                .u64_counter("burrow.sandbox.slow_operations")
+                .u64_counter("burrow.sandbox.slow_operations_count")
                 .with_description("Operations that took longer than the slow-operation threshold")
                 .build(),
         }
@@ -925,12 +926,10 @@ pub fn record_metrics(report: &api::OperationReport) {
         KeyValue::new("hypervisor", report.hypervisor.clone()),
         KeyValue::new("outcome", outcome),
     ];
-    instruments
-        .took
-        .record(report.took_ms as f64 / 1000.0, &attributes);
+    instruments.took.record(report.took_ms as f64, &attributes);
     for stage in &report.stages {
         instruments.stage.record(
-            stage.took_us as f64 / 1e6,
+            stage.took_us as f64 / 1e3,
             &[
                 KeyValue::new("operation", report.operation.clone()),
                 KeyValue::new("stage", stage.name.clone()),

@@ -14,7 +14,7 @@ use burrow_proto::common::v1 as common;
 use burrow_vmm::{Hypervisor, HypervisorExt};
 
 use super::{
-    Admitted, BootKernel, DETAIL_LOST, Destroy, EVENT_DELETED, EVENT_RECOVERED, EVENT_STARTED,
+    Admitted, BootKernel, DETAIL_LOST, Destroy, EVENT_DELETED, EVENT_MOVED, EVENT_RECOVERED,
     EVENT_STOPPED, FIRST_GENERATION, MAX_MEMORY_CHAIN, Provisioning, REASON_LOST, Recovery,
     RestoreSource, RunningSandbox, STARTED_RESUME, SandboxManager, Teardown, Unruling, Usage,
     build_key, discover_memory_chain, disk_file, settled, storage, volume_image, with_frozen,
@@ -677,8 +677,8 @@ impl SandboxManager {
         self.log_event(
             &with_totals(sandbox.record(), totals),
             shape,
-            EVENT_STARTED,
-            &format!("adopted:{from}"),
+            EVENT_MOVED,
+            &from,
         )
         .await;
         self.open_session(&sandbox, STARTED_RESUME, totals).await;

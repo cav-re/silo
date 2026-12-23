@@ -34,7 +34,7 @@ impl SnapshotRegistry {
         let meter = opentelemetry::global::meter("burrow-orchestrator");
         let snapshots = Arc::clone(&self.snapshots);
         meter
-            .u64_observable_gauge("burrow.snapshot.age_s")
+            .u64_observable_gauge("burrow.snapshot.age_secs")
             .with_description("Seconds since the snapshot was taken")
             .with_callback(move |observer| {
                 let now_ms = burrow_common::unix_now_ms();

@@ -89,7 +89,6 @@ pub fn event(
         reason: format!("{reason} ({})", drop.protocol),
         bytes_sent: 0,
         bytes_received: 0,
-        dropped_records: 0,
     })
 }
 
@@ -108,7 +107,6 @@ pub fn suppressed_event(owner: Owner, count: u64) -> burrow_proxy::EgressEvent {
         ),
         bytes_sent: 0,
         bytes_received: 0,
-        dropped_records: 0,
     }
 }
 

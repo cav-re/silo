@@ -16,10 +16,11 @@ use crate::guestconn;
 use burrow_proto::api::v1::ResourceChange;
 
 use super::{
-    Admitted, BootKernel, ENDED_FAILED, EVENT_CREATED, EVENT_MEMORY_DISCARDED, FIRST_GENERATION,
-    Handshake, MAX_MEMORY_CHAIN, Provisioning, Reshape, RestoreSource, RestoredShape, Ruled, Rules,
-    RunningSandbox, SandboxManager, SavedMemory, Seed, Usage, build_key, charge_of, no_virtio_mem,
-    plan_reshape, record_working_set, settled, spawn_handshake, storage, timed,
+    Admitted, BootKernel, ENDED_FAILED, EVENT_CREATED, EVENT_FORKED, EVENT_MEMORY_DISCARDED,
+    FIRST_GENERATION, Fact, Handshake, MAX_MEMORY_CHAIN, Provisioning, Reshape, RestoreSource,
+    RestoredShape, Ruled, Rules, RunningSandbox, SandboxManager, SavedMemory, Seed, Usage,
+    build_key, charge_of, no_virtio_mem, plan_reshape, record_working_set, settled,
+    spawn_handshake, storage, timed,
 };
 
 /// What a restore's VMM refusing its saved state answers with.
@@ -550,7 +551,7 @@ impl SandboxManager {
             return Err(err);
         }
 
-        self.emit_behind(&sandbox, EVENT_CREATED, &format!("fork:{source_id}"));
+        self.emit_behind(&sandbox, EVENT_FORKED, Fact::forked(source_id));
         match &discarded {
             Some(reason) => self.emit_behind(&sandbox, EVENT_MEMORY_DISCARDED, reason),
             None => self.open_session_behind(&sandbox, STARTED_RESTORE, None),

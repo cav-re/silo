@@ -24,7 +24,7 @@ from .types import (
     ReadinessCheck,
     UpgradeBlocker,
     UpgradeCheck,
-    AuditEvent,
+    AuditRecord,
     BuiltTemplate,
     DiskCapacity,
     DrainResult,
@@ -478,33 +478,33 @@ class Burrow:
         sandbox_id: str = "",
         denied_only: bool = False,
         since: Optional[datetime] = None,
+        kinds: Optional[List[str]] = None,
         limit: int = 0,
-    ) -> List[AuditEvent]:
-        """Reads the egress audit trail, newest first.
+    ) -> List[AuditRecord]:
+        """Reads the audit trail, newest first.
 
-        Records cover both connection attempts and DNS lookups, so an attempt
-        is visible even when the policy blocked it.
+        It holds egress attempts and DNS lookups, commands, file operations,
+        display sessions and recordings, refused Access tokens, Access tokens
+        issued and revoked, and every use and change of a secret. `kinds`
+        narrows it to records of those kinds, such as `["exec", "file"]`.
+
+        ```python
+        for record in burrow.audit(kinds=["egress"], denied_only=True):
+            print(record.at, record.sandbox_id, record.payload["host"])
+        ```
         """
         return [
-            AuditEvent(
-                at=at(raw.at_unix_ms),
-                sandbox_id=raw.sandbox_id,
-                source_ip=raw.source_ip,
-                destination=raw.destination,
-                host=raw.host,
-                port=raw.port,
-                allowed=raw.is_allowed,
-                reason=raw.reason,
-                bytes_sent=raw.bytes_sent,
-                bytes_received=raw.bytes_received,
-                node_id=raw.node_id,
-            )
+            _audit_record(raw)
             for raw in self._transport.server_stream(
                 "QueryAudit",
                 api_pb2.AuditQuery(
                     sandbox_id=sandbox_id,
                     is_denied_only=denied_only,
                     since_unix_ms=unix_ms(since),
+                    kinds=[
+                        value(api_pb2.AuditKind, kind, "AUDIT_KIND_", "kinds")
+                        for kind in kinds or []
+                    ],
                     limit=limit,
                 ),
             )
@@ -546,6 +546,9 @@ class Burrow:
                 sandbox_id=raw.sandbox_id,
                 kind=label(common_pb2.EventKind, raw.kind, "EVENT_KIND_"),
                 state=_state_of(raw.state),
+                started_by=label(common_pb2.SessionStart, raw.started_by, "SESSION_START_"),
+                ended_by=label(common_pb2.SessionEnd, raw.ended_by, "SESSION_END_"),
+                source_sandbox_id=raw.source_sandbox_id,
                 detail=raw.detail,
                 template=raw.template,
                 tags=dict(raw.tags),
@@ -915,4 +918,29 @@ class Burrow:
 def _migration(m: Any) -> Migration:
     return Migration(
         name=m.name, scope=m.scope, remaining=m.remaining, done=m.is_done, detail=m.detail
+    )
+
+
+def _audit_record(raw: Any) -> AuditRecord:
+    kind = raw.WhichOneof("payload") or ""
+    payload: Dict[str, Any] = {}
+    if kind:
+        message = getattr(raw, kind)
+        for field_descriptor in message.DESCRIPTOR.fields:
+            field_value = getattr(message, field_descriptor.name)
+            # Payload fields are scalars or repeated scalars.
+            if not isinstance(field_value, (str, bytes, int, float, bool)):
+                field_value = list(field_value)
+            payload[field_descriptor.name] = field_value
+    return AuditRecord(
+        at=at(raw.at_unix_ms),
+        kind=label(api_pb2.AuditKind, raw.kind, "AUDIT_KIND_"),
+        node_id=raw.node_id,
+        sandbox_id=raw.sandbox_id,
+        actor=raw.actor,
+        token_id=raw.token_id,
+        allowed=raw.is_allowed,
+        reason=raw.reason,
+        dropped_records=raw.dropped_records,
+        payload=payload,
     )

@@ -458,6 +458,21 @@ impl SandboxManager {
         if is_warmable && found.is_none() {
             self.rebuild_in_background_if_broken(&template, hypervisor, wanted);
         }
+        // Why a create that boots cold could not restore, for the create-path
+        // metric.
+        let mut cold_reason = if policy.is_console_verbose {
+            "console_verbose"
+        } else if resources.is_nested_virt_enabled {
+            "nested_virt"
+        } else if !capabilities.is_warm_pool_supported {
+            "hypervisor"
+        } else if !is_warmable {
+            "volumes"
+        } else if found.is_none() {
+            "no_snapshot"
+        } else {
+            "shape"
+        };
         let warm = found.filter(|warm| {
             (warm.shape.disk_mib == wanted.disk_mib
                 || (warm.shape.disk_mib < wanted.disk_mib
@@ -589,6 +604,7 @@ impl SandboxManager {
                     );
                     self.rebuild_in_background_if_broken(&template, hypervisor, wanted);
                     is_warm = false;
+                    cold_reason = "no_snapshot";
                     match self.cold_boots.admit(&id).await {
                         Ok(slot) => guard.cold_boot = Some(slot),
                         Err(err) => return Err(guard.fail(err).await),
@@ -602,6 +618,11 @@ impl SandboxManager {
             }
         }
         tracing::Span::current().record("from_warm", is_warm);
+        match (standby.is_some(), is_warm) {
+            (true, _) => crate::metrics::record_create("standby", ""),
+            (false, true) => crate::metrics::record_create("warm", ""),
+            (false, false) => crate::metrics::record_create("cold", cold_reason),
+        }
 
         let mut is_learning = false;
         let started_vm = if let Some(standby) = standby {

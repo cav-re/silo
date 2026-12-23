@@ -32,12 +32,13 @@ use burrow_common::access::{
 };
 use burrow_proto::api::v1 as api;
 use burrow_proto::api::v1::access_server::{Access, AccessServer};
+use burrow_proto::audit::Payload;
 use burrow_proto::node::v1::node_service_server::NodeService;
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
-use crate::nodeapi::{BoxStream, NodeApi};
+use crate::nodeapi::{BoxStream, Caller, NodeApi};
 
 /// How long the node goes on accepting tokens without hearing from the
 /// orchestrator. Six heartbeats: long enough to ride out one slow beat, short
@@ -308,6 +309,27 @@ impl AccessApi {
     /// writes the stamp before ending sessions, so a call racing one either
     /// sees the stamp or is already registered to be ended.
     async fn admit(&self, claims: &Claims, sandbox_id: &str, op: &str) -> Result<Held, Status> {
+        let admitted = self.admit_unaudited(claims, sandbox_id, op).await;
+        if let Err(status) = &admitted {
+            self.api.audit(
+                &caller(claims),
+                sandbox_id,
+                Payload::Access(api::AccessAudit {
+                    op: op.to_string(),
+                    user: claims.user.clone(),
+                }),
+                Some(status.message()),
+            );
+        }
+        admitted
+    }
+
+    async fn admit_unaudited(
+        &self,
+        claims: &Claims,
+        sandbox_id: &str,
+        op: &str,
+    ) -> Result<Held, Status> {
         permit(claims, sandbox_id, op)?;
         let held = self.sessions.open(
             sandbox_id,
@@ -327,6 +349,11 @@ impl AccessApi {
         );
         Ok(held)
     }
+}
+
+/// Whom a call made with `claims` is audited as.
+fn caller(claims: &Claims) -> Caller {
+    Caller::access_token(&claims.jti, &claims.user)
 }
 
 /// Checks `token` against the orchestrator's keys, for this node.
@@ -663,7 +690,10 @@ impl Access for AccessApi {
             },
         );
         let inbound = tokio_stream::once(Ok(first)).chain(Box::pin(inbound));
-        let mut output = self.api.exec_stream(Box::pin(inbound)).await?;
+        let mut output = self
+            .api
+            .exec_stream(Box::pin(inbound), caller(&claims))
+            .await?;
 
         // A command outlives the stream that started it, so ending the
         // session alone would leave whatever the revoked token ran still
@@ -729,7 +759,7 @@ impl Access for AccessApi {
         let inbound = tokio_stream::once(Ok(first)).chain(Box::pin(inbound));
         let output = self
             .api
-            .attach_stream(Box::pin(inbound), claims.user)
+            .attach_stream(Box::pin(inbound), caller(&claims))
             .await?;
         Ok(Response::new(Box::pin(until_ended(output, held))))
     }
@@ -744,7 +774,10 @@ impl Access for AccessApi {
             OP_FILES_READ
         };
         let _held = self.admit(&claims, &req.sandbox_id, op).await?;
-        self.api.fs_as(req, claims.user).await.map(Response::new)
+        self.api
+            .fs_audited(req, &caller(&claims))
+            .await
+            .map(Response::new)
     }
 
     type WatchStream = BoxStream<api::WatchEvent>;
@@ -788,7 +821,7 @@ impl Access for AccessApi {
                 }
             }
         });
-        let stream = self.api.watch_as(req, claims.user).await?;
+        let stream = self.api.watch_as(req, caller(&claims)).await?;
         Ok(Response::new(Box::pin(until_ended(stream, held))))
     }
 
@@ -817,6 +850,19 @@ impl Access for AccessApi {
             _ => crate::rfb::Access::View,
         };
         let held = self.admit(&claims, &start.sandbox_id, op).await?;
+        self.api.audit(
+            &caller(&claims),
+            &start.sandbox_id,
+            Payload::Display(api::DisplayAudit {
+                access: display_access(access).into(),
+                protocol: match start.protocol() {
+                    api::DisplayProtocol::H264 => "h264",
+                    api::DisplayProtocol::Unspecified | api::DisplayProtocol::Rfb => "rfb",
+                }
+                .into(),
+            }),
+            None,
+        );
         let inbound: BoxStream<api::DisplayInput> = Box::pin(renewing(
             inbound,
             self.renewer(&claims, &start.sandbox_id, op, &held),
@@ -879,9 +925,21 @@ impl Access for AccessApi {
     ) -> Result<Response<Self::ScreenshotStream>, Status> {
         let claims = self.claims(&req)?;
         let req = req.into_inner();
-        let _held = self
-            .admit(&claims, &req.sandbox_id, display_op(&claims))
-            .await?;
+        let op = display_op(&claims);
+        let _held = self.admit(&claims, &req.sandbox_id, op).await?;
+        self.api.audit(
+            &caller(&claims),
+            &req.sandbox_id,
+            Payload::Display(api::DisplayAudit {
+                access: display_access(match op {
+                    OP_DISPLAY_CONTROL => crate::rfb::Access::Control,
+                    _ => crate::rfb::Access::View,
+                })
+                .into(),
+                protocol: "screenshot".into(),
+            }),
+            None,
+        );
         let viewer = self.viewer(&req.sandbox_id).await?;
         let settled = crate::display::settle(viewer, Duration::ZERO, Duration::from_secs(10))
             .await
@@ -1006,6 +1064,7 @@ impl Access for AccessApi {
             fps if fps <= crate::record::MAX_FPS => fps,
             _ => return Err(Status::invalid_argument("max_fps is at most 60")),
         };
+        let sandbox_id = req.sandbox_id.clone();
         let start = crate::record::Start {
             sandbox_id: req.sandbox_id,
             path: req.path,
@@ -1018,6 +1077,16 @@ impl Access for AccessApi {
             .recordings
             .start(&self.api, &self.encoders, start, ended, held)
             .await?;
+        self.api.audit(
+            &caller(&claims),
+            &sandbox_id,
+            Payload::Recording(api::RecordingAudit {
+                recording_id: recording_id.clone(),
+                action: "started".into(),
+                path: path.clone(),
+            }),
+            None,
+        );
         Ok(Response::new(api::StartRecordingResponse {
             recording_id,
             path,
@@ -1038,12 +1107,30 @@ impl Access for AccessApi {
             .recordings
             .stop(&req.sandbox_id, &req.recording_id)
             .await?;
+        self.api.audit(
+            &caller(&claims),
+            &req.sandbox_id,
+            Payload::Recording(api::RecordingAudit {
+                recording_id: req.recording_id.clone(),
+                action: "stopped".into(),
+                path: summary.path.clone(),
+            }),
+            None,
+        );
         Ok(Response::new(api::StopRecordingResponse {
             path: summary.path,
             bytes: summary.bytes,
             duration_ms: summary.duration_ms,
             frames: summary.frames,
         }))
+    }
+}
+
+/// How a display session's access is audited.
+fn display_access(access: crate::rfb::Access) -> &'static str {
+    match access {
+        crate::rfb::Access::Control => "control",
+        crate::rfb::Access::View => "view",
     }
 }
 

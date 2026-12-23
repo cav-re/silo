@@ -1281,20 +1281,20 @@ message DiskCapacity {
   uint64 provisioned_bytes = 6;
 }
 
-// What happened to a sandbox. Lifecycle events are named after the
-// transition: a suspend logs SUSPENDED and a resume RESUMED, a stop STOPPED
-// and a start STARTED.
+// What happened to a sandbox, named after the transition: a create logs
+// CREATED, a fork FORKED, a suspend SUSPENDED and a resume RESUMED, a stop
+// STOPPED and a start STARTED, a move MOVED and a delete DELETED. The cause of
+// a VM starting or ending is in the event's `started_by` or `ended_by`.
 enum EventKind {
   EVENT_KIND_UNSPECIFIED = 0;
   EVENT_KIND_CREATED = 1;
   // A VM booted on the sandbox's disk or restored from a fork or a snapshot;
-  // the detail is the session's started_by.
+  // `started_by` says which.
   EVENT_KIND_STARTED = 2;
   EVENT_KIND_AGENT_READY = 3;
   // The VM ended without its memory being kept: a stop, a guest that shut
-  // itself down, a crash, a failure, or the VM of a sandbox being deleted;
-  // the detail is the session's ended_by. Also a node letting go of a
-  // suspended sandbox for a move ("released").
+  // itself down, a crash, or the VM of a sandbox being deleted; `ended_by`
+  // says which.
   EVENT_KIND_STOPPED = 4;
   EVENT_KIND_DELETED = 5;
   EVENT_KIND_SNAPSHOT_CREATED = 6;
@@ -1314,10 +1314,20 @@ enum EventKind {
   // slow-operation threshold; the detail summarises where the time went, and
   // GetOperationReport has the whole report.
   EVENT_KIND_SLOW_OPERATION = 12;
-  // The VM ended with its memory saved; the detail is "suspended".
+  // The VM ended with its memory saved; `ended_by` is suspended.
   EVENT_KIND_SUSPENDED = 13;
-  // A VM restored the sandbox's own saved memory; the detail is "resume".
+  // A VM restored the sandbox's own saved memory; `started_by` is resume.
   EVENT_KIND_RESUMED = 14;
+  // The sandbox moved between nodes. The node that let it go logs it with
+  // the detail "released"; the node that took it up logs it with the detail
+  // naming the node it came from.
+  EVENT_KIND_MOVED = 15;
+  // The sandbox was made as a fork of another, which `source_sandbox_id`
+  // names. Logged in place of CREATED.
+  EVENT_KIND_FORKED = 16;
+  // The VM ended because the node could not run the sandbox; `ended_by` is
+  // failed.
+  EVENT_KIND_FAILED = 17;
 }
 
 // One thing that happened to a sandbox, as the node that did it recorded it.
@@ -1338,9 +1348,8 @@ message Event {
   string sandbox_id = 5;
   EventKind kind = 6;
   SandboxState state = 7;
-  // Why or from what: a session's started_by or ended_by, a snapshot id, a
-  // fork's source, "lost" for a VM a node found gone on restart, or why
-  // saved memory was discarded.
+  // Free text: a snapshot id, a moved sandbox's other node, "lost" for a VM a
+  // node found gone on restart, or why saved memory was discarded.
   string detail = 8;
   string template = 9;
   map<string, string> tags = 10;
@@ -1351,4 +1360,10 @@ message Event {
   uint32 mem_mib = 15;
   // The lessee the sandbox runs for, empty for none.
   string lessee = 16;
+  // How the VM started, on STARTED and RESUMED.
+  SessionStart started_by = 17;
+  // How the VM ended, on STOPPED, SUSPENDED and FAILED.
+  SessionEnd ended_by = 18;
+  // The sandbox a fork was made from, on FORKED.
+  string source_sandbox_id = 19;
 }

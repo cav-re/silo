@@ -445,7 +445,7 @@ class BurrowStub:
         self.QueryAudit = channel.unary_stream(
                 '/burrow.api.v1.Burrow/QueryAudit',
                 request_serializer=api__pb2.AuditQuery.SerializeToString,
-                response_deserializer=api__pb2.AuditEvent.FromString,
+                response_deserializer=api__pb2.AuditRecord.FromString,
                 _registered_method=True)
         self.TailEvents = channel.unary_stream(
                 '/burrow.api.v1.Burrow/TailEvents',
@@ -1070,7 +1070,10 @@ class BurrowServicer:
         raise NotImplementedError('Method not implemented!')
 
     def QueryAudit(self, request, context):
-        """Audit: every egress attempt and DNS lookup a sandbox made.
+        """The audit trail, newest first: every egress attempt and DNS lookup a
+        sandbox made, every command, file operation, display session and
+        recording, refused Access tokens, Access tokens issued and revoked, and
+        every use and change of a secret.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -1528,7 +1531,7 @@ def add_BurrowServicer_to_server(servicer, server):
             'QueryAudit': grpc.unary_stream_rpc_method_handler(
                     servicer.QueryAudit,
                     request_deserializer=api__pb2.AuditQuery.FromString,
-                    response_serializer=api__pb2.AuditEvent.SerializeToString,
+                    response_serializer=api__pb2.AuditRecord.SerializeToString,
             ),
             'TailEvents': grpc.unary_stream_rpc_method_handler(
                     servicer.TailEvents,
@@ -3771,7 +3774,7 @@ class Burrow:
             target,
             '/burrow.api.v1.Burrow/QueryAudit',
             api__pb2.AuditQuery.SerializeToString,
-            api__pb2.AuditEvent.FromString,
+            api__pb2.AuditRecord.FromString,
             options,
             channel_credentials,
             insecure,

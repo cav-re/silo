@@ -370,7 +370,6 @@ impl Proxy {
                 reason: decision.reason().to_string(),
                 bytes_sent: 0,
                 bytes_received: 0,
-                dropped_records: 0,
             });
             return Ok(());
         }
@@ -404,7 +403,6 @@ impl Proxy {
                     reason: format!("upstream connect failed: {err}"),
                     bytes_sent: 0,
                     bytes_received: 0,
-                    dropped_records: 0,
                 });
                 return Err(err);
             }
@@ -432,7 +430,6 @@ impl Proxy {
                         reason: outcome.reason,
                         bytes_sent: outcome.sent,
                         bytes_received: outcome.received,
-                        dropped_records: 0,
                     });
                 }) as Arc<dyn Fn(http2::StreamOutcome) + Send + Sync>
             };
@@ -475,7 +472,6 @@ impl Proxy {
                 reason,
                 bytes_sent: sent,
                 bytes_received: received,
-                dropped_records: 0,
             });
             return Ok(());
         }
@@ -507,7 +503,6 @@ impl Proxy {
                 reason: relayed.refusal.unwrap_or_else(|| "allowed".to_string()),
                 bytes_sent: relayed.sent,
                 bytes_received: relayed.received,
-                dropped_records: 0,
             });
             return Ok(());
         }
@@ -531,7 +526,6 @@ impl Proxy {
             },
             bytes_sent: sent,
             bytes_received: received,
-            dropped_records: 0,
         });
         Ok(())
     }

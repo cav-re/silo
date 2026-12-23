@@ -497,6 +497,13 @@ impl Net {
         }
     }
 
+    /// Records an audit record of any kind.
+    pub(crate) fn audit_record(&self, record: burrow_proto::audit::Record) {
+        if let Some(audit) = self.audit.lock().unwrap().as_ref() {
+            audit.log(record);
+        }
+    }
+
     /// The audit log node-side policy events are written to.
     pub(super) fn set_audit(&self, audit: burrow_proxy::AuditLog) {
         *self.audit.lock().unwrap() = Some(audit);

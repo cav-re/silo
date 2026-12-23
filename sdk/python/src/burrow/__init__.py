@@ -14,7 +14,7 @@ from .snapshot import Snapshot
 from .template import BuildLogEvent, Template, TemplateBuilder, default_build_logger
 from .terminal import Terminal
 from .types import (
-    AuditEvent,
+    AuditRecord,
     BuiltTemplate,
     CommandInfo,
     DeletedGroup,
@@ -85,7 +85,7 @@ from .types import (
 from .volume import Volume
 
 __all__ = [
-    "AuditEvent",
+    "AuditRecord",
     "BuildLogEvent",
     "BuiltTemplate",
     "Burrow",

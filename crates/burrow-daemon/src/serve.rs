@@ -273,10 +273,14 @@ pub struct ServeArgs {
     /// by, never every interface unless that is what --listen names.
     #[arg(long)]
     pub publish_address: Option<std::net::IpAddr>,
-    /// Days of egress audit to keep. 0 disables pruning, which lets audit
+    /// Days of audit records to keep. 0 disables pruning, which lets audit
     /// rows grow without bound.
-    #[arg(long, default_value_t = 7)]
+    #[arg(long, default_value_t = 7, env = "BURROW_AUDIT_RETENTION_DAYS")]
     pub audit_retention_days: u32,
+    /// Days of events to keep once the orchestrator has them. 0 disables
+    /// pruning, which lets the event log grow without bound.
+    #[arg(long, default_value_t = 30, env = "BURROW_EVENT_RETENTION_DAYS")]
+    pub event_retention_days: u32,
     /// Days a cached build layer and an unreferenced content-addressed blob
     /// are kept. 0 disables collection, which lets `blobs/` and `layers/` grow
     /// for the life of the node.
@@ -2015,14 +2019,32 @@ async fn apply_mesh(
     }
 }
 
-/// Drops audit records past their retention window, hourly.
+/// How long a node keeps its audit records and events, in days; 0 keeps
+/// them without bound.
+#[derive(Debug, Clone, Copy)]
+struct Retention {
+    audit_days: u32,
+    event_days: u32,
+}
+
+/// Drops audit records and events past their retention window, hourly.
 ///
-/// A busy sandbox can produce thousands of egress records a minute and nothing
-/// else ever removes them, so without this the node's database grows until the
-/// disk does.
-fn spawn_audit_pruner(store: Arc<burrow_store::Store>, retention_days: u32) {
-    if retention_days == 0 {
+/// A busy sandbox can produce thousands of egress records a minute, and every
+/// lifecycle call logs an event, and nothing else ever removes either, so
+/// without this the node's database grows until the disk does. An event goes
+/// only once the orchestrator has it.
+fn spawn_pruner(
+    store: Arc<burrow_store::Store>,
+    retention: Retention,
+    delivery: Arc<crate::delivery::Delivery>,
+) {
+    if retention.audit_days == 0 {
         tracing::warn!("audit retention disabled; records will accumulate without bound");
+    }
+    if retention.event_days == 0 {
+        tracing::warn!("event retention disabled; events will accumulate without bound");
+    }
+    if retention.audit_days == 0 && retention.event_days == 0 {
         return;
     }
     tokio::spawn(async move {
@@ -2032,11 +2054,16 @@ fn spawn_audit_pruner(store: Arc<burrow_store::Store>, retention_days: u32) {
         let mut ticker = tokio::time::interval(Duration::from_secs(3600));
         loop {
             ticker.tick().await;
-            let cutoff_ms = burrow_common::unix_now_ms() - retention_days as i64 * 86_400_000;
-            match store.prune_egress(cutoff_ms).await {
-                Ok(0) => {}
-                Ok(removed) => tracing::info!(removed, cutoff_ms, "pruned audit records"),
-                Err(err) => tracing::error!(%err, "audit pruning failed"),
+            let now_ms = burrow_common::unix_now_ms();
+            if retention.audit_days > 0 {
+                let cutoff_ms = now_ms - i64::from(retention.audit_days) * 86_400_000;
+                let pruned = store.prune_audit(cutoff_ms).await;
+                burrow_common::telemetry::record_pruned("burrowd", "audit", pruned);
+            }
+            if retention.event_days > 0 {
+                let cutoff_ms = now_ms - i64::from(retention.event_days) * 86_400_000;
+                let pruned = store.prune_events(cutoff_ms, delivery.acked()).await;
+                burrow_common::telemetry::record_pruned("burrowd", "events", pruned);
             }
         }
     });
@@ -2843,10 +2870,23 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         tokio::spawn(async move { sandboxes.keep_clocks().await });
     }
 
-    let audit = burrow_proxy::AuditLog::new(
-        args.data_dir.join("logs/egress.jsonl"),
-        Some(Arc::clone(&store)),
-    );
+    // Filled in by registration; sandbox records carry it so the orchestrator can
+    // tell which node owns what even when reading a node's own listing.
+    let node_id = Arc::new(Mutex::new(node_info.id.clone()));
+
+    let audit = {
+        let store = Arc::clone(&store);
+        let sink: burrow_proxy::audit::Sink = Arc::new(move |record| {
+            let store = Arc::clone(&store);
+            Box::pin(async move {
+                if let Err(err) = store.insert_audit(&record).await {
+                    tracing::error!(%err, "failed to record an audit row");
+                }
+            })
+        });
+        burrow_proxy::AuditLog::new(args.data_dir.join("logs/audit.jsonl"), Some(sink))
+            .for_node(Arc::clone(&node_id))
+    };
     // Fatal when it cannot be loaded. A node that carried on without one would
     // accept sandboxes asking for inspection and hand them an unchecked,
     // SNI-only session instead, silently downgrading the control they asked
@@ -2934,7 +2974,14 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             "egress proxy failed to bind; allowlist sandboxes will have no egress"
         ),
     }
-    spawn_audit_pruner(Arc::clone(&store), args.audit_retention_days);
+    spawn_pruner(
+        Arc::clone(&store),
+        Retention {
+            audit_days: args.audit_retention_days,
+            event_days: args.event_retention_days,
+        },
+        sandboxes.delivery(),
+    );
     // A macOS guest's flows never reach the proxy or the resolver over a
     // tap; its stack hands them over in process, with the same pieces.
     #[cfg(target_os = "macos")]
@@ -2973,10 +3020,6 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             "dns resolver failed to bind; sandboxes will not resolve names"
         ),
     }
-
-    // Filled in by registration; sandbox records carry it so the orchestrator can
-    // tell which node owns what even when reading a node's own listing.
-    let node_id = Arc::new(Mutex::new(node_info.id.clone()));
 
     // A node without WireGuard still works; its sandboxes are simply not
     // reachable from other nodes.

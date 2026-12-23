@@ -206,8 +206,11 @@ service Burrow {
   // issued afterwards work as before.
   rpc RevokeAccess(SandboxRef) returns (RevokeAccessResponse);
 
-  // Audit: every egress attempt and DNS lookup a sandbox made.
-  rpc QueryAudit(AuditQuery) returns (stream AuditEvent);
+  // The audit trail, newest first: every egress attempt and DNS lookup a
+  // sandbox made, every command, file operation, display session and
+  // recording, refused Access tokens, Access tokens issued and revoked, and
+  // every use and change of a secret.
+  rpc QueryAudit(AuditQuery) returns (stream AuditRecord);
   // The fleet's lifecycle log: what happened to which sandbox, in order,
   // resumable from the last `seq` seen.
   rpc TailEvents(TailEventsRequest) returns (stream burrow.common.v1.Event);
@@ -527,25 +530,150 @@ message RevokeAccessResponse {
 message AuditQuery {
   // Empty means every sandbox.
   string sandbox_id = 1;
+  // Only what was refused.
   bool is_denied_only = 2;
   // 0 selects a server default.
   uint32 limit = 4;
   // Unix milliseconds lower bound.
   int64 since_unix_ms = 5;
+  // Only records of these kinds; empty means every kind.
+  repeated AuditKind kinds = 6;
 }
 
-message AuditEvent {
-  string sandbox_id = 2;
-  string source_ip = 3;
-  string destination = 4;
-  string host = 5;
-  uint32 port = 6;
+// What an audit record is about. Each kind has a payload of its own in
+// AuditRecord, under the field of the same name.
+enum AuditKind {
+  AUDIT_KIND_UNSPECIFIED = 0;
+  // A connection or DNS lookup a sandbox made, allowed or refused.
+  AUDIT_KIND_EGRESS = 1;
+  // A command started, or attached to, in a sandbox.
+  AUDIT_KIND_EXEC = 2;
+  // A file operation or watch in a sandbox.
+  AUDIT_KIND_FILE = 3;
+  // An Access token a node refused.
+  AUDIT_KIND_ACCESS = 4;
+  // A display session opened on a sandbox.
+  AUDIT_KIND_DISPLAY = 5;
+  // A display recording started or stopped.
+  AUDIT_KIND_RECORDING = 6;
+  // An Access token issued for a sandbox.
+  AUDIT_KIND_ACCESS_ISSUED = 7;
+  // Every Access token of a sandbox revoked.
+  AUDIT_KIND_ACCESS_REVOKED = 8;
+  // A secret's value handed to a sandbox, a guest or a build.
+  AUDIT_KIND_SECRET_USED = 9;
+  // A secret stored or replaced.
+  AUDIT_KIND_SECRET_SET = 10;
+  // A secret deleted.
+  AUDIT_KIND_SECRET_DELETED = 11;
+}
+
+// One audit record. Every kind shares the fields up to `dropped_records` and
+// carries what is particular to it in the payload named after its kind.
+// Records never hold a secret's value or a token, only their names and ids.
+message AuditRecord {
+  int64 at_unix_ms = 1;
+  AuditKind kind = 2;
+  // The node that recorded it; empty for a record the orchestrator made.
+  string node_id = 3;
+  // Empty for a record about no one sandbox, such as a secret being set.
+  string sandbox_id = 4;
+  // Who acted: "sandbox" for a sandbox's own traffic, "api" for a caller of
+  // this API, "access_token" for the holder of an Access token.
+  string actor = 5;
+  // The id of the Access token the actor presented or was issued.
+  string token_id = 6;
   bool is_allowed = 7;
+  // Why it was allowed or refused.
   string reason = 8;
-  uint64 bytes_sent = 9;
-  uint64 bytes_received = 10;
-  string node_id = 11;
-  int64 at_unix_ms = 12;
+  // Records of this sandbox the node could not keep since the one before
+  // this, so a gap in the trail is never silent.
+  uint64 dropped_records = 9;
+  oneof payload {
+    EgressAudit egress = 20;
+    ExecAudit exec = 21;
+    FileAudit file = 22;
+    AccessAudit access = 23;
+    DisplayAudit display = 24;
+    RecordingAudit recording = 25;
+    AccessIssuedAudit access_issued = 26;
+    AccessRevokedAudit access_revoked = 27;
+    SecretAudit secret_used = 28;
+    SecretAudit secret_set = 29;
+    SecretAudit secret_deleted = 30;
+  }
+}
+
+message EgressAudit {
+  string source_ip = 1;
+  // Where the sandbox was trying to go, as it addressed it.
+  string destination = 2;
+  string host = 3;
+  uint32 port = 4;
+  uint64 bytes_sent = 5;
+  uint64 bytes_received = 6;
+}
+
+message ExecAudit {
+  string command_id = 1;
+  // The program the command ran, without its arguments, which can carry
+  // credentials.
+  string program = 2;
+  // The guest user it runs as; empty is root.
+  string user = 3;
+  // An attach to a running command rather than a new one.
+  bool is_attach = 4;
+}
+
+message FileAudit {
+  // The operation, named after its system call: open, unlink, rename, watch.
+  string op = 1;
+  string path = 2;
+  // The second path of a rename, copy, link or symlink.
+  string destination = 3;
+  // The guest user it ran as; empty is root.
+  string user = 4;
+}
+
+message AccessAudit {
+  // The operation the token was presented for: exec, files:read,
+  // files:write, display:view, display:control.
+  string op = 1;
+  string user = 2;
+}
+
+message DisplayAudit {
+  // view or control.
+  string access = 1;
+  // rfb or h264.
+  string protocol = 2;
+}
+
+message RecordingAudit {
+  string recording_id = 1;
+  // started or stopped.
+  string action = 2;
+  // Where in the guest the recording is written.
+  string path = 3;
+}
+
+message AccessIssuedAudit {
+  repeated string ops = 1;
+  string user = 2;
+  int64 expires_at_unix_ms = 3;
+}
+
+message AccessRevokedAudit {
+  int64 revoked_at_unix_ms = 1;
+  uint32 ended_sessions = 2;
+  uint32 killed_commands = 3;
+}
+
+message SecretAudit {
+  string name = 1;
+  // What a used secret was for: network_policy, product_key, kit_service or
+  // registry. Empty for a secret set or deleted.
+  string purpose = 2;
 }
 
 message TailEventsRequest {

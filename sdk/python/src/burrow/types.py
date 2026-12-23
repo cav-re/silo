@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 @dataclass
@@ -835,18 +835,44 @@ class Health:
 
 
 @dataclass
-class AuditEvent:
+class AuditRecord:
+    """One audit record.
+
+    Every kind has the same fields and carries what is particular to it in
+    `payload`, keyed as in the JSON export:
+
+    - "egress": source_ip, destination, host, port, bytes_sent, bytes_received
+    - "exec": command_id, program, user, is_attach
+    - "file": op, path, destination, user
+    - "access": op, user
+    - "display": access, protocol
+    - "recording": recording_id, action, path
+    - "access_issued": ops, user, expires_at_unix_ms
+    - "access_revoked": revoked_at_unix_ms, ended_sessions, killed_commands
+    - "secret_used", "secret_set", "secret_deleted": name, purpose
+
+    No record holds a secret's value or a token, only their names and ids.
+    """
+
     at: datetime
+    # "egress", "exec", "file", "access" (a refused Access token), "display",
+    # "recording", "access_issued", "access_revoked", "secret_used",
+    # "secret_set" or "secret_deleted".
+    kind: str
+    # The node that recorded it; "" for a record the orchestrator made.
+    node_id: str
+    # "" for a record about no one sandbox, such as a secret being set.
     sandbox_id: str
-    source_ip: str
-    destination: str
-    host: str
-    port: int
+    # "sandbox" for a sandbox's own traffic, "api" for a caller of the API,
+    # "access_token" for the holder of an Access token.
+    actor: str
+    # The id of the Access token the actor presented or was issued.
+    token_id: str
     allowed: bool
     reason: str
-    bytes_sent: int
-    bytes_received: int
-    node_id: str
+    # Records of this sandbox the node could not keep since the one before.
+    dropped_records: int
+    payload: Dict[str, Any]
 
 
 @dataclass
@@ -864,20 +890,31 @@ class LifecycleEvent:
     node_seq: int
     at: datetime
     sandbox_id: str
-    # "created", "suspended", "resumed", "stopped", "started" (a cold boot
-    # or a restore from a fork or a snapshot), "agent_ready", "deleted",
-    # "snapshot_created", "recovered" for each sandbox a node found on
-    # restart, "ip_attached" and "ip_detached" with the address as detail,
-    # "memory_discarded" with why saved memory could not be restored, or
+    # "created", "forked", "suspended", "resumed", "stopped", "started" (a
+    # cold boot or a restore from a fork or a snapshot), "failed" (a VM the
+    # node could not run), "moved" on each node a move passes, "agent_ready",
+    # "deleted", "snapshot_created", "recovered" for each sandbox a node found
+    # on restart, "ip_attached" and "ip_detached" with the address as detail,
+    # "memory_discarded" with why saved memory could not be restored,
     # "resized" when a running sandbox's vCPUs or memory change, or
     # "slow_operation" with where a slow create, boot, resume or exec start
     # spent its time.
     kind: str
     state: str
-    # How a VM started ("boot", "restore", "resume") or stopped ("suspended",
-    # "deleted", "stopped", "guest_exited", "crashed", "failed", or "lost" for
-    # a VM a node found gone on restart), what a sandbox was created from ("fork:<id>",
-    # "snapshot:<id>"), or the snapshot a commit produced.
+    # How the VM started on "started" and "resumed": "boot", "restore" or
+    # "resume"; "" otherwise.
+    started_by: str
+    # How the VM ended on "stopped", "suspended" and "failed": "suspended",
+    # "deleted", "stopped", "guest_exited", "crashed", "failed" or "unknown";
+    # "" otherwise.
+    ended_by: str
+    # The sandbox a "forked" sandbox was made from; "" otherwise.
+    source_sandbox_id: str
+    # Free text: "lost" for a VM a node found gone on restart,
+    # "snapshot:<id>" for a sandbox created from a snapshot, the snapshot a
+    # "snapshot_created" produced, "released" or the source node on "moved",
+    # the address on "ip_attached" and "ip_detached", or why saved memory was
+    # discarded.
     detail: str
     template: str
     tags: Dict[str, str]

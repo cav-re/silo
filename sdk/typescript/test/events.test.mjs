@@ -28,7 +28,9 @@ test("events maps the request and each row", async () => {
         sandboxId: "sbx_a",
         kind: "EVENT_KIND_STARTED",
         state: "SANDBOX_STATE_RUNNING",
-        detail: "boot",
+        startedBy: "SESSION_START_BOOT",
+        endedBy: "SESSION_END_UNSPECIFIED",
+        detail: "",
         template: "python",
         tags: { team: "ml" },
         cpuUsageUsec: 1200,
@@ -60,7 +62,10 @@ test("events maps the request and each row", async () => {
       sandboxId: "sbx_a",
       kind: "started",
       state: "running",
-      detail: "boot",
+      startedBy: "boot",
+      endedBy: null,
+      sourceSandboxId: "",
+      detail: "",
       template: "python",
       tags: { team: "ml" },
       cpuUsageUsec: 1200,
@@ -68,6 +73,47 @@ test("events maps the request and each row", async () => {
       txBytes: 20,
       vcpus: 2,
       memoryMib: 1024,
+    },
+  ]);
+});
+
+test("audit maps the query and the common fields and payload of each record", async () => {
+  const calls = [];
+  const burrow = burrowStreaming(
+    [
+      {
+        atUnixMs: 1_790_000_000_000,
+        kind: "AUDIT_KIND_EXEC",
+        nodeId: "node-1",
+        sandboxId: "sbx_a",
+        actor: "access_token",
+        tokenId: "4f1c",
+        isAllowed: false,
+        reason: "exec is disabled",
+        payload: "exec",
+        exec: { commandId: "", program: "bash", user: "", isAttach: false },
+      },
+    ],
+    calls,
+  );
+  const records = [];
+  for await (const record of burrow.audit({ kinds: ["exec", "secret_used"], deniedOnly: true })) {
+    records.push(record);
+  }
+  assert.deepEqual(calls[0].request.kinds, ["AUDIT_KIND_EXEC", "AUDIT_KIND_SECRET_USED"]);
+  assert.equal(calls[0].request.isDeniedOnly, true);
+  assert.deepEqual(records, [
+    {
+      at: new Date(1_790_000_000_000),
+      kind: "exec",
+      nodeId: "node-1",
+      sandboxId: "sbx_a",
+      actor: "access_token",
+      tokenId: "4f1c",
+      allowed: false,
+      reason: "exec is disabled",
+      droppedRecords: 0,
+      payload: { commandId: "", program: "bash", user: "", isAttach: false },
     },
   ]);
 });
