@@ -1163,7 +1163,7 @@ impl SandboxManager {
                     workdir: &workdir,
                     hypervisor,
                     guest_os,
-                    root_partuuid: &environment.root_partuuid,
+                    root: environment.root(),
                     lease: &lease,
                     tap: &tap_name,
                 },

@@ -105,7 +105,7 @@ impl Installed {
         if self.is_reloaded || (!self.missing.is_empty() && reload()) {
             return;
         }
-        if systemd.is_none() && std::process::id() == 1 {
+        if systemd.is_none() && (std::process::id() == 1 || crate::initramfs::is_init_pending()) {
             return;
         }
         for unit in UNITS {

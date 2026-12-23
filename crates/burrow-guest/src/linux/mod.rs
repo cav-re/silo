@@ -3,7 +3,9 @@
 //! Runs as PID 1 inside the microVM and serves the node daemon over vsock,
 //! alone or with the template's systemd under it (see [`systemd`]). In a
 //! guest booted from a disk template it is a systemd service instead, and
-//! takes its network from the handshake.
+//! takes its network from the handshake; on a disk booted on the node's
+//! kernel it first runs as the initramfs's init that delivers it (see
+//! [`crate::initramfs`]).
 
 mod cpus;
 mod diagnose;
@@ -66,7 +68,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// over `/run` would hide the state the old process handed over.
 const REEXEC_MARK: &str = "BURROW_GUEST_REEXEC";
 
-/// Where a disk template's unit starts the agent from.
+/// Where the unit of a disk with the agent installed in it starts the agent
+/// from. An agent the node's initramfs delivered runs from `/run` and is
+/// delivered afresh on the next boot.
 const INSTALLED: &str = "/usr/local/bin/burrow-guest";
 /// Where the finished-command table is handed across the re-exec.
 const COMMANDS_STATE: &str = "/run/burrow-guest.commands";
@@ -299,6 +303,13 @@ pub async fn handshake(
     // place, and because waiting for it can take as long as its boot. A warm
     // snapshot is taken when this returns, so its clones restore with systemd
     // up. A host shipping another agent upgrades this one first.
+    // A disk's init, held back in the initramfs, starts once the machine
+    // has its identity. A warm snapshot is taken once it has booted, so its
+    // clones restore a booted system; a create answers without waiting.
+    if crate::initramfs::release() && req.sandbox_id.is_empty() {
+        let _step = progress::step("systemd");
+        systemd::wait_booted(SYSTEMD_READY_TIMEOUT).await;
+    }
     if req.agent_digest.is_empty() || req.agent_digest == self_digest() {
         let _step = progress::step("systemd");
         systemd::start_held();
@@ -354,7 +365,7 @@ pub async fn handshake(
 /// anything changes, then the process re-executes itself from that file, so
 /// no filesystem has to allow execution: PID 1 survives an `execve`, so the
 /// kernel sees the same init, and the host reconnects to the listener the new
-/// process binds. An agent that is a disk template's service also installs
+/// process binds. An agent installed in a disk as a service also installs
 /// the binary where its unit starts it, for the next boot. The caller has
 /// refused it while a command is running.
 pub async fn upgrade(
@@ -400,7 +411,7 @@ pub async fn upgrade(
         | SealFlag::F_SEAL_SEAL;
     nix::fcntl::fcntl(&binary, FcntlArg::F_ADD_SEALS(seals))
         .map_err(|err| Status::internal(format!("sealing the upgrade: {err}")))?;
-    let binary = if std::process::id() == 1 {
+    let binary = if std::process::id() == 1 || !std::path::Path::new(INSTALLED).exists() {
         binary
     } else {
         tokio::task::spawn_blocking(move || {
@@ -412,6 +423,8 @@ pub async fn upgrade(
         .await
         .map_err(|err| Status::internal(format!("installing the upgrade: {err}")))?
     };
+    // The disk's init starts now rather than wait on an agent that is going.
+    crate::initramfs::release();
     if let Err(err) = commands::save(COMMANDS_STATE) {
         tracing::warn!(%err, "command history will not survive the upgrade");
     }
@@ -442,7 +455,12 @@ pub async fn upgrade(
                 std::ffi::CString::new(pair).ok()
             })
             .collect();
-        let Err(err) = nix::unistd::fexecve(&binary, &[c"burrow-guest"], &env);
+        // Under its own name: `@burrow-guest` is spared by systemd at shutdown.
+        let name = std::env::args_os()
+            .next()
+            .and_then(|name| std::ffi::CString::new(name.into_encoded_bytes()).ok())
+            .unwrap_or_else(|| c"burrow-guest".to_owned());
+        let Err(err) = nix::unistd::fexecve(&binary, &[name], &env);
         tracing::error!(%err, "re-exec failed; the old agent keeps serving");
     });
     Ok(guestpb::UpgradeResponse {
@@ -530,6 +548,7 @@ async fn serve() -> anyhow::Result<()> {
 #[tokio::main]
 pub async fn main() {
     let is_init = std::process::id() == 1;
+    crate::initramfs::hold_back();
     let is_reexec = std::env::var_os(REEXEC_MARK).is_some();
 
     // The agent's stdout is the guest's serial console, which Firecracker

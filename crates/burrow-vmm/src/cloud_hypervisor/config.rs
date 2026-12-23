@@ -206,13 +206,26 @@ pub(crate) fn vm_config(
 ) -> Result<Value> {
     let (mut serial, mut console, console_arg) = console(arch)?;
     let payload = match (spec.guest.boot(), &spec.boot) {
-        (BootMethod::Kernel, Boot::Kernel { kernel, cmdline }) => json!({
-            "kernel": kernel,
-            "cmdline": match spec.cpu.boot_arg() {
-                Some(arg) => format!("{cmdline} {arg}{console_arg}"),
-                None => format!("{cmdline}{console_arg}"),
+        (
+            BootMethod::Kernel,
+            Boot::Kernel {
+                kernel,
+                initramfs,
+                cmdline,
             },
-        }),
+        ) => {
+            let mut payload = json!({
+                "kernel": kernel,
+                "cmdline": match spec.cpu.boot_arg() {
+                    Some(arg) => format!("{cmdline} {arg}{console_arg}"),
+                    None => format!("{cmdline}{console_arg}"),
+                },
+            });
+            if let Some(initramfs) = initramfs {
+                payload["initramfs"] = json!(initramfs);
+            }
+            payload
+        }
         (BootMethod::Kernel, Boot::Firmware { .. }) => {
             return Err(Error::Unsupported {
                 hypervisor: Hypervisor::CloudHypervisor,
@@ -455,6 +468,12 @@ pub(crate) fn retarget(snapshot: &mut Value, spec: &MachineSpec) -> Result<()> {
     for disk in snapshot["disks"].as_array_mut().into_iter().flatten() {
         limit_disk(disk, &spec.devices.disk_io);
     }
+    // The guest unpacked its initramfs when it booted. Cloud Hypervisor
+    // still opens the file a config names, and the file is the node's that
+    // booted it, which a snapshot does not carry.
+    if let Some(payload) = snapshot["payload"].as_object_mut() {
+        payload.remove("initramfs");
+    }
     Ok(())
 }
 
@@ -483,6 +502,7 @@ mod tests {
         spec.memory.mib = 1024;
         spec.boot = Boot::Kernel {
             kernel: "vmlinux".into(),
+            initramfs: None,
             cmdline: "console=ttyS0 root=/dev/vda ro".into(),
         };
         spec.devices.drives = vec![
@@ -709,6 +729,14 @@ mod tests {
         assert_eq!(vm["payload"], image["payload"]);
         assert_eq!(vm["console"], image["console"]);
         assert_eq!(vm["serial"], image["serial"]);
+        assert_eq!(vm["payload"].get("initramfs"), None);
+        disk.boot = Boot::Kernel {
+            kernel: "vmlinux".into(),
+            initramfs: Some("initramfs.cpio".into()),
+            cmdline: "console=ttyS0".into(),
+        };
+        let vm = vm_config(&disk, &config(), "aarch64").unwrap();
+        assert_eq!(vm["payload"]["initramfs"], "initramfs.cpio");
         disk.boot = Boot::Firmware { firmware: None };
         assert!(vm_config(&disk, &config(), "aarch64").is_err());
     }
@@ -814,6 +842,22 @@ mod tests {
         windows.cpu.vcpus = 1;
         assert!(vm_config(&windows, &config(), "aarch64").is_err());
         assert!(vm_config(&spec(), &config(), "riscv64").is_err());
+    }
+
+    /// A restore names no initramfs: the guest unpacked it as it booted.
+    #[test]
+    fn a_restore_needs_no_initramfs() {
+        let mut booted = spec();
+        booted.guest = Guest::LINUX_DISK;
+        booted.boot = Boot::Kernel {
+            kernel: "vmlinux".into(),
+            initramfs: Some("initramfs.cpio".into()),
+            cmdline: "console=ttyS0".into(),
+        };
+        let mut snapshot = vm_config(&booted, &config(), "aarch64").unwrap();
+        retarget(&mut snapshot, &booted).unwrap();
+        assert_eq!(snapshot["payload"].get("initramfs"), None);
+        assert_eq!(snapshot["payload"]["kernel"], "vmlinux");
     }
 
     /// A warm snapshot is restored by every sandbox of its template, each on

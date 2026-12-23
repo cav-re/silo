@@ -554,7 +554,7 @@ impl SandboxManager {
                     workdir: &workdir,
                     hypervisor,
                     guest_os,
-                    root_partuuid: &environment.root_partuuid,
+                    root: environment.root(),
                     lease: &lease,
                     tap: &tap_name,
                 },
@@ -927,6 +927,12 @@ impl SandboxManager {
                 return Err(guard.fail(err).await);
             }
             record_working_set(&mut spec, self.config.object_store.is_some());
+            if !is_warm
+                && let Err(err) = crate::boot::take_initramfs(&spec, &self.config.initramfs).await
+            {
+                let err = Status::internal(format!("linking the initramfs: {err}"));
+                return Err(guard.fail(err).await);
+            }
             phases.mark("spec");
             let deferred = match is_warm {
                 true => Default::default(),

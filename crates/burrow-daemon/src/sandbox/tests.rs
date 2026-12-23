@@ -1112,6 +1112,7 @@ pub(crate) async fn manager() -> SandboxManager {
             firecracker_version: "v1.16.1-burrow.1+0123abcd".into(),
             cloud_hypervisor_version: "v54.1.0-burrow.6+0123abcd".into(),
             guest_upgrades: Vec::new(),
+            initramfs: PathBuf::new(),
             event_delivery: Default::default(),
             disk: crate::diskcap::DiskPolicy {
                 reserve_mib: Some(0),

@@ -204,10 +204,15 @@ pub fn summary(vm: &Vm, decided: &Decided, sandbox: Option<(u32, u32)>) -> Strin
     line("disk", format!("{} on {}", vm.boot_disk, vm.boot_bus));
     line(
         "agent",
-        match (decided.is_agent_installed, decided.os) {
-            (true, _) => "already installed in the disk".into(),
-            (false, Os::Linux) => "installed by the build, which disables cloud-init".into(),
-            (false, Os::Windows) => "installed by the build as the burrow-guest service".into(),
+        match (decided.is_agent_installed, decided.os, decided.boot) {
+            (true, _, _) => "already installed in the disk".into(),
+            (false, Os::Linux, Boot::Kernel) => {
+                "delivered by the node at each boot, with cloud-init disabled".into()
+            }
+            (false, Os::Linux, Boot::Firmware) => {
+                "installed by the build, which disables cloud-init".into()
+            }
+            (false, Os::Windows, _) => "installed by the build as the burrow-guest service".into(),
         },
     );
     if decided.is_tpm {

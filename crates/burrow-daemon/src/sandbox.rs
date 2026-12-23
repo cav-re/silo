@@ -355,6 +355,9 @@ pub struct NodeConfig {
     /// The agents this node ships, one per guest OS. A guest found running
     /// another build on handshake is upgraded to its OS's in place.
     pub guest_upgrades: Vec<Arc<guestconn::GuestUpgrade>>,
+    /// The initramfs a Linux disk booted on a kernel boots through, which
+    /// delivers this node's agent (see [`crate::initramfs`]).
+    pub initramfs: PathBuf,
     /// What lifecycle calls do while the orchestrator cannot acknowledge
     /// events.
     pub event_delivery: crate::delivery::Policy,

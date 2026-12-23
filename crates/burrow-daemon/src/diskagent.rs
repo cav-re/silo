@@ -1,9 +1,11 @@
-//! Finds a Linux disk image's root filesystem, the largest ext4 partition on
-//! the GPT or MBR disk, and puts the node's agent into it as a systemd service for a
-//! disk import that asks for it. The filesystem is edited with debugfs at the
-//! partition's offset, so nothing is mounted. A Windows disk gets the
-//! node's Windows agent as a service from a confined installer
-//! ([`install_windows`]).
+//! Finds a Linux disk image's root filesystem on its GPT or MBR, by partition
+//! type and filesystem signature, for the kernel to boot it: ext4, XFS or
+//! Btrfs. A disk booted on the node's kernel is never written to; the node's
+//! initramfs delivers the agent at each boot. A disk booted by its own
+//! firmware gets the agent installed into an ext4 root as a systemd service,
+//! edited with debugfs at the partition's offset, so nothing is mounted. A
+//! Windows disk gets the node's Windows agent as a service from a confined
+//! installer ([`install_windows`]).
 
 use std::path::Path;
 
@@ -27,7 +29,6 @@ WantedBy=multi-user.target
 
 /// The protective MBR, the GPT header and the first 128 entries.
 const GPT_BYTES: usize = 512 * 34;
-const EXT4_MAGIC: u16 = 0xef53;
 
 /// A partition of a GPT or MBR disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,40 +38,153 @@ pub struct Partition {
     pub bytes: u64,
     /// Its unique partition GUID, as the kernel's `root=PARTUUID=` takes it.
     pub partuuid: String,
+    pub kind: Kind,
 }
 
-/// The root filesystem of the disk image at `image`: its largest ext4
-/// partition.
-pub async fn root_partition(image: &Path) -> Result<Partition, Status> {
+/// What a partition table says a partition is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A GPT partition type GUID, as the disk stores it.
+    Gpt([u8; 16]),
+    /// An MBR partition type.
+    Mbr(u8),
+}
+
+/// The GPT type GUIDs of a root partition, x86-64, AArch64, x86 and Arm,
+/// as the Discoverable Partitions Specification names them.
+const ROOT_TYPES: [&str; 4] = [
+    "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
+    "b921b045-1df0-41c3-af44-4c6f280d3fae",
+    "44479540-f297-41b2-9af7-d131d5f0458a",
+    "69dad710-2ce4-4e3c-b16c-21a1d49abed3",
+];
+/// Linux filesystem data, the GPT type of a partition no more specific.
+const LINUX_DATA: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+/// The EFI system partition, an extended boot loader partition, swap, BIOS
+/// boot and LVM: never the root filesystem.
+const NOT_ROOT: [&str; 5] = [
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+    "bc13c2ff-59e6-4262-a352-b275fd6f7172",
+    "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
+    "21686148-6449-6e6f-744e-656564454649",
+    "e6d6d379-f507-44c2-a23c-238f2a3df928",
+];
+
+impl Kind {
+    /// How strongly the table says this is the root: named the root, a
+    /// Linux filesystem, something else, or never.
+    fn rank(self) -> Option<u8> {
+        match self {
+            Kind::Gpt(bytes) => {
+                let kind = guid(bytes);
+                match kind.as_str() {
+                    kind if ROOT_TYPES.contains(&kind) => Some(2),
+                    LINUX_DATA => Some(1),
+                    kind if NOT_ROOT.contains(&kind) => None,
+                    _ => Some(0),
+                }
+            }
+            Kind::Mbr(0x83) => Some(1),
+            // EFI system, FAT, swap, LVM and Linux RAID.
+            Kind::Mbr(0xef | 0x01 | 0x04 | 0x06 | 0x0b | 0x0c | 0x0e | 0x82 | 0x8e | 0xfd) => None,
+            Kind::Mbr(_) => Some(0),
+        }
+    }
+}
+
+/// A filesystem the node's kernel mounts a root from, by its signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filesystem {
+    Ext4,
+    Xfs,
+    Btrfs,
+}
+
+impl Filesystem {
+    /// The kernel's name for it, as `rootfstype=` takes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Filesystem::Ext4 => "ext4",
+            Filesystem::Xfs => "xfs",
+            Filesystem::Btrfs => "btrfs",
+        }
+    }
+
+    /// The filesystem whose superblock is in `head`, the partition's first
+    /// [`HEAD_BYTES`]: ext2, ext3 and ext4 all mount as ext4.
+    fn of(head: &[u8]) -> Option<Self> {
+        if head.get(1024 + 0x38..1024 + 0x3a) == Some(&[0x53, 0xef]) {
+            Some(Filesystem::Ext4)
+        } else if head.get(..4) == Some(b"XFSB") {
+            Some(Filesystem::Xfs)
+        } else if head.get(0x10040..0x10048) == Some(b"_BHRfS_M") {
+            Some(Filesystem::Btrfs)
+        } else {
+            None
+        }
+    }
+}
+
+/// Enough of a partition to hold every signature [`Filesystem::of`] reads:
+/// Btrfs's superblock is at 64 KiB.
+const HEAD_BYTES: usize = 0x10048;
+
+/// The root filesystem of a disk image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub partition: Partition,
+    pub filesystem: Filesystem,
+}
+
+/// The root filesystem of the disk image at `image`: of the partitions
+/// holding a filesystem the kernel mounts, one typed as a root partition,
+/// else a Linux filesystem, else any other that is not a boot, swap or
+/// volume manager partition; the largest where several are alike.
+pub async fn root_partition(image: &Path) -> Result<Root, Status> {
     let refuse = |why: &str| {
         Status::failed_precondition(format!("finding the disk's root partition: {why}"))
     };
     let io = |err: std::io::Error| Status::internal(format!("reading the disk: {err}"));
     let disk = read_at(image, 0, GPT_BYTES).await.map_err(io)?;
-    let mut root: Option<Partition> = None;
+    let mut found = Vec::new();
     for partition in
         partitions(&disk).ok_or_else(|| refuse("the disk has no GPT or MBR partition table"))?
     {
-        let superblock = read_at(image, partition.offset + 1024, 1024)
+        let Some(rank) = partition.kind.rank() else {
+            continue;
+        };
+        let head = read_some_at(image, partition.offset, HEAD_BYTES)
             .await
             .map_err(io)?;
-        if u16::from_le_bytes([superblock[0x38], superblock[0x39]]) == EXT4_MAGIC
-            && root
-                .as_ref()
-                .is_none_or(|largest| partition.bytes > largest.bytes)
-        {
-            root = Some(partition);
+        if let Some(filesystem) = Filesystem::of(&head) {
+            found.push((rank, partition, filesystem));
         }
     }
-    root.ok_or_else(|| refuse("the disk has no ext4 partition"))
+    found
+        .into_iter()
+        .max_by_key(|(rank, partition, _)| (*rank, partition.bytes))
+        .map(|(_, partition, filesystem)| Root {
+            partition,
+            filesystem,
+        })
+        .ok_or_else(|| refuse("the disk has no ext4, XFS or Btrfs partition"))
 }
 
 /// Installs the agent at `agent` into the disk image at `image`, using
-/// `scratch` for the files debugfs copies in.
+/// `scratch` for the files debugfs copies in. Only an ext4 root takes it.
 pub async fn install(image: &Path, agent: &Path, scratch: &Path) -> Result<(), Status> {
     let refuse = |why: String| Status::failed_precondition(format!("installing the agent: {why}"));
     let io = |err: std::io::Error| Status::internal(format!("installing the agent: {err}"));
-    let offset = root_partition(image).await?.offset;
+    let root = root_partition(image).await?;
+    if root.filesystem != Filesystem::Ext4 {
+        return Err(refuse(format!(
+            "a disk booted by firmware has the agent installed into an ext4 root, and this \
+             disk's root is {}; install the agent in the image and set is_agent_installed, \
+             or boot it on the node's kernel",
+            root.filesystem.as_str()
+        )));
+    }
+    let offset = root.partition.offset;
     tokio::fs::create_dir_all(scratch).await.map_err(io)?;
     let (unit, empty) = (scratch.join("unit"), scratch.join("empty"));
     for (path, text) in [(&unit, UNIT), (&empty, "")] {
@@ -145,14 +259,17 @@ pub async fn install_windows(
 }
 
 /// debugfs commands making `dir` and each directory above it that is
-/// missing; one that exists fails and debugfs goes on.
+/// missing; one that exists fails and debugfs goes on. From the root:
+/// debugfs 1.47 makes an absolute path under its working directory.
 fn mkdirs(dir: &str) -> String {
-    dir.match_indices('/')
+    let made: String = dir
+        .match_indices('/')
         .skip(1)
         .map(|(at, _)| &dir[..at])
         .chain([dir])
         .map(|dir| format!("mkdir {dir}\n"))
-        .collect()
+        .collect();
+    format!("cd /\n{made}")
 }
 
 /// Each partition in the GPT at the start of `disk`.
@@ -175,6 +292,7 @@ fn partitions(disk: &[u8]) -> Option<Vec<Partition>> {
                     offset: lba(32) * 512,
                     bytes: (lba(40) + 1).saturating_sub(lba(32)) * 512,
                     partuuid: guid(entry[16..32].try_into().unwrap()),
+                    kind: Kind::Gpt(entry[..16].try_into().unwrap()),
                 }
             })
             .collect(),
@@ -198,6 +316,7 @@ fn mbr_partitions(disk: &[u8]) -> Option<Vec<Partition>> {
             offset: u64::from(le(entry, 8)) * 512,
             bytes: u64::from(le(entry, 12)) * 512,
             partuuid: format!("{signature:08x}-{:02x}", index + 1),
+            kind: Kind::Mbr(entry[4]),
         })
         .collect();
     (!partitions.is_empty()).then_some(partitions)
@@ -220,6 +339,16 @@ fn guid(bytes: [u8; 16]) -> String {
         hex(&bytes[8..10]),
         hex(&bytes[10..16])
     )
+}
+
+/// Up to `len` bytes at `offset`, fewer where the file ends first.
+async fn read_some_at(path: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut buf = Vec::with_capacity(len);
+    file.take(len as u64).read_to_end(&mut buf).await?;
+    Ok(buf)
 }
 
 async fn read_at(path: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
@@ -261,15 +390,42 @@ async fn debugfs(args: &[&str], commands: Option<String>) -> std::io::Result<()>
 mod tests {
     use super::*;
 
-    fn gpt(partitions: &[(u64, u64)]) -> Vec<u8> {
+    /// A partition GUID as GPT stores it, which [`gpt`] gives each partition
+    /// with its index as the first byte.
+    const GUID: [u8; 16] = [
+        0x09, 0xad, 0xa5, 0xf0, 0x2d, 0x8f, 0x9b, 0x4c, 0x9f, 0x5b, 0x0d, 0x7a, 0x5e, 0x6b, 0x1c,
+        0x2d,
+    ];
+
+    /// A GPT type GUID as the disk stores it.
+    fn type_guid(name: &str) -> [u8; 16] {
+        let hex: Vec<u8> = name
+            .replace('-', "")
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let mut bytes: [u8; 16] = hex.try_into().unwrap();
+        bytes[..4].reverse();
+        bytes[4..6].reverse();
+        bytes[6..8].reverse();
+        bytes
+    }
+
+    const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+    const XBOOTLDR: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
+    const ROOT_AARCH64: &str = "b921b045-1df0-41c3-af44-4c6f280d3fae";
+
+    /// A GPT of partitions of these types, first and last sectors.
+    fn gpt(partitions: &[(&str, u64, u64)]) -> Vec<u8> {
         let mut disk = vec![0u8; GPT_BYTES];
         disk[512..520].copy_from_slice(b"EFI PART");
         disk[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
         disk[512 + 80..512 + 84].copy_from_slice(&128u32.to_le_bytes());
         disk[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
-        for (index, (first, last)) in partitions.iter().enumerate() {
+        for (index, (kind, first, last)) in partitions.iter().enumerate() {
             let entry = 1024 + index * 128;
-            disk[entry] = 0xaf;
+            disk[entry..entry + 16].copy_from_slice(&type_guid(kind));
             disk[entry + 16..entry + 32].copy_from_slice(&GUID);
             disk[entry + 16] = index as u8;
             disk[entry + 32..entry + 40].copy_from_slice(&first.to_le_bytes());
@@ -280,15 +436,11 @@ mod tests {
 
     #[test]
     fn every_missing_directory_is_made() {
-        assert_eq!(mkdirs("/a/b/c"), "mkdir /a\nmkdir /a/b\nmkdir /a/b/c\n");
+        assert_eq!(
+            mkdirs("/a/b/c"),
+            "cd /\nmkdir /a\nmkdir /a/b\nmkdir /a/b/c\n"
+        );
     }
-
-    /// A partition GUID as GPT stores it, which [`gpt`] gives each partition
-    /// with its index as the first byte.
-    const GUID: [u8; 16] = [
-        0x09, 0xad, 0xa5, 0xf0, 0x2d, 0x8f, 0x9b, 0x4c, 0x9f, 0x5b, 0x0d, 0x7a, 0x5e, 0x6b, 0x1c,
-        0x2d,
-    ];
 
     #[test]
     fn partitions_are_read_from_the_gpt() {
@@ -296,9 +448,13 @@ mod tests {
             offset,
             bytes,
             partuuid: format!("f0a5ad{last}-8f2d-4c9b-9f5b-0d7a5e6b1c2d"),
+            kind: Kind::Gpt(type_guid(LINUX_DATA)),
         };
         assert_eq!(
-            partitions(&gpt(&[(2048, 4095), (4096, 4096 + 2047)])),
+            partitions(&gpt(&[
+                (LINUX_DATA, 2048, 4095),
+                (LINUX_DATA, 4096, 4096 + 2047)
+            ])),
             Some(vec![
                 partition(2048 * 512, 2048 * 512, "00"),
                 partition(4096 * 512, 2048 * 512, "01"),
@@ -326,6 +482,7 @@ mod tests {
             offset,
             bytes,
             partuuid: format!("1234abcd-{number}"),
+            kind: Kind::Mbr(0x83),
         };
         assert_eq!(
             partitions(&disk),
@@ -341,44 +498,213 @@ mod tests {
     #[test]
     fn a_guid_is_named_with_its_first_fields_little_endian() {
         assert_eq!(guid(GUID), "f0a5ad09-8f2d-4c9b-9f5b-0d7a5e6b1c2d");
+        assert_eq!(guid(type_guid(ROOT_AARCH64)), ROOT_AARCH64);
+    }
+
+    /// The head of a partition holding `filesystem`'s signature where it
+    /// keeps it.
+    fn head(filesystem: Option<Filesystem>) -> Vec<u8> {
+        let mut head = vec![0u8; HEAD_BYTES];
+        match filesystem {
+            Some(Filesystem::Ext4) => head[1024 + 0x38..1024 + 0x3a].copy_from_slice(&[0x53, 0xef]),
+            Some(Filesystem::Xfs) => head[..4].copy_from_slice(b"XFSB"),
+            Some(Filesystem::Btrfs) => head[0x10040..0x10048].copy_from_slice(b"_BHRfS_M"),
+            None => {}
+        }
+        head
+    }
+
+    #[test]
+    fn a_filesystem_is_known_by_its_signature() {
+        for filesystem in [
+            Some(Filesystem::Ext4),
+            Some(Filesystem::Xfs),
+            Some(Filesystem::Btrfs),
+            None,
+        ] {
+            assert_eq!(Filesystem::of(&head(filesystem)), filesystem);
+        }
+        assert_eq!(Filesystem::of(&[]), None);
+    }
+
+    /// Writes a disk of `partitions`, each of a type and with its first
+    /// bytes as given, its first sector and its length in sectors.
+    fn disk(path: &Path, partitions: &[(&str, &[u8], u64, u64)]) {
+        let table: Vec<_> = partitions
+            .iter()
+            .map(|(kind, _, first, sectors)| (*kind, *first, first + sectors - 1))
+            .collect();
+        let mut image = gpt(&table);
+        let end = partitions
+            .iter()
+            .map(|(_, _, first, sectors)| (first + sectors) * 512)
+            .max()
+            .unwrap_or(0);
+        image.resize(end as usize + GPT_BYTES, 0);
+        for (_, head, first, _) in partitions {
+            let at = *first as usize * 512;
+            image[at..at + head.len()].copy_from_slice(head);
+        }
+        std::fs::write(path, image).unwrap();
+    }
+
+    /// A root partition type wins over a larger Linux filesystem, which wins
+    /// over any other type; an EFI system or boot loader partition is never
+    /// the root, and a partition with no filesystem the kernel mounts is
+    /// passed over.
+    #[tokio::test]
+    async fn the_root_is_chosen_by_type_then_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.raw");
+        let (ext4, xfs, btrfs, none) = (
+            head(Some(Filesystem::Ext4)),
+            head(Some(Filesystem::Xfs)),
+            head(Some(Filesystem::Btrfs)),
+            head(None),
+        );
+        let other = "0657fd6d-a4ab-43c4-84e5-0933c84b4f00";
+
+        disk(
+            &path,
+            &[
+                (ESP, &ext4, 2048, 400),
+                (XBOOTLDR, &ext4, 4096, 2000),
+                (LINUX_DATA, &xfs, 8192, 4000),
+                (ROOT_AARCH64, &btrfs, 16384, 300),
+            ],
+        );
+        let chosen = root_partition(&path).await.unwrap();
+        assert_eq!(chosen.filesystem, Filesystem::Btrfs);
+        assert_eq!(chosen.partition.offset, 16384 * 512);
+        assert_eq!(
+            chosen.partition.partuuid,
+            "f0a5ad03-8f2d-4c9b-9f5b-0d7a5e6b1c2d"
+        );
+
+        disk(
+            &path,
+            &[
+                (other, &ext4, 2048, 4000),
+                (LINUX_DATA, &xfs, 8192, 400),
+                (LINUX_DATA, &none, 16384, 9000),
+            ],
+        );
+        let chosen = root_partition(&path).await.unwrap();
+        assert_eq!(
+            (chosen.filesystem, chosen.partition.offset),
+            (Filesystem::Xfs, 8192 * 512)
+        );
+
+        disk(
+            &path,
+            &[(other, &ext4, 2048, 400), (other, &xfs, 4096, 800)],
+        );
+        let chosen = root_partition(&path).await.unwrap();
+        assert_eq!(chosen.filesystem, Filesystem::Xfs);
+
+        disk(
+            &path,
+            &[(ESP, &ext4, 2048, 400), (LINUX_DATA, &none, 4096, 800)],
+        );
+        let err = root_partition(&path).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// Makes a filesystem with the node's own mkfs, or `None` where it has
+    /// none.
+    fn mkfs(dir: &Path, tool: &str, args: &[&str], mib: u64) -> Option<std::path::PathBuf> {
+        let path = dir.join(tool);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(mib << 20)
+            .unwrap();
+        let made = std::process::Command::new(tool)
+            .args(args)
+            .arg(&path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        made.is_ok_and(|status| status.success()).then_some(path)
+    }
+
+    /// Against filesystems the node's own tools make, where it has them: the
+    /// root is found whatever it is, beside an EFI system partition and an
+    /// ext4 Linux partition, and only an ext4 root takes the agent.
+    #[tokio::test]
+    async fn the_root_is_found_on_filesystems_mkfs_makes() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(boot) = mkfs(dir.path(), "mkfs.ext4", &["-q", "-F"], 16) else {
+            return;
+        };
+        let esp = mkfs(dir.path(), "mkfs.vfat", &[], 16);
+        // Only the start of each filesystem is copied in: the root is known
+        // by its type and its superblock.
+        let start = |path: &Path| {
+            let mut bytes = std::fs::read(path).unwrap();
+            bytes.truncate(1 << 20);
+            bytes
+        };
+        let esp = esp.as_deref().map(start).unwrap_or_default();
+        let boot = start(&boot);
+        for (tool, args, mib, filesystem) in [
+            ("mkfs.xfs", &["-q", "-f"][..], 320, Filesystem::Xfs),
+            ("mkfs.btrfs", &["-q", "-f"][..], 128, Filesystem::Btrfs),
+        ] {
+            let Some(root) = mkfs(dir.path(), tool, args, mib) else {
+                eprintln!("no {tool} here");
+                continue;
+            };
+            let root = start(&root);
+            let path = dir.path().join("disk.raw");
+            disk(
+                &path,
+                &[
+                    (ESP, &esp, 2048, 16 << 11),
+                    (LINUX_DATA, &boot, 2048 + (16 << 11), 16 << 11),
+                    (ROOT_AARCH64, &root, 2048 + (32 << 11), mib << 11),
+                ],
+            );
+            let found = root_partition(&path).await.unwrap();
+            assert_eq!(found.filesystem, filesystem, "{tool}");
+            assert_eq!(found.partition.offset, (2048 + (32 << 11)) * 512, "{tool}");
+            let agent = dir.path().join("agent");
+            std::fs::write(&agent, b"#!/bin/sh\n").unwrap();
+            let err = install(&path, &agent, &dir.path().join("scratch"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{tool}");
+        }
     }
 
     /// Against a real ext4 partition where the node's tools are installed.
     #[tokio::test]
-    async fn the_agent_and_its_unit_go_into_the_largest_ext4_partition() {
-        let dir = std::env::temp_dir().join(format!("burrow-diskagent-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (small, root) = (dir.join("small.ext4"), dir.join("root.ext4"));
-        for (path, mib) in [(&small, "4M"), (&root, "8M")] {
-            let made = std::process::Command::new("mkfs.ext4")
-                .args(["-q", "-F"])
-                .arg(path)
-                .arg(mib)
-                .status();
-            if !made.is_ok_and(|status| status.success()) {
-                return;
-            }
-        }
-        let mut image = gpt(&[(2048, 2048 + 8191), (2048 + 8192, 2048 + 8192 + 16383)]);
-        image.resize(2048 * 512, 0);
-        image.extend(std::fs::read(&small).unwrap());
+    async fn the_agent_and_its_unit_go_into_an_ext4_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(root) = mkfs(dir.path(), "mkfs.ext4", &["-q", "-F"], 8) else {
+            return;
+        };
+        let path = dir.path().join("disk.raw");
+        let mut image = gpt(&[
+            (ESP, 2048, 2048 + 8191),
+            (LINUX_DATA, 2048 + 8192, 2048 + 8192 + 16383),
+        ]);
+        image.resize((2048 + 8192) * 512, 0);
         image.extend(std::fs::read(&root).unwrap());
         image.resize(image.len() + 34 * 512, 0);
-        let disk = dir.join("disk.raw");
-        std::fs::write(&disk, &image).unwrap();
-        let agent = dir.join("agent");
+        std::fs::write(&path, &image).unwrap();
+        let agent = dir.path().join("agent");
         std::fs::write(&agent, b"#!/bin/sh\n").unwrap();
-        let root = root_partition(&disk).await.unwrap();
-        assert_eq!(root.offset, (2048 + 8192) * 512);
-        assert_eq!(root.partuuid, "f0a5ad01-8f2d-4c9b-9f5b-0d7a5e6b1c2d");
-        install(&disk, &agent, &dir.join("scratch")).await.unwrap();
+        let found = root_partition(&path).await.unwrap();
+        assert_eq!(found.filesystem, Filesystem::Ext4);
+        assert_eq!(found.partition.offset, (2048 + 8192) * 512);
+        install(&path, &agent, &dir.path().join("scratch"))
+            .await
+            .unwrap();
         let listing = std::process::Command::new("debugfs")
             .args(["-R", "ls -l /usr/local/bin"])
-            .arg(format!("{}?offset={}", disk.display(), (2048 + 8192) * 512))
+            .arg(format!("{}?offset={}", path.display(), (2048 + 8192) * 512))
             .output()
             .unwrap();
         assert!(String::from_utf8_lossy(&listing.stdout).contains("burrow-guest"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

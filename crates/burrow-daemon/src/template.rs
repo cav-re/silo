@@ -611,11 +611,13 @@ impl Built {
 /// A Windows disk is a GPT disk booted by firmware, such as one installed as
 /// [`crate::winbuild`] installs it or a migrated VM's, whose agent runs as a
 /// service, installed by the build as a Windows build installs it unless the
-/// disk already runs it. A Linux disk is a GPT image, such as a
-/// distribution's cloud image, whose agent runs as a systemd service,
-/// installed by the build unless the disk already runs it. It boots the node's kernel on its
-/// root partition, the largest ext4 partition, whose PARTUUID the build
-/// records, or by firmware its own bootloader and kernel. The node takes the
+/// disk already runs it. A Linux disk is a GPT or MBR image, such as a
+/// distribution's cloud image, whose agent runs as a systemd service. It
+/// boots the node's kernel on its ext4, XFS or Btrfs root partition, whose
+/// PARTUUID and filesystem the build records, with the agent delivered by
+/// the node's initramfs at each boot unless the disk runs one already; or
+/// by firmware its own bootloader and kernel, with the agent installed into
+/// an ext4 root by the build unless the disk runs one. The node takes the
 /// disk from its `imports` directory, never from an arbitrary path, or
 /// downloads it over HTTPS, keeping a download by its checksum. A qcow2 disk
 /// is converted to a raw image; a raw one is cloned (a reflink where the
@@ -644,11 +646,25 @@ pub mod from_disk {
         }
     }
 
-    /// The guest `disk` makes, and the agent is installed in it by the build.
-    fn installs_agent(guest_os: burrow_vmm::Guest, disk: &api::DiskSource) -> bool {
-        match guest_os.os() {
-            burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::Windows => !disk.is_agent_installed,
-            burrow_vmm::GuestOs::MacOs => false,
+    /// How the agent reaches a `guest_os` guest of `disk`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Agent {
+        /// The disk runs it already.
+        Present,
+        /// The node's initramfs delivers it at each boot: a Linux disk booted
+        /// on the node's kernel.
+        Delivered,
+        /// The build installs it into the disk: a Windows disk, or a Linux
+        /// disk booted by its own firmware, whose root has to be ext4.
+        Installed,
+    }
+
+    fn agent(guest_os: burrow_vmm::Guest, disk: &api::DiskSource) -> Agent {
+        match (guest_os.os(), guest_os.boot()) {
+            (burrow_vmm::GuestOs::MacOs, _) => Agent::Present,
+            _ if disk.is_agent_installed => Agent::Present,
+            (burrow_vmm::GuestOs::Linux, burrow_vmm::BootMethod::Kernel) => Agent::Delivered,
+            (burrow_vmm::GuestOs::Linux | burrow_vmm::GuestOs::Windows, _) => Agent::Installed,
         }
     }
 
@@ -742,7 +758,10 @@ pub mod from_disk {
                  the kernel boot method",
             ));
         }
-        environment(guest_os, cmd, request, hypervisor)
+        Ok(crate::oci::ImageEnvironment {
+            is_agent_delivered: agent(guest_os, disk) == Agent::Delivered,
+            ..environment(guest_os, cmd, request, hypervisor)?
+        })
     }
 
     /// The image config a disk of `guest_os` records, booting `cmd`, with the
@@ -816,9 +835,9 @@ pub mod from_disk {
             )?),
             burrow_vmm::BootMethod::Firmware | burrow_vmm::BootMethod::Vz => None,
         };
-        let agent = match installs_agent(guest_os, source(request)?) {
-            false => None,
-            true => Some(match guest_os.os() {
+        let agent = match self::agent(guest_os, source(request)?) {
+            Agent::Present | Agent::Delivered => None,
+            Agent::Installed => Some(match guest_os.os() {
                 burrow_vmm::GuestOs::Windows => manager
                     .windows_agent()
                     .map(|(path, _)| path)
@@ -1309,16 +1328,20 @@ pub mod from_disk {
                 Some(kernel) => {
                     let root = crate::diskagent::root_partition(&image).await?;
                     let _ = tx.try_send(event(api::build_log::Event::Step(format!(
-                        "booting kernel {} on partition {}",
-                        kernel.name, root.partuuid
+                        "booting kernel {} on {} partition {}",
+                        kernel.name,
+                        root.filesystem.as_str(),
+                        root.partition.partuuid
                     ))));
                     crate::oci::ImageEnvironment {
                         kernel: kernel.name.clone(),
                         kernel_digest: super::link_kernel(&staging, kernel).await?,
-                        root_partuuid: root.partuuid,
+                        root_partuuid: root.partition.partuuid,
+                        root_fstype: root.filesystem.as_str().to_string(),
                         ..environment.clone()
                     }
                 }
+
                 None => environment.clone(),
             };
             let manifest = super::manifest_for(&staging, &environment, String::new()).await?;
@@ -1446,22 +1469,45 @@ pub mod from_disk {
             }
         }
 
-        /// The agent goes into a Linux or Windows disk unless the disk runs
-        /// it already.
+        /// A Linux disk booted on the node's kernel has the agent delivered
+        /// at each boot and recorded so, one booted by firmware has it
+        /// installed, as a Windows disk has, and one that runs it already
+        /// gets neither.
         #[test]
-        fn the_agent_is_installed_in_a_disk_unless_it_runs_one() {
-            for (guest, os) in [
-                (burrow_vmm::Guest::LINUX_DISK, "linux"),
-                (burrow_vmm::Guest::WINDOWS, "windows"),
+        fn the_agent_reaches_a_disk_unless_it_runs_one() {
+            let linux = disk("noble.raw", "linux");
+            assert_eq!(
+                agent(burrow_vmm::Guest::LINUX_DISK, &linux),
+                Agent::Delivered
+            );
+            assert_eq!(
+                agent(burrow_vmm::Guest::LINUX_DISK_FIRMWARE, &linux),
+                Agent::Installed
+            );
+            let windows = disk("win.raw", "windows");
+            assert_eq!(agent(burrow_vmm::Guest::WINDOWS, &windows), Agent::Installed);
+            let has_agent = |disk: &api::DiskSource| api::DiskSource {
+                is_agent_installed: true,
+                ..disk.clone()
+            };
+            for (guest, disk) in [
+                (burrow_vmm::Guest::LINUX_DISK, &linux),
+                (burrow_vmm::Guest::LINUX_DISK_FIRMWARE, &linux),
+                (burrow_vmm::Guest::WINDOWS, &windows),
             ] {
-                let without = disk("disk.raw", os);
-                assert!(installs_agent(guest, &without), "{os}");
-                let has_agent = api::DiskSource {
-                    is_agent_installed: true,
-                    ..without
-                };
-                assert!(!installs_agent(guest, &has_agent), "{os}");
+                assert_eq!(agent(guest, &has_agent(disk)), Agent::Present);
             }
+            assert!(plan(&with(linux.clone()), "").unwrap().is_agent_delivered);
+            assert!(!plan(&with(has_agent(&linux)), "").unwrap().is_agent_delivered);
+            let firmware = with(api::DiskSource {
+                boot: "firmware".into(),
+                ..disk("noble.raw", "linux")
+            });
+            assert!(
+                !plan(&firmware, "cloud-hypervisor")
+                    .unwrap()
+                    .is_agent_delivered
+            );
         }
 
         /// A file is named, never a path; a URL is https; a checksum is hex.

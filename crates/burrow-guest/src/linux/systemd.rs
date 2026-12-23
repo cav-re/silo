@@ -207,6 +207,26 @@ pub async fn wait_ready(timeout: std::time::Duration) {
     }
 }
 
+/// Waits, up to `timeout`, for a disk's systemd, the guest's init, to finish
+/// booting, degraded or not. One that never does is logged and left to boot.
+pub async fn wait_booted(timeout: std::time::Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    // Its control socket is there once it takes requests.
+    while !std::path::Path::new("/run/systemd/private").exists() {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(?timeout, "systemd never started; continuing");
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut command = Command::new("systemctl");
+    command.args(["is-system-running", "--wait"]);
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if let Err(err) = super::identity::run(&mut command, None, left).await {
+        tracing::warn!(%err, "systemd has not finished booting; continuing");
+    }
+}
+
 /// Holds systemd back on a fresh boot until [`start_held`].
 ///
 /// The agent on a template's disk is the build it was imported with, which

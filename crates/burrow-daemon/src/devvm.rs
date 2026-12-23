@@ -113,6 +113,7 @@ impl VmBootArgs {
     fn boot(&self, cmdline: String) -> burrow_vmm::Boot {
         burrow_vmm::Boot::Kernel {
             kernel: self.kernel.clone(),
+            initramfs: None,
             cmdline,
         }
     }

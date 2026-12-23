@@ -942,19 +942,25 @@ message DiskSource {
   // The OS on the disk: "linux" or "windows". Required.
   string guest_os = 4;
   // How the template boots, the same under every hypervisor: "kernel" boots
-  // the node's kernel named by `kernel` on the disk's root partition, the
-  // largest ext4 partition, with the image's own init; "firmware" boots
-  // UEFI firmware, which starts the disk's own bootloader and kernel and
-  // needs Cloud Hypervisor. Empty is "kernel" for Linux and "firmware" for
-  // Windows, which boots only from firmware.
+  // the node's kernel named by `kernel` on the disk's root partition, an
+  // ext4, XFS or Btrfs partition typed as the root or as Linux data, with the
+  // image's own init; "firmware" boots UEFI firmware, which starts the
+  // disk's own bootloader and kernel and needs Cloud Hypervisor. Empty is
+  // "kernel" for Linux and "firmware" for Windows, which boots only from
+  // firmware.
   string boot = 5;
   // The disk already runs the agent as a service, so the node changes
-  // nothing on it. Otherwise the node installs its agent: into a Linux
-  // disk's root filesystem with the agent's systemd unit, disabling the
-  // image's cloud-init and giving each sandbox SSH host keys of its own; or
-  // into a Windows disk as the `burrow-guest` service, as a `windows` source
-  // installs it, replacing the agent the disk runs. A Windows disk has to be
-  // shut down cleanly, not hibernated, and hold the virtio-vsock driver.
+  // nothing on it and starts no agent of its own. Otherwise the node gives
+  // it its agent. A Linux disk gets it with its cloud-init disabled, and
+  // each sandbox SSH host keys of its own: on the kernel boot method the
+  // node's initramfs starts the agent at each boot, before the disk's own
+  // init and beside it, and the disk is never written to, whatever its
+  // filesystem; on firmware the node installs the agent into the disk's
+  // root filesystem as a systemd service, and the root has to be ext4. A
+  // Windows disk gets it installed as the `burrow-guest` service, as a
+  // `windows` source installs it, replacing the agent the disk runs; it has
+  // to be shut down cleanly, not hibernated, and hold the virtio-vsock
+  // driver.
   bool is_agent_installed = 6;
   // An OCI image holding the disk as the one file under `/disk`, as a
   // KubeVirt containerDisk does, `[registry/]repository[:tag|@digest]`.

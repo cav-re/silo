@@ -86,10 +86,15 @@ pub enum IoEngine {
     Async,
 }
 
-/// The kernel and command line a spec boots: Firecracker boots nothing else.
-fn kernel(spec: &MachineSpec) -> Result<(&str, &str)> {
+/// The kernel, initramfs and command line a spec boots: Firecracker boots
+/// nothing else.
+fn kernel(spec: &MachineSpec) -> Result<(&str, Option<&str>, &str)> {
     match &spec.boot {
-        crate::Boot::Kernel { kernel, cmdline } => Ok((kernel, cmdline)),
+        crate::Boot::Kernel {
+            kernel,
+            initramfs,
+            cmdline,
+        } => Ok((kernel, initramfs.as_deref(), cmdline)),
         _ => Err(Error::Unsupported {
             hypervisor: crate::Hypervisor::Firecracker,
             what: "boot anything but a kernel",
@@ -313,7 +318,7 @@ impl MicroVm {
                 .await?;
         }
 
-        let (kernel, cmdline) = kernel(&self.spec)?;
+        let (kernel, initramfs, cmdline) = kernel(&self.spec)?;
         let boot_args = match self.spec.cpu.boot_arg() {
             Some(arg) => format!("{cmdline} {arg}"),
             None => cmdline.to_string(),
@@ -322,7 +327,7 @@ impl MicroVm {
             .set_boot_source(&BootSource {
                 kernel_image_path: kernel.into(),
                 boot_args,
-                initrd_path: None,
+                initrd_path: initramfs.map(str::to_string),
             })
             .await?;
 

@@ -178,6 +178,8 @@ impl KitTemplate {
             kind: String::new(),
             boot: String::new(),
             root_partuuid: String::new(),
+            root_fstype: String::new(),
+            is_agent_delivered: false,
             kernel: String::new(),
             kernel_digest: String::new(),
             tpm: false,

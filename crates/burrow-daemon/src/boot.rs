@@ -12,6 +12,10 @@ use burrow_vmm::{BootMethod, Guest};
 
 pub const KERNEL: &str = "vmlinux";
 pub const FIRMWARE: &str = "firmware.fd";
+/// The node's initramfs, which mounts the root of a disk booted on a
+/// kernel and delivers the node's agent into it. Linked in from the node for each boot rather than carried with
+/// the guest: every boot gets the agent of the node it boots on.
+pub const INITRAMFS: &str = "initramfs.cpio";
 
 /// The boot file of a `guest_os` guest. A macOS guest boots from files of
 /// its own beside its disk and reads neither.
@@ -25,9 +29,24 @@ pub fn file(guest_os: Guest) -> &'static str {
 /// What a working directory shares with its template or source by hard link,
 /// which a jail must not take ownership of.
 pub fn shared() -> HashSet<String> {
-    [KERNEL, FIRMWARE, crate::rootdisk::IMAGE]
+    [KERNEL, FIRMWARE, INITRAMFS, crate::rootdisk::IMAGE]
         .map(String::from)
         .into()
+}
+
+/// Links the node's initramfs, `node`, into the working directory of the VM
+/// `spec` boots, where its boot names one.
+pub async fn take_initramfs(spec: &burrow_vmm::MachineSpec, node: &Path) -> std::io::Result<()> {
+    let burrow_vmm::Boot::Kernel {
+        initramfs: Some(name),
+        ..
+    } = &spec.boot
+    else {
+        return Ok(());
+    };
+    let dest = spec.workdir.join(name);
+    let _ = tokio::fs::remove_file(&dest).await;
+    crate::rootdisk::link_or_clone(node, &dest).await.map(drop)
 }
 
 /// The `Boot` of a firmware guest whose firmware is in its working directory.

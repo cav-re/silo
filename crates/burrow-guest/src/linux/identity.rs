@@ -159,11 +159,12 @@ pub fn write_machine_id() -> std::io::Result<()> {
 }
 
 /// The systemd running now, as [`refresh_systemd`] reaches it: the one the
-/// agent started, or the guest's init when the agent is its service. `None`
-/// when there is none yet, as on a cold boot that starts it later.
+/// agent started, or the guest's init when the agent is its service or runs
+/// beside it. `None` when there is none yet, as on a cold boot that starts it
+/// later.
 fn running_systemd() -> std::io::Result<Option<Option<Namespaces>>> {
     let namespaces = Namespaces::current()?;
-    if namespaces.is_none() && std::process::id() == 1 {
+    if namespaces.is_none() && (std::process::id() == 1 || crate::initramfs::is_init_pending()) {
         return Ok(None);
     }
     Ok(Some(namespaces))

@@ -75,6 +75,7 @@ impl Resizer {
         };
         spec.boot = burrow_vmm::Boot::Kernel {
             kernel,
+            initramfs: None,
             cmdline: format!(
                 "{} root=/dev/vda ro init=/usr/bin/burrow-guest burrow.mode=resize-disk",
                 burrow_vmm::DEFAULT_BOOT_ARGS

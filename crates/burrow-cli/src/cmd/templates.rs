@@ -364,18 +364,18 @@ pub struct DiskFlags {
     #[arg(long = "os", value_enum, requires = "from")]
     os: Option<DiskOs>,
     /// How a disk template boots. `kernel`, the default for Linux, boots the
-    /// node's kernel on the disk's root partition, the largest ext4
-    /// partition, with the image's own init. `firmware` boots UEFI firmware,
-    /// which starts the disk's own bootloader and kernel, and needs Cloud
-    /// Hypervisor; it is the only boot method for Windows.
+    /// node's kernel on the disk's ext4, XFS or Btrfs root partition, with
+    /// the image's own init. `firmware` boots UEFI firmware, which starts the
+    /// disk's own bootloader and kernel, and needs Cloud Hypervisor; it is
+    /// the only boot method for Windows.
     #[arg(long, value_enum, requires = "from")]
     boot: Option<DiskBoot>,
-    /// The disk already has the Cav Silo guest agent installed and running
-    /// as a service, so the build does not modify it. Every sandbox needs
-    /// the agent. Without this flag the build installs it: into a Linux
-    /// disk's root filesystem, disabling the image's cloud-init, or into a
-    /// Windows disk as the burrow-guest service, replacing the agent a disk
-    /// already runs.
+    /// The disk source or migrated VM already runs the agent as a service,
+    /// so the build does not give it the node's. Without it a Linux disk
+    /// gets the node's agent and its cloud-init is disabled: delivered at
+    /// each boot on the `kernel` boot method, leaving the disk as it is, or
+    /// installed into an ext4 root on `firmware`; a Windows disk gets it
+    /// installed as the burrow-guest service, replacing the agent it runs.
     #[arg(long = "agent-installed", requires = "from")]
     agent_installed: bool,
     /// Give each sandbox of a disk or Windows template a TPM 2.0 of its own,

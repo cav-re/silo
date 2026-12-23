@@ -100,6 +100,7 @@ impl Default for Boot {
     fn default() -> Self {
         Self::Kernel {
             kernel: "vmlinux".into(),
+            initramfs: None,
             cmdline: DEFAULT_BOOT_ARGS.into(),
         }
     }
@@ -109,8 +110,13 @@ impl Default for Boot {
 #[derive(Debug, Clone)]
 pub enum Boot {
     /// A Linux kernel, relative to the VM's working directory, with its
-    /// command line.
-    Kernel { kernel: String, cmdline: String },
+    /// command line and the initramfs it unpacks first, if any, relative to
+    /// the same directory.
+    Kernel {
+        kernel: String,
+        initramfs: Option<String>,
+        cmdline: String,
+    },
     /// UEFI firmware, which boots the first drive. `None` is the one the
     /// backend ships; a Windows guest under Cloud Hypervisor gets that even
     /// when its spec names a kernel, as it always has.

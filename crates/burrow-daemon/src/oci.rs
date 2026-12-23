@@ -261,6 +261,14 @@ pub struct ImageEnvironment {
     /// The PARTUUID of the root partition a disk booted on a kernel mounts.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub root_partuuid: String,
+    /// The filesystem on that partition, as the kernel's `rootfstype=` names
+    /// it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub root_fstype: String,
+    /// The node delivers its agent into the disk at each boot, through its
+    /// initramfs, rather than the disk running one of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_agent_delivered: bool,
     /// The kernel the template was built with: the node's name for it, and
     /// the digest of the `vmlinux` beside the image. Empty for a guest booted
     /// from firmware or installed whole.
@@ -436,6 +444,15 @@ impl ImageEnvironment {
     /// The systemd this template's sandboxes boot, if they boot one.
     pub fn booted_systemd(&self) -> Option<&SystemdBoot> {
         self.systemd.then_some(&self.systemd_boot)
+    }
+
+    /// The root partition a disk booted on a kernel boots.
+    pub(crate) fn root(&self) -> crate::spec::Root<'_> {
+        crate::spec::Root {
+            partuuid: &self.root_partuuid,
+            fstype: &self.root_fstype,
+            is_agent_delivered: self.is_agent_delivered,
+        }
     }
 
     /// The hypervisor and guest this template's sandboxes run as.
@@ -1075,6 +1092,8 @@ pub async fn pull(
             kind: String::new(),
             boot: String::new(),
             root_partuuid: String::new(),
+            root_fstype: String::new(),
+            is_agent_delivered: false,
             kernel: String::new(),
             kernel_digest: String::new(),
             tpm: false,

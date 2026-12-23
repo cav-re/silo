@@ -28,6 +28,10 @@ mod clock;
 mod commands;
 #[cfg(any(windows, target_os = "macos", test))]
 mod errno;
+#[cfg(any(target_os = "linux", test))]
+// Elsewhere only its tests are built, which leave the boot half unused.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod initramfs;
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 mod paths;
 #[cfg(any(target_os = "linux", test))]
@@ -61,6 +65,11 @@ use windows as os;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn main() {
+    // Before the runtime starts: as the initramfs's init it forks.
+    #[cfg(target_os = "linux")]
+    if initramfs::is_stage() {
+        initramfs::switch_root();
+    }
     os::main();
 }
 

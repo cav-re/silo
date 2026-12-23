@@ -29,6 +29,7 @@ mod guestconn;
 mod h264;
 mod health;
 mod hostkeys;
+mod initramfs;
 mod input;
 mod ipsw;
 mod journal;

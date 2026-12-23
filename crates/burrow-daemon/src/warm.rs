@@ -1136,7 +1136,7 @@ pub async fn build_warm_snapshot(
             workdir: &run_dir,
             hypervisor,
             guest_os,
-            root_partuuid: &environment.root_partuuid,
+            root: environment.root(),
             lease: &lease,
             tap: &tap,
         },
@@ -1147,7 +1147,11 @@ pub async fn build_warm_snapshot(
     );
     spec.cpu.template = cpu_template;
 
-    let outcome = match cold_boots.admit(&vm_id).await {
+    let admitted = match crate::boot::take_initramfs(&spec, &config.initramfs).await {
+        Ok(()) => cold_boots.admit(&vm_id).await,
+        Err(err) => Err(Status::internal(format!("linking the initramfs: {err}"))),
+    };
+    let outcome = match admitted {
         Ok(cold_boot) => {
             snapshot_when_ready(
                 spec,
@@ -1523,7 +1527,7 @@ async fn profile_restore(
             workdir: dir,
             hypervisor,
             guest_os,
-            root_partuuid: &environment.root_partuuid,
+            root: environment.root(),
             lease: &lease,
             tap: &tap,
         },

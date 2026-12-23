@@ -2565,6 +2565,9 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             digest,
         }));
     }
+    let initramfs = crate::initramfs::write(&args.data_dir, &args.guest_binary)
+        .await
+        .map_err(|err| anyhow::anyhow!("writing the agent's initramfs: {err}"))?;
     crate::warm::set_agents(
         guest_upgrades
             .iter()
@@ -2809,6 +2812,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             firecracker_version,
             cloud_hypervisor_version,
             guest_upgrades,
+            initramfs,
             event_delivery: args.event_delivery,
             disk: crate::diskcap::DiskPolicy {
                 overcommit: args.disk_overcommit,

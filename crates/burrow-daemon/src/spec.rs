@@ -16,11 +16,25 @@ pub(crate) struct Guest<'a> {
     pub workdir: &'a Path,
     pub hypervisor: Hypervisor,
     pub guest_os: burrow_vmm::Guest,
-    /// The root partition of a disk booted on a kernel, by PARTUUID; empty
-    /// for any other guest.
-    pub root_partuuid: &'a str,
+    /// The root partition of a disk booted on a kernel; empty for any other
+    /// guest.
+    pub root: Root<'a>,
     pub lease: &'a Lease,
     pub tap: &'a str,
+}
+
+/// The root partition of a disk booted on a kernel, as its template records
+/// it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Root<'a> {
+    /// Its PARTUUID.
+    pub partuuid: &'a str,
+    /// Its filesystem, as `rootfstype=` names it, which the node's initramfs
+    /// mounts it as. Empty for a template recorded without one, which the
+    /// kernel mounts itself.
+    pub fstype: &'a str,
+    /// The node's initramfs delivers the agent into it.
+    pub is_agent_delivered: bool,
 }
 
 /// What a sandbox's VM is described with.
@@ -98,7 +112,7 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
     spec.is_nested_virt_enabled = resources.is_nested_virt_enabled;
     boot(
         &mut spec,
-        guest.root_partuuid,
+        guest.root,
         format!(
             "{} burrow.dns={} {}",
             lease.boot_args(),
@@ -141,7 +155,7 @@ pub(crate) fn warm(
     let mut spec = shaped(config, guest, shape, display);
     boot(
         &mut spec,
-        guest.root_partuuid,
+        guest.root,
         format!(
             "{} {}",
             guest.lease.boot_args(),
@@ -282,28 +296,35 @@ fn confine(
 
 /// Boots the guest as its boot method says: its firmware, or the template's
 /// kernel. On a kernel an image's root disk boots into the agent, told its
-/// network and mode by `agent_args`, and a disk's root partition,
-/// `root_partuuid`, into the image's own init; `console_args`, the node's
-/// own, go to either.
-fn boot(spec: &mut MachineSpec, root_partuuid: &str, agent_args: String, console_args: String) {
+/// network and mode by `agent_args`, and a disk's root partition, `root`,
+/// into the image's own init, through the node's initramfs where its
+/// filesystem is recorded; `console_args`, the node's own, go to either.
+fn boot(spec: &mut MachineSpec, root: Root, agent_args: String, console_args: String) {
     spec.boot = match spec.guest.boot() {
         burrow_vmm::BootMethod::Firmware => crate::boot::firmware_boot(),
         burrow_vmm::BootMethod::Kernel | burrow_vmm::BootMethod::Vz => {
-            let root = match spec.guest.kind() {
-                burrow_vmm::TemplateKind::Image => format!(
-                    "{} init=/usr/bin/burrow-guest {agent_args}",
-                    crate::rootdisk::BOOT_ARGS
+            let (args, initramfs) = match spec.guest.kind() {
+                burrow_vmm::TemplateKind::Image => (
+                    format!(
+                        "{} init=/usr/bin/burrow-guest {agent_args}",
+                        crate::rootdisk::BOOT_ARGS
+                    ),
+                    None,
                 ),
                 burrow_vmm::TemplateKind::Disk => {
                     if let Some(drive) = spec.devices.drives.iter_mut().find(|d| d.is_root) {
-                        drive.partuuid = Some(root_partuuid.to_string());
+                        drive.partuuid = Some(root.partuuid.to_string());
                     }
-                    crate::rootdisk::partition_boot_args(root_partuuid)
+                    (
+                        crate::rootdisk::partition_boot_args(root),
+                        (!root.fstype.is_empty()).then(|| crate::boot::INITRAMFS.to_string()),
+                    )
                 }
             };
             burrow_vmm::Boot::Kernel {
                 kernel: crate::boot::KERNEL.into(),
-                cmdline: format!("{} {root} {console_args}", burrow_vmm::DEFAULT_BOOT_ARGS),
+                initramfs,
+                cmdline: format!("{} {args} {console_args}", burrow_vmm::DEFAULT_BOOT_ARGS),
             }
         }
     };
@@ -316,16 +337,84 @@ mod tests {
     const PARTUUID: &str = "f0a5ad09-8f2d-4c9b-9f5b-0d7a5e6b1c2d";
 
     fn booted(guest: burrow_vmm::Guest, backend: burrow_vmm::Backend) -> MachineSpec {
+        booted_from(
+            guest,
+            backend,
+            Root {
+                partuuid: PARTUUID,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn booted_from(
+        guest: burrow_vmm::Guest,
+        backend: burrow_vmm::Backend,
+        root: Root,
+    ) -> MachineSpec {
         let mut spec = MachineSpec::new("sbx", "/nonexistent", backend);
         spec.guest = guest;
         spec.devices.drives = crate::rootdisk::drives();
         boot(
             &mut spec,
-            PARTUUID,
+            root,
             "burrow.ip4=10.0.0.2/32".into(),
             "quiet".into(),
         );
         spec
+    }
+
+    fn initramfs(spec: &MachineSpec) -> Option<&str> {
+        match &spec.boot {
+            burrow_vmm::Boot::Kernel { initramfs, .. } => initramfs.as_deref(),
+            other => panic!("not a kernel boot: {other:?}"),
+        }
+    }
+
+    /// A disk whose agent the node delivers boots the node's initramfs,
+    /// told the root's filesystem and that cloud-init stays off, alike
+    /// under both hypervisors.
+    #[test]
+    fn a_disk_the_agent_is_delivered_into_boots_the_initramfs() {
+        let root = Root {
+            partuuid: PARTUUID,
+            fstype: "xfs",
+            is_agent_delivered: true,
+        };
+        let [fc, ch] =
+            backends().map(|backend| booted_from(burrow_vmm::Guest::LINUX_DISK, backend, root));
+        assert_eq!(cmdline(&fc), cmdline(&ch));
+        assert_eq!(
+            cmdline(&fc),
+            format!(
+                "{} root=PARTUUID={PARTUUID} rootfstype=xfs rw net.ifnames=0 \
+                 cloud-init=disabled quiet",
+                burrow_vmm::DEFAULT_BOOT_ARGS
+            )
+        );
+        for spec in [&fc, &ch] {
+            assert_eq!(initramfs(spec), Some(crate::boot::INITRAMFS));
+        }
+        let image = booted_from(burrow_vmm::Guest::LINUX, backends()[0].clone(), root);
+        assert_eq!(initramfs(&image), None);
+        let own = booted_from(
+            burrow_vmm::Guest::LINUX_DISK,
+            backends()[1].clone(),
+            Root {
+                fstype: "btrfs",
+                is_agent_delivered: false,
+                ..root
+            },
+        );
+        assert_eq!(initramfs(&own), Some(crate::boot::INITRAMFS));
+        assert_eq!(
+            cmdline(&own),
+            format!(
+                "{} root=PARTUUID={PARTUUID} rootfstype=btrfs rw net.ifnames=0 \
+                 burrow.agent=image quiet",
+                burrow_vmm::DEFAULT_BOOT_ARGS
+            )
+        );
     }
 
     fn backends() -> [burrow_vmm::Backend; 2] {
@@ -369,6 +458,7 @@ mod tests {
         );
         for spec in [&fc, &ch] {
             assert_eq!(spec.devices.drives[0].partuuid.as_deref(), Some(PARTUUID));
+            assert_eq!(initramfs(spec), None);
         }
     }
 
