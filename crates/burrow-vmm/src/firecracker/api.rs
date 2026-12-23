@@ -160,6 +160,15 @@ impl FcApi {
             .await
     }
 
+    /// Caps what the guest writes to its serial port, which still goes to the
+    /// VMM's stdout; what overruns the bucket is dropped. Only valid before
+    /// `InstanceStart` or a snapshot load.
+    pub async fn set_serial_limit(&self, bucket: &SerialBucket) -> Result<()> {
+        self.http
+            .put("/serial", &serde_json::json!({ "rate_limiter": bucket }))
+            .await
+    }
+
     /// Has the VMM write its metrics now rather than at its next minute.
     pub async fn flush_metrics(&self) -> Result<()> {
         self.http

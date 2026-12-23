@@ -256,6 +256,22 @@ impl TokenBucket {
     }
 }
 
+/// The serial port's token bucket, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SerialBucket {
+    pub size: u64,
+    pub one_time_burst: u64,
+    pub refill_time: u64,
+}
+
+/// What a guest writes to its console: 128 KiB a second, after a first MiB
+/// that a verbose boot log fits in.
+pub const SERIAL_LIMIT: SerialBucket = SerialBucket {
+    size: 128 << 10,
+    one_time_burst: 1 << 20,
+    refill_time: 1000,
+};
+
 /// Burrow's display device, which listens on `socket`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Display {

@@ -248,10 +248,12 @@ async fn spawn(
         phases,
     )
     .await?;
-    if let Err(err) = FcApi::new(spec.workdir.join(API_SOCK))
-        .set_metrics(METRICS_FIFO)
-        .await
-    {
+    let api = FcApi::new(spec.workdir.join(API_SOCK));
+    let configured = async {
+        api.set_metrics(METRICS_FIFO).await?;
+        api.set_serial_limit(&model::SERIAL_LIMIT).await
+    };
+    if let Err(err) = configured.await {
         let _ = process.kill().await;
         return Err(err);
     }
