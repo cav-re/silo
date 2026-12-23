@@ -183,16 +183,15 @@ impl Storage {
                 .map(|id| sandboxes_root.join(id))
                 .collect::<std::collections::HashSet<_>>(),
         )];
-        if let Some(jail) = self.config.jail.as_ref().map(|jail| &jail.layout) {
-            for hypervisor in Hypervisor::ALL {
-                roots.push((
-                    jail.hypervisor_dir(hypervisor),
-                    known
-                        .iter()
-                        .map(|id| jail.dir_for(hypervisor, id))
-                        .collect(),
-                ));
-            }
+        let jail = &self.config.jail.layout;
+        for hypervisor in Hypervisor::ALL {
+            roots.push((
+                jail.hypervisor_dir(hypervisor),
+                known
+                    .iter()
+                    .map(|id| jail.dir_for(hypervisor, id))
+                    .collect(),
+            ));
         }
         let logs_root = self.config.data_dir.join("command-logs");
         roots.push((

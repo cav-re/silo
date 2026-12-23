@@ -99,14 +99,27 @@ fn open_above_stdio(path: &Path, write: bool) -> io::Result<OwnedFd> {
     above_stdio(file.into())
 }
 
-/// Runs `program` with `args` in `cwd`, inside the cgroup directory
-/// `cgroup` from its first instruction when one is given.
+/// Runs `program` with `args` in `cwd` as PID 1 of a new PID namespace, so
+/// it sees no other process and is still this process's to wait for, and
+/// inside the cgroup directory `cgroup` from its first instruction when one
+/// is given.
 #[cfg(target_os = "linux")]
-pub async fn spawn(
+pub async fn spawn_isolated(
     program: &Path,
     args: &[OsString],
     cwd: &Path,
     cgroup: Option<&Path>,
+) -> io::Result<Spawned> {
+    spawn(program, args, cwd, cgroup, libc::CLONE_NEWPID as u64).await
+}
+
+#[cfg(target_os = "linux")]
+async fn spawn(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    cgroup: Option<&Path>,
+    namespaces: u64,
 ) -> io::Result<Spawned> {
     let (stdin_read, stdin_write) = pipe()?;
     let (stdout_read, stdout_write) = pipe()?;
@@ -117,6 +130,7 @@ pub async fn spawn(
         cwd,
         cgroup,
         [stdin_read, stdout_write, stderr_write],
+        namespaces,
     )
     .await?;
     Ok(Spawned {
@@ -127,7 +141,7 @@ pub async fn spawn(
     })
 }
 
-/// [`spawn`], with no input and its output written to `log`.
+/// Runs `program` with no input and its output written to `log`.
 #[cfg(target_os = "linux")]
 pub async fn spawn_logged(
     program: &Path,
@@ -139,7 +153,7 @@ pub async fn spawn_logged(
     let null = open_above_stdio(Path::new("/dev/null"), false)?;
     let log = above_stdio(crate::console::private_log(log)?.into())?;
     let log_err = log.try_clone()?;
-    start(program, args, cwd, cgroup, [null, log, log_err]).await
+    start(program, args, cwd, cgroup, [null, log, log_err], 0).await
 }
 
 /// Starts the child with `stdio` as its standard streams, and waits for it to
@@ -151,9 +165,10 @@ async fn start(
     cwd: &Path,
     cgroup: Option<&Path>,
     stdio: [OwnedFd; 3],
+    namespaces: u64,
 ) -> io::Result<Child> {
     use tokio::io::AsyncReadExt as _;
-    let (child, status_read) = fork_exec(program, args, cwd, cgroup, stdio)?;
+    let (child, status_read) = fork_exec(program, args, cwd, cgroup, stdio, namespaces)?;
     let mut errno = Vec::new();
     tokio::net::unix::pipe::Receiver::from_owned_fd(status_read)?
         .read_to_end(&mut errno)
@@ -178,6 +193,7 @@ fn fork_exec(
     cwd: &Path,
     cgroup: Option<&Path>,
     stdio: [OwnedFd; 3],
+    namespaces: u64,
 ) -> io::Result<(Child, OwnedFd)> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
@@ -199,7 +215,7 @@ fn fork_exec(
     let mut pidfd: libc::c_int = -1;
     let clone = |into_cgroup: bool, pidfd: &mut libc::c_int| {
         let mut args = CloneArgs {
-            flags: libc::CLONE_PIDFD as u64,
+            flags: libc::CLONE_PIDFD as u64 | namespaces,
             pidfd: std::ptr::from_mut(pidfd) as u64,
             exit_signal: libc::SIGCHLD as u64,
             ..Default::default()
@@ -233,8 +249,18 @@ fn fork_exec(
     if pid < 0 && errno == Some(libc::ENOSYS) {
         is_joining = cgroup_dir.is_some();
         pidfd = -1;
-        // SAFETY: as for clone3 above.
-        pid = unsafe { libc::fork() } as libc::c_long;
+        // SAFETY: as for clone3 above; a plain clone is a fork that can
+        // also make namespaces.
+        pid = unsafe {
+            libc::syscall(
+                libc::SYS_clone,
+                libc::SIGCHLD as u64 | namespaces,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
     }
     if pid < 0 {
         return Err(io::Error::last_os_error());
@@ -294,9 +320,10 @@ fn fork_exec(
     Ok((child, status_read))
 }
 
-/// Elsewhere there is no cgroup to clone into, and only the tests run a VMM.
+/// Elsewhere there are no PID namespaces or cgroups, and only the tests run
+/// a VMM.
 #[cfg(not(target_os = "linux"))]
-pub async fn spawn(
+pub async fn spawn_isolated(
     program: &Path,
     args: &[OsString],
     cwd: &Path,
@@ -328,7 +355,7 @@ pub async fn spawn(
     })
 }
 
-/// [`spawn`], with no input and its output written to `log`.
+/// Runs `program` with no input and its output written to `log`.
 #[cfg(not(target_os = "linux"))]
 pub async fn spawn_logged(
     program: &Path,
@@ -434,7 +461,7 @@ mod tests {
     async fn runs_in_its_directory_and_reports_how_it_ended() {
         let cwd = std::env::temp_dir();
         let script = ["-c".into(), "pwd; exit 3".into()];
-        let mut spawned = spawn(Path::new("/bin/sh"), &script, &cwd, None)
+        let mut spawned = spawn(Path::new("/bin/sh"), &script, &cwd, None, 0)
             .await
             .unwrap();
         let status = spawned.child.wait().await.unwrap();
@@ -447,7 +474,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_program_fails_the_spawn() {
-        let err = spawn(Path::new("/nonexistent"), &[], Path::new("/"), None)
+        let err = spawn(Path::new("/nonexistent"), &[], Path::new("/"), None, 0)
             .await
             .err()
             .unwrap();
@@ -461,6 +488,7 @@ mod tests {
             &["60".into()],
             Path::new("/"),
             None,
+            0,
         )
         .await
         .unwrap();
@@ -484,7 +512,7 @@ mod tests {
             return;
         }
         let script = ["-c".into(), "cat /proc/self/cgroup".into()];
-        let mut spawned = spawn(Path::new("/bin/sh"), &script, Path::new("/"), Some(&dir))
+        let mut spawned = spawn(Path::new("/bin/sh"), &script, Path::new("/"), Some(&dir), 0)
             .await
             .unwrap();
         spawned.child.wait().await.unwrap();

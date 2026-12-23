@@ -104,7 +104,6 @@ impl Resizer {
         );
         spec.devices.is_vsock_enabled = true;
         spec.restore.is_dirty_pages_tracked = false;
-        spec.restore.memory.is_lazy = false;
         spec.restore.memory.chain.clear();
         spec.restore.memory.prefetch = None;
         spec.restore.memory.record_prefetch = None;

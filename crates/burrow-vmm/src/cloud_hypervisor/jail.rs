@@ -111,6 +111,8 @@ pub(crate) struct Plan {
     pub gid: u32,
     /// Host files bound read-only into the jail at the same absolute path.
     pub read_only: Vec<PathBuf>,
+    /// The largest file the VMM may write.
+    pub file_size: u64,
     pub program: PathBuf,
     pub args: Vec<String>,
 }
@@ -142,24 +144,13 @@ pub(crate) fn absolute_paths(vm_config: &serde_json::Value) -> Vec<PathBuf> {
 }
 
 /// Turns Cloud Hypervisor's Landlock on for a VM config, allowing the working
-/// directory, or off. The config-derived rules Cloud Hypervisor adds itself
+/// directory. The config-derived rules Cloud Hypervisor adds itself
 /// cover the disks, kernel and firmware; the directory is allowed as a whole
 /// because a snapshot is written into it and a hotplugged volume is opened
 /// from it, neither of which exists when the ruleset is made.
-pub(crate) fn set_landlock(vm_config: &mut serde_json::Value, is_enabled: bool) {
-    match is_enabled {
-        true => {
-            vm_config["landlock_enable"] = serde_json::json!(true);
-            vm_config["landlock_rules"] =
-                serde_json::json!([{ "path": VMM_WORKDIR, "access": "rw" }]);
-        }
-        false => {
-            if let Some(vm) = vm_config.as_object_mut() {
-                vm.remove("landlock_enable");
-                vm.remove("landlock_rules");
-            }
-        }
-    }
+pub(crate) fn set_landlock(vm_config: &mut serde_json::Value) {
+    vm_config["landlock_enable"] = serde_json::json!(true);
+    vm_config["landlock_rules"] = serde_json::json!([{ "path": VMM_WORKDIR, "access": "rw" }]);
 }
 
 /// Points a snapshot's NICs at the descriptors handed over with the restore,
@@ -310,6 +301,7 @@ mod linux {
             ForkResult::Child => {
                 let err: std::io::Result<()> = confine(plan).and_then(|()| {
                     SigSet::empty().thread_set_mask()?;
+                    crate::rlimit::confine_self(plan.file_size)?;
                     // Whatever the VMM creates, its sockets and snapshots among
                     // them, is its own alone.
                     nix::sys::stat::umask(Mode::from_bits_truncate(0o077));
@@ -483,27 +475,10 @@ mod linux {
     }
 }
 
-/// The working directory as the VMM addresses it, jailed or not: the `file://`
-/// URLs a snapshot and a restore name have to be absolute.
-pub(crate) fn vmm_workdir(workdir: &Path, jail: Option<&ChJail>) -> std::io::Result<PathBuf> {
-    match jail {
-        Some(_) => Ok(PathBuf::from(VMM_WORKDIR)),
-        None => std::path::absolute(workdir),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn jail() -> ChJail {
-        ChJail {
-            helper: "/proc/self/exe".into(),
-            uid: 65534,
-            gid: 65534,
-        }
-    }
 
     /// A burrowd replaced on a virtiofs mount failed every Cloud Hypervisor
     /// start with ENOENT until it restarted, because the helper was exec'd
@@ -534,6 +509,7 @@ mod tests {
             uid: 65534,
             gid: 65534,
             read_only: vec!["/usr/local/share/cloud-hypervisor/CLOUDHV_EFI.fd".into()],
+            file_size: 3 << 30,
             program: "/usr/local/bin/cloud-hypervisor".into(),
             args: vec!["--api-socket".into(), "path=ch.sock".into()],
         };
@@ -562,17 +538,12 @@ mod tests {
     #[test]
     fn landlock_allows_the_working_directory_alone() {
         let mut vm = json!({ "payload": { "kernel": "vmlinux" } });
-        set_landlock(&mut vm, true);
+        set_landlock(&mut vm);
         assert_eq!(vm["landlock_enable"], true);
         assert_eq!(
             vm["landlock_rules"],
             json!([{ "path": "/work", "access": "rw" }])
         );
-        // A jailed VM's snapshot restored unjailed, on a node without the
-        // jail, must not carry rules for paths that do not exist there.
-        set_landlock(&mut vm, false);
-        assert!(vm.get("landlock_enable").is_none());
-        assert!(vm.get("landlock_rules").is_none());
     }
 
     #[test]
@@ -588,15 +559,5 @@ mod tests {
             vm["net"],
             json!([{ "id": "net0", "fds": [-1, -1], "mac": "06:00:0a:00:00:0e", "num_queues": 4 }])
         );
-    }
-
-    #[test]
-    fn a_jailed_vmm_addresses_its_workdir_from_inside() {
-        let workdir = Path::new("/var/lib/burrow/jail/cloud-hypervisor/sbx-1/root");
-        assert_eq!(
-            vmm_workdir(workdir, Some(&jail())).unwrap(),
-            Path::new("/work")
-        );
-        assert_eq!(vmm_workdir(workdir, None).unwrap(), workdir);
     }
 }

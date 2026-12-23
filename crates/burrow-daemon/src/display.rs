@@ -919,7 +919,7 @@ async fn directly(
     }
 }
 
-/// The display socket of the sandbox `id`, jailed or not.
+/// The display socket of the sandbox `id`.
 fn find_socket(id: &str, data_dir: &Path, chroot_base: &Path) -> anyhow::Result<PathBuf> {
     crate::nodeapi::validate_sandbox_id("sandbox", id)
         .map_err(|err| anyhow::anyhow!("{}", err.message()))?;

@@ -220,7 +220,15 @@ mod tests {
             "/nonexistent",
             burrow_vmm::Backend::Firecracker(burrow_vmm::FirecrackerConfig {
                 bin: "/nonexistent/firecracker".into(),
-                jail: None,
+                jail: burrow_vmm::Jail {
+                    jailer: "/nonexistent/jailer".into(),
+                    layout: burrow_vmm::JailLayout {
+                        chroot_base: "/nonexistent/jail".into(),
+                    },
+                    uid: 1_400_000,
+                    gid: 1_400_000,
+                    netns: None,
+                },
                 io_engine: Default::default(),
                 is_huge_page_fill_enabled: false,
                 is_pci_enabled: false,

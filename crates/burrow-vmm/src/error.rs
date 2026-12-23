@@ -40,6 +40,10 @@ pub enum Error {
     #[error("hypervisor binary not found at {0}")]
     BinaryNotFound(PathBuf),
 
+    /// The VMM cannot be confined as every VMM must be.
+    #[error("jail: {0}")]
+    Jail(String),
+
     #[error("the vmm did not create its control socket at {path} within {timeout_ms}ms")]
     SocketTimeout { path: PathBuf, timeout_ms: u64 },
 

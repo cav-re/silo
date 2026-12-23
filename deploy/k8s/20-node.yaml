@@ -97,10 +97,6 @@ spec:
             - /burrow/bin/burrow-guest
             - --guest-binary-windows
             - /burrow/bin/burrow-guest.exe
-            # Chroot each firecracker and drop it to an unprivileged uid. Worth
-            # having on wherever sandboxes share a machine with anything else.
-            - --jailer
-            - /usr/local/bin/jailer
             - --label
             - tier=general
             # Guest kernels. The image ships burrow-linux, the default under

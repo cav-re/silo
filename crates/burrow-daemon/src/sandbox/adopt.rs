@@ -3,7 +3,7 @@
 //! store able to.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -17,8 +17,7 @@ use super::{
     Admitted, BootKernel, DETAIL_LOST, Destroy, EVENT_DELETED, EVENT_MOVED, EVENT_RECOVERED,
     EVENT_STOPPED, FIRST_GENERATION, MAX_MEMORY_CHAIN, Provisioning, REASON_LOST, Recovery,
     RestoreSource, RunningSandbox, STARTED_RESUME, SandboxManager, Teardown, Unruling, Usage,
-    build_key, discover_memory_chain, disk_file, settled, storage, volume_image, with_frozen,
-    with_totals,
+    build_key, discover_memory_chain, disk_file, settled, volume_image, with_frozen, with_totals,
 };
 
 /// A session that was still open when the node died. Nothing observed when its
@@ -34,37 +33,6 @@ fn throttled_of(record: &common::Sandbox) -> burrow_vmm::Throttled {
 }
 
 impl SandboxManager {
-    /// Moves a sandbox's files into its jail when a run with `--jailer` off
-    /// left them outside it. Without this the sandbox would be found with no
-    /// snapshot and discarded.
-    async fn move_into_jail(&self, id: &str, hypervisor: Hypervisor, index: u32, workdir: &Path) {
-        let Some(owner) = self.config.jail_owner(hypervisor, index) else {
-            return;
-        };
-        if tokio::fs::try_exists(workdir).await.unwrap_or(true) {
-            return;
-        }
-        let found = self.config.data_dir.join("sandboxes").join(id);
-        if found == workdir || !tokio::fs::try_exists(&found).await.unwrap_or(false) {
-            return;
-        }
-        let moved = async {
-            if let Some(parent) = workdir.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::rename(&found, workdir).await?;
-            storage::grant_to_jail(workdir, owner, &crate::boot::shared()).await
-        };
-        match moved.await {
-            Ok(()) => {
-                tracing::info!(sandbox = id, %hypervisor, "moved the sandbox's files into its jail")
-            }
-            Err(err) => {
-                tracing::error!(sandbox = id, %err, "could not move the sandbox's files into its jail")
-            }
-        }
-    }
-
     /// Reattaches to sandboxes recorded by a previous run of this daemon.
     ///
     /// A VMM does not survive its parent, so nothing is running at this point.
@@ -159,7 +127,7 @@ impl SandboxManager {
         // Its VMM died with the last run, and the tmpfs it sealed memory
         // through with it.
         burrow_vmm::scratch::unmount(&workdir);
-        self.move_into_jail(&row.id, hypervisor, row.lease_index, &workdir)
+        self.move_into_jail_0_4(&row.id, hypervisor, row.lease_index, &workdir)
             .await;
         let layout = hypervisor.layout();
         let guest_os = burrow_vmm::Guest::from_record(

@@ -11,9 +11,13 @@
 //! 0.4 also wrote agent, kernel and inspection-root digests as bare hex:
 //! its agents are told what to expect of an upgrade in that form, and the
 //! records it wrote are read with `sha256:` added.
+//!
+//! 0.4 could run Firecracker and Cloud Hypervisor unjailed, with a sandbox's
+//! files under `sandboxes/`; 0.5 jails every one. Such a sandbox's files are
+//! moved into its jail and given to its uid as it is recovered.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use tonic::Status;
@@ -47,6 +51,43 @@ pub(super) fn set_aside(rows: Vec<SandboxRow>) -> (Vec<SandboxRow>, Vec<String>)
 }
 
 impl SandboxManager {
+    /// Moves a sandbox's files into its jail when 0.4 ran its VMM unjailed
+    /// and left them outside it, under `sandboxes/`. Without this the sandbox
+    /// would be found with no snapshot and discarded.
+    pub(super) async fn move_into_jail_0_4(
+        &self,
+        id: &str,
+        hypervisor: Hypervisor,
+        index: u32,
+        workdir: &Path,
+    ) {
+        let Some(owner) = self.config.jail_owner(hypervisor, index) else {
+            return;
+        };
+        if tokio::fs::try_exists(workdir).await.unwrap_or(true) {
+            return;
+        }
+        let found = self.config.data_dir.join("sandboxes").join(id);
+        if found == workdir || !tokio::fs::try_exists(&found).await.unwrap_or(false) {
+            return;
+        }
+        let moved = async {
+            if let Some(parent) = workdir.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::rename(&found, workdir).await?;
+            storage::grant_to_jail(workdir, owner, &crate::boot::shared()).await
+        };
+        match moved.await {
+            Ok(()) => {
+                tracing::info!(sandbox = id, %hypervisor, "moved the sandbox's files into its jail")
+            }
+            Err(err) => {
+                tracing::error!(sandbox = id, %err, "could not move the sandbox's files into its jail")
+            }
+        }
+    }
+
     /// Gives every sandbox 0.4 leased an address of this node's slice, and
     /// recovers it. Called at registration, once the node has its slice and
     /// before it reports what it holds.
@@ -499,7 +540,7 @@ mod tests {
         let (mut manager, data_dir) = recovering("from-0-4").await;
         std::fs::create_dir_all(&data_dir).unwrap();
         let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&data_dir).unwrap());
-        manager.config_mut().jail = Some(super::super::JailConfig {
+        manager.config_mut().jail = super::super::JailConfig {
             jailer: data_dir.join("jailer"),
             layout: burrow_vmm::JailLayout {
                 chroot_base: data_dir.join("jail"),
@@ -508,7 +549,7 @@ mod tests {
                 base: uid.saturating_sub(1),
                 count: burrow_net::ipam::MAX_ADDRESSES,
             },
-        });
+        };
         let workdir = manager.config.sandbox_dir(id, Hypervisor::Firecracker);
         std::fs::create_dir_all(&workdir).unwrap();
         let layout = Hypervisor::Firecracker.layout();

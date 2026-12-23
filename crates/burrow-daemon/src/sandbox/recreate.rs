@@ -951,7 +951,10 @@ mod tests {
     async fn a_journal_outliving_its_recreate_is_dropped() {
         let (manager, data_dir) = recovering("recreate-done").await;
         let id = "sbx_recreate_done";
-        let tree = manager.config.sandbox_dir(id, Hypervisor::Firecracker);
+        let tree = manager
+            .config
+            .tree_of(&manager.config.sandbox_dir(id, Hypervisor::Firecracker))
+            .to_path_buf();
         std::fs::create_dir_all(&tree).unwrap();
         Journal {
             old_tree: tree.clone(),

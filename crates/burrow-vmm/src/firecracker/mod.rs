@@ -38,9 +38,9 @@ use model::*;
 #[derive(Debug, Clone)]
 pub struct FirecrackerConfig {
     pub bin: PathBuf,
-    /// Confines each VMM to a chroot under an unprivileged uid. `None` runs it
-    /// as root with the whole host visible.
-    pub jail: Option<Jail>,
+    /// The jail the VMM runs in: a chroot, an unprivileged uid, and network
+    /// and PID namespaces of its own.
+    pub jail: Jail,
     /// How Firecracker serves its drives' requests.
     pub io_engine: IoEngine,
     /// Serve lazily restored memory a huge page at a time.
@@ -230,20 +230,19 @@ async fn spawn(
     if spec.seal.is_some() {
         crate::scratch::mount(
             &spec.workdir,
-            config.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
+            Some((config.jail.uid, config.jail.gid)),
             u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64,
         )?;
     }
-    let metrics = metrics::MetricsPipe::create(
-        &spec.workdir,
-        config.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
-    )?;
+    let metrics =
+        metrics::MetricsPipe::create(&spec.workdir, Some((config.jail.uid, config.jail.gid)))?;
     let (mut process, console_in, console) = process::spawn(
         &config.bin,
         &spec.vm_id,
         &spec.workdir,
         API_SOCK,
-        config.jail.as_ref(),
+        &config.jail,
+        crate::rlimit::file_size_limit(spec),
         config.is_pci_enabled,
         cgroup,
         phases,
@@ -699,6 +698,11 @@ impl MicroVm {
             }
         };
         self.phases.mark("uffd");
+        // The drives a restore staged while the VMM started are all in place.
+        if let Err(err) = self.raise_file_size(crate::rlimit::file_size_limit(&self.spec)) {
+            let _ = self.process.kill().await;
+            return Err(err);
+        }
         // The memory present when the guest first runs, filled or the head
         // of its prefetch plan, is mapped into KVM's tables too, so the guest
         // takes no second-level fault on it either.
@@ -813,8 +817,7 @@ impl MicroVm {
             || self.spec.restore.memory.record_early.is_some();
         let is_filled =
             self.spec.restore.memory.is_filled && self.spec.restore.memory.source.is_none();
-        if !self.spec.restore.memory.is_lazy
-            && !is_filled
+        if !is_filled
             && !chained
             && !prefetching
             && self.spec.restore.memory.source.is_none()
@@ -837,7 +840,7 @@ impl MicroVm {
             &self.spec.workdir,
             &uffd::MemoryPlan {
                 chain,
-                owner: self.config.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
+                owner: Some((self.config.jail.uid, self.config.jail.gid)),
                 prefetch: self
                     .spec
                     .restore
@@ -896,15 +899,22 @@ impl MicroVm {
             Some(name) => self.spec.workdir.join(name),
             None => self.spec.workdir.join(SNAPSHOT_MEM_FILE),
         };
-        let is_foreign = self.config.jail.as_ref().is_some_and(|jail| {
-            std::fs::symlink_metadata(&base).is_ok_and(|meta| meta.uid() != jail.uid)
-        });
+        let is_foreign =
+            std::fs::symlink_metadata(&base).is_ok_and(|meta| meta.uid() != self.config.jail.uid);
         is_foreign || crate::sealed::is_sealed(&base).unwrap_or(false)
     }
 
     #[cfg(not(target_os = "linux"))]
     fn start_lazy_memory(&mut self) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Lets the VMM write files of up to `bytes`.
+    fn raise_file_size(&self, bytes: u64) -> Result<()> {
+        match self.process.pid() {
+            Some(pid) => Ok(crate::rlimit::raise_file_size(pid, bytes)?),
+            None => Ok(()),
+        }
     }
 
     /// Whether this VM's memory is being served lazily.
@@ -1096,6 +1106,10 @@ impl Driver for MicroVm {
     /// volume reaches a sandbox restored from a warm snapshot, which was
     /// captured without it.
     async fn attach_drive(&self, drive: &DriveSpec) -> Result<()> {
+        self.raise_file_size(crate::rlimit::file_size_limit_with(
+            &self.spec,
+            &[drive.path.as_str()],
+        ))?;
         self.api
             .add_drive(&Drive::from_spec(
                 drive,
@@ -1116,6 +1130,7 @@ impl Driver for MicroVm {
             .iter()
             .find(|drive| drive.id == id)
             .ok_or_else(|| crate::Error::NoDrive(id.to_string()))?;
+        self.raise_file_size(crate::rlimit::file_size_limit(&self.spec))?;
         self.api.update_drive(id, &drive.path).await
     }
 
@@ -1200,7 +1215,15 @@ mod tests {
     fn nested_virtualization_is_given_on_x86_64_only() {
         let config = FirecrackerConfig {
             bin: "firecracker".into(),
-            jail: None,
+            jail: Jail {
+                jailer: "jailer".into(),
+                layout: crate::JailLayout {
+                    chroot_base: "/tmp".into(),
+                },
+                uid: 1_400_000,
+                gid: 1_400_000,
+                netns: None,
+            },
             io_engine: IoEngine::Sync,
             is_huge_page_fill_enabled: true,
             is_pci_enabled: true,

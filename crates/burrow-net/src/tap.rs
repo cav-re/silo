@@ -55,7 +55,8 @@ pub async fn create_named(_: &str, _: &Lease, _: bool, _: Option<(u32, u32)>) ->
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
 }
 
-/// Removes a tap device. Absent devices are not an error: teardown runs on
+/// Removes a tap device, or the host end of a namespaced one along with its
+/// namespace. Absent devices are not an error: teardown runs on
 /// paths where the device may never have been created.
 #[cfg(target_os = "linux")]
 pub async fn delete(name: &str) {
@@ -74,10 +75,14 @@ pub async fn delete(name: &str) {
         Ok(false) => {}
         Err(err) => tracing::warn!(tap = name, %err, "could not remove a tap device"),
     }
+    crate::netns::release(name);
 }
 
 #[cfg(not(target_os = "linux"))]
 pub async fn delete(_: &str) {}
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{address, link_index, open_tap, quiet_ipv6, settle_tap};
 
 #[cfg(any(target_os = "linux", test))]
 mod ifreq {
@@ -131,7 +136,7 @@ mod ifreq {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::net::{IpAddr, Ipv4Addr};
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsRawFd as _, OwnedFd};
 
     use rtnetlink::packet_route::address::AddressScope;
     use rtnetlink::packet_route::route::RouteScope;
@@ -154,7 +159,7 @@ mod linux {
     }
 
     /// The index of the device called `name`, if there is one.
-    pub(super) async fn link_index(handle: &Handle, name: &str) -> Option<u32> {
+    pub(crate) async fn link_index(handle: &Handle, name: &str) -> Option<u32> {
         use futures::TryStreamExt as _;
         let mut links = handle.link().get().match_name(name.to_string()).execute();
         match links.try_next().await {
@@ -171,21 +176,33 @@ mod linux {
     /// mode tap user <uid> group <gid>` makes. Until it is persisted the
     /// device goes with the descriptor, so a failure leaves nothing behind.
     fn add_tap(name: &str, is_multi_queue: bool, owner: Option<(u32, u32)>) -> std::io::Result<()> {
+        settle_tap(&open_tap(name, is_multi_queue)?, owner)
+    }
+
+    /// A new tap called `name` in the calling thread's namespace, attached to
+    /// the descriptor returned and gone with it until [`settle_tap`].
+    pub(crate) fn open_tap(name: &str, is_multi_queue: bool) -> std::io::Result<OwnedFd> {
         let mut request = new_tap(name, is_multi_queue)?;
-        let tun = std::fs::OpenOptions::new()
+        let tun: OwnedFd = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open("/dev/net/tun")?;
-        // SAFETY: every ioctl takes the descriptor just opened, the first a
-        // `struct ifreq` that outlives the call and the rest an integer.
-        unsafe {
-            if libc::ioctl(tun.as_raw_fd(), TUNSETIFF as _, &mut request) < 0 {
+            .open("/dev/net/tun")?
+            .into();
+        // SAFETY: the descriptor was just opened, and the request is a
+        // `struct ifreq` that outlives the call.
+        if unsafe { libc::ioctl(tun.as_raw_fd(), TUNSETIFF as _, &mut request) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(tun)
+    }
+
+    /// Hands the tap `tun` is attached to to `owner` and keeps it past the
+    /// descriptor.
+    pub(crate) fn settle_tap(tun: &OwnedFd, owner: Option<(u32, u32)>) -> std::io::Result<()> {
+        for (op, arg) in settle(owner) {
+            // SAFETY: each ioctl takes the attached descriptor and an integer.
+            if unsafe { libc::ioctl(tun.as_raw_fd(), op as _, arg) } < 0 {
                 return Err(std::io::Error::last_os_error());
-            }
-            for (op, arg) in settle(owner) {
-                if libc::ioctl(tun.as_raw_fd(), op as _, arg) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
             }
         }
         Ok(())
@@ -196,7 +213,7 @@ mod linux {
     /// Best effort, and per interface rather than globally: burrow has no
     /// business changing a host-wide sysctl, and a host with IPv6 disabled
     /// outright has no such knob to write.
-    fn quiet_ipv6(tap: &str) {
+    pub(crate) fn quiet_ipv6(tap: &str) {
         for key in ["accept_ra", "autoconf", "accept_dad"] {
             let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{tap}/{key}"), "0");
         }
@@ -239,7 +256,12 @@ mod linux {
         made
     }
 
-    async fn address(handle: &Handle, name: &str, index: u32, lease: &Lease) -> Result<()> {
+    pub(crate) async fn address(
+        handle: &Handle,
+        name: &str,
+        index: u32,
+        lease: &Lease,
+    ) -> Result<()> {
         // Link scope, so the kernel never picks the gateway as the source of
         // anything that leaves another interface.
         let mut gateway = handle

@@ -274,9 +274,6 @@ pub const STALLED_PLAN: &str = "stalled.bin";
 /// [`Capabilities::is_lazy_memory_supported`].
 #[derive(Debug, Clone, Default)]
 pub struct RestoreMemory {
-    /// Serve guest memory lazily instead of letting the kernel page the whole
-    /// memory file in.
-    pub is_lazy: bool,
     /// Copy every page the chain defines into the guest's memory before it
     /// runs, in parallel and on huge pages, and leave the memory to the
     /// kernel from then on: the guest takes no fault on its way back to its

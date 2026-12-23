@@ -8,6 +8,7 @@ mod error;
 pub mod firewall;
 pub mod ipam;
 pub mod mesh;
+pub mod netns;
 #[cfg(target_os = "linux")]
 mod nfcounter;
 #[cfg(not(target_os = "linux"))]

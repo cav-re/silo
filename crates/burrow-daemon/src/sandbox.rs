@@ -42,6 +42,7 @@ pub(crate) mod storage;
 mod timing;
 mod warm;
 pub(crate) use install::WindowsInstall;
+pub(crate) use net::create_tap_named;
 use net::{Ruled, Rules};
 pub use recreate::Replacement;
 
@@ -290,14 +291,9 @@ pub struct NodeConfig {
     /// cgroup2 mount point; `None` disables resource limits entirely.
     pub cgroup_root: Option<PathBuf>,
     pub is_resource_limits_required: bool,
-    /// Serve restored guest memory on demand rather than paging the whole
-    /// snapshot in. What a sandbox never touches then costs nothing, and
-    /// sandboxes restored from one template share the backing page cache.
-    pub is_memory_lazy: bool,
-    /// Confines each VMM to a chroot under an unprivileged uid, for the
-    /// hypervisors that can be jailed. `None` runs every VMM as root with the
-    /// whole host visible.
-    pub jail: Option<JailConfig>,
+    /// Confines each Firecracker and Cloud Hypervisor VMM to a chroot under
+    /// an unprivileged uid of its own.
+    pub jail: JailConfig,
     /// How Cloud Hypervisor runs here, whether or not it is enabled: a
     /// sandbox recovered from a run that had it still needs a backend to
     /// describe its VM with, even if all it can then do is fail to resume.
@@ -447,19 +443,18 @@ impl NodeConfig {
     /// How a VM under `hypervisor` holding the lease at `index` is run
     /// here: jailed, as the uid and gid of its own that the index gives it.
     pub(crate) fn backend(&self, hypervisor: Hypervisor, index: u32) -> burrow_vmm::Backend {
-        let owner = self.jail_owner(hypervisor, index);
+        let owner = self.jail.uids.owner(index);
         match hypervisor {
             Hypervisor::Firecracker => {
                 burrow_vmm::Backend::Firecracker(burrow_vmm::FirecrackerConfig {
                     bin: self.firecracker_bin.clone(),
-                    jail: self.jail.as_ref().zip(owner).map(|(jail, (uid, gid))| {
-                        burrow_vmm::Jail {
-                            jailer: jail.jailer.clone(),
-                            layout: jail.layout.clone(),
-                            uid,
-                            gid,
-                        }
-                    }),
+                    jail: burrow_vmm::Jail {
+                        jailer: self.jail.jailer.clone(),
+                        layout: self.jail.layout.clone(),
+                        uid: owner.0,
+                        gid: owner.1,
+                        netns: None,
+                    },
                     io_engine: self.firecracker_io_engine,
                     is_huge_page_fill_enabled: self.is_firecracker_huge_page_fill_enabled,
                     // Node-wide rather than per VM: a snapshot keeps the
@@ -470,9 +465,7 @@ impl NodeConfig {
             }
             Hypervisor::CloudHypervisor => {
                 let mut config = self.cloud_hypervisor.clone();
-                if let (Some(jail), Some((uid, gid))) = (&mut config.jail, owner) {
-                    (jail.uid, jail.gid) = (uid, gid);
-                }
+                (config.jail.uid, config.jail.gid) = owner;
                 burrow_vmm::Backend::CloudHypervisor(config)
             }
             // A template's machine was provisioned and given its agent when
@@ -485,19 +478,12 @@ impl NodeConfig {
         }
     }
 
-    /// The jail a VM under `hypervisor` runs in, where it can run in one.
+    /// The jail a VM under `hypervisor` runs in: every one but vz's.
     pub(crate) fn jail_for(&self, hypervisor: Hypervisor) -> Option<&burrow_vmm::JailLayout> {
-        // Cloud Hypervisor's own confinement is off only where the operator
-        // turned it off: see `--unjailed-cloud-hypervisor`.
-        let is_jailed = match hypervisor {
-            Hypervisor::Firecracker => true,
-            Hypervisor::CloudHypervisor => self.cloud_hypervisor.jail.is_some(),
-            Hypervisor::Vz => false,
-        };
-        self.jail
-            .as_ref()
-            .map(|jail| &jail.layout)
-            .filter(|_| hypervisor.capabilities().is_jailable && is_jailed)
+        hypervisor
+            .capabilities()
+            .is_jailable
+            .then_some(&self.jail.layout)
     }
 
     /// The uid and gid a jailed VM under `hypervisor` holding the lease at
@@ -505,7 +491,7 @@ impl NodeConfig {
     /// them.
     pub(crate) fn jail_owner(&self, hypervisor: Hypervisor, index: u32) -> Option<(u32, u32)> {
         self.jail_for(hypervisor)?;
-        self.jail.as_ref().map(|jail| jail.uids.owner(index))
+        Some(self.jail.uids.owner(index))
     }
 
     /// What `hypervisor` reports itself as, recorded on the state it writes.
@@ -564,19 +550,16 @@ impl NodeConfig {
     /// The directory holding everything of a VM's whose working directory
     /// is `workdir`: under the jail the one its chroot sits in.
     fn tree_of<'a>(&self, workdir: &'a Path) -> &'a Path {
-        match &self.jail {
-            Some(jail) => jail.layout.tree_of(workdir),
-            None => workdir,
-        }
+        self.jail.layout.tree_of(workdir)
     }
 
     /// The directory whose filesystem holds sandboxes' disks, which is the
     /// one disk admission measures: the jail's base when there is a jail, the
     /// data directory otherwise.
     pub(crate) fn disk_dir(&self) -> PathBuf {
-        match &self.jail {
-            Some(jail) if jail.layout.chroot_base.exists() => jail.layout.chroot_base.clone(),
-            _ => self.data_dir.clone(),
+        match self.jail.layout.chroot_base.exists() {
+            true => self.jail.layout.chroot_base.clone(),
+            false => self.data_dir.clone(),
         }
     }
 
@@ -4191,8 +4174,7 @@ fn available_memory_mib() -> u64 {
 /// anyway: asking for a recording turns it on, and for a single snapshot file
 /// the kernel serves memory more cheaply.
 fn record_working_set(spec: &mut MachineSpec, is_stored: bool) {
-    let is_served = spec.restore.memory.is_lazy
-        || spec.restore.memory.is_filled
+    let is_served = spec.restore.memory.is_filled
         || spec.restore.memory.chain.len() > 1
         || spec.restore.memory.prefetch.is_some()
         || spec.restore.memory.source.is_some();

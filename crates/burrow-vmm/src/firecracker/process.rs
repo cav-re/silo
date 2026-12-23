@@ -1,4 +1,4 @@
-//! Spawning a `firecracker` process, jailed or not.
+//! Spawning a `firecracker` process under its jailer.
 
 use std::path::{Path, PathBuf};
 
@@ -27,13 +27,14 @@ async fn clear_jail_devices(workdir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// How firecracker is confined, if at all.
+/// How firecracker is confined.
 ///
-/// The jailer chroots the VMM into its own working directory and drops it to an
-/// unprivileged uid, so a firecracker compromised out of its seccomp filter
-/// still holds no root and can see no filesystem but the one sandbox's. Without
-/// it firecracker runs as root with the whole host visible, which is a large
-/// amount of trust to place in one process supervising untrusted guests.
+/// The jailer chroots the VMM into its own working directory, drops it to an
+/// unprivileged uid and caps the files it writes and holds open. burrowd
+/// starts the jailer as PID 1 of a new PID namespace, and the jailer joins
+/// the sandbox's network namespace, so the VMM sees no other process and no
+/// host interface or abstract socket. Firecracker compromised out of its
+/// seccomp filter still holds no root and sees nothing but the one sandbox.
 #[derive(Debug, Clone)]
 pub struct Jail {
     pub jailer: PathBuf,
@@ -41,12 +42,14 @@ pub struct Jail {
     /// The uid and gid this VM drops to, its own on the node.
     pub uid: u32,
     pub gid: u32,
+    /// The network namespace the VMM runs in, holding its tap.
+    pub netns: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
 
-/// Spawns firecracker with its working directory set to `workdir`, so every
-/// path handed to the API can stay relative, and in `cgroup` from before it
-/// execs. Returns the process once it listens on `api_sock`, and its stdin,
-/// which is wired to the guest serial port.
+/// Spawns firecracker under the jailer with its working directory set to
+/// `workdir`, so every path handed to the API can stay relative, and in
+/// `cgroup` from before it execs. Returns the process once it listens on
+/// `api_sock`, and its stdin, which is wired to the guest serial port.
 ///
 /// Guest serial output arrives on the process's stdout, so both stdout and
 /// stderr are captured to the bounded console log inside the workdir.
@@ -56,19 +59,27 @@ pub(crate) async fn spawn(
     vm_id: &str,
     workdir: &Path,
     api_sock: &str,
-    jail: Option<&Jail>,
+    jail: &Jail,
+    file_size_limit: u64,
     enable_pci: bool,
     cgroup: Option<Cgroup>,
     phases: &mut crate::Phases,
 ) -> Result<(VmmProcess, pipe::Sender, crate::console::Capture)> {
-    if !binary.exists() {
-        return Err(Error::BinaryNotFound(binary.to_path_buf()));
+    for program in [binary, jail.jailer.as_path()] {
+        if !program.exists() {
+            return Err(Error::BinaryNotFound(program.to_path_buf()));
+        }
     }
-    if let Some(jail) = jail
-        && !jail.jailer.exists()
-    {
-        return Err(Error::BinaryNotFound(jail.jailer.clone()));
-    }
+    let Some(netns) = &jail.netns else {
+        return Err(Error::Jail(format!(
+            "{vm_id} has no network namespace to run in"
+        )));
+    };
+    let netns = format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        std::os::fd::AsRawFd::as_raw_fd(netns.as_ref())
+    );
     tokio::fs::create_dir_all(workdir).await?;
 
     // Firecracker refuses to start if the socket path already exists.
@@ -76,52 +87,52 @@ pub(crate) async fn spawn(
     if tokio::fs::try_exists(&sock_path).await.unwrap_or(false) {
         tokio::fs::remove_file(&sock_path).await?;
     }
-
-    if jail.is_some() {
-        clear_jail_devices(workdir).await?;
-        // The jailer copies firecracker in each time; an existing copy is
-        // simply overwritten, but a stale pid file confuses nothing and is
-        // tidier gone.
-        let _ = tokio::fs::remove_file(workdir.join("firecracker.pid")).await;
-    }
+    clear_jail_devices(workdir).await?;
+    // The jailer creates its pid file afresh and refuses one that exists.
+    let _ = tokio::fs::remove_file(workdir.join("firecracker.pid")).await;
 
     phases.mark("prespawn");
     let id = crate::jail::sanitize_vm_id(vm_id);
-    let mut args: Vec<std::ffi::OsString> = Vec::new();
-    let program = match jail {
-        None => {
-            args.extend(["--api-sock", api_sock, "--id", &id].map(Into::into));
-            binary
-        }
-        Some(jail) => {
-            // Everything the VM needs is already inside the chroot, and
-            // every path handed to the API is relative, so firecracker's
-            // view of them is unchanged by the pivot. v2 with no --cgroup
-            // has the jailer touch no cgroup: the VMM is cloned into its
-            // own already.
-            args.extend([
-                "--id".into(),
-                id.into(),
-                "--exec-file".into(),
-                binary.into(),
-                "--uid".into(),
-                jail.uid.to_string().into(),
-                "--gid".into(),
-                jail.gid.to_string().into(),
-                "--chroot-base-dir".into(),
-                jail.layout.chroot_base.clone().into(),
-            ]);
-            args.extend(["--cgroup-version", "2", "--", "--api-sock", api_sock].map(Into::into));
-            &jail.jailer
-        }
-    };
+    // Everything the VM needs is already inside the chroot, and every path
+    // handed to the API is relative, so firecracker's view of them is
+    // unchanged by the pivot. v2 with no --cgroup has the jailer touch no
+    // cgroup: the VMM is cloned into its own already.
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--id".into(),
+        id.into(),
+        "--exec-file".into(),
+        binary.into(),
+        "--uid".into(),
+        jail.uid.to_string().into(),
+        "--gid".into(),
+        jail.gid.to_string().into(),
+        "--chroot-base-dir".into(),
+        jail.layout.chroot_base.clone().into(),
+        "--netns".into(),
+        netns.into(),
+        "--resource-limit".into(),
+        format!("fsize={file_size_limit}").into(),
+        "--resource-limit".into(),
+        format!("no-file={}", crate::rlimit::OPEN_FILES).into(),
+        "--cgroup-version".into(),
+        "2".into(),
+        "--".into(),
+        "--api-sock".into(),
+        api_sock.into(),
+    ];
     if enable_pci {
         args.push("--enable-pci".into());
     }
     // The jailer execs firecracker in place, so what is cloned into the
-    // cgroup here is firecracker itself.
-    let spawned =
-        crate::child::spawn(program, &args, workdir, cgroup.as_ref().map(Cgroup::path)).await?;
+    // cgroup and the new PID namespace here is firecracker itself, which
+    // stays burrowd's child.
+    let spawned = crate::child::spawn_isolated(
+        &jail.jailer,
+        &args,
+        workdir,
+        cgroup.as_ref().map(Cgroup::path),
+    )
+    .await?;
 
     let outputs: Vec<Box<dyn tokio::io::AsyncRead + Unpin + Send>> = vec![
         Box::new(pipe::Receiver::from_owned_fd(spawned.stdout)?),

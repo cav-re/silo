@@ -59,6 +59,7 @@ pub struct ServeArgs {
     /// Root of node state: images/, sandboxes/.
     #[arg(long, default_value = "/var/lib/burrow", env = "BURROW_DATA_DIR")]
     pub data_dir: PathBuf,
+    /// Firecracker, which always runs under the `jailer` beside it.
     #[arg(long, default_value = "/usr/local/bin/firecracker")]
     pub firecracker: PathBuf,
     /// Firecracker's block I/O engine for VMs booted from now on: `async`,
@@ -136,14 +137,6 @@ pub struct ServeArgs {
     /// is heard from again. 0, the default, keeps sandboxes running.
     #[arg(long, default_value_t = 0, env = "BURROWD_CONFIRM_LEASE_SECS")]
     pub confirm_lease_secs: u64,
-    /// Run Cloud Hypervisor unconfined even with `--jailer`: as root, in the
-    /// host's namespaces, with the host's filesystem in view. For a dev box
-    /// whose kernel cannot build the jail; nowhere a guest is untrusted.
-    #[arg(
-        long = "unjailed-cloud-hypervisor",
-        env = "BURROWD_UNJAILED_CLOUD_HYPERVISOR"
-    )]
-    pub is_cloud_hypervisor_unjailed: bool,
     /// The fleet's bucket, as `s3://bucket[/prefix]`: every template build,
     /// and the snapshots, suspended sandboxes and volumes that outlive this
     /// node. Required. This node writes only under `nodes/<node id>/` there
@@ -310,19 +303,6 @@ pub struct ServeArgs {
     /// node. Defaults: firecracker FC_DEFAULT, cloud-hypervisor CH_DEFAULT.
     #[arg(long = "vmm-memory-overhead-mib", value_parser = parse_vmm_overhead)]
     pub vmm_memory_overheads: Vec<(burrow_vmm::Hypervisor, u32)>,
-    /// Serve restored guest memory from burrow's own page-fault handler.
-    ///
-    /// Off by default: firecracker's `File` backend already maps the snapshot
-    /// demand-paged and shares one page cache across sandboxes restored from
-    /// the same warm template, so this wins no density and costs a little, each
-    /// served page becoming a private copy even when only read. Six sandboxes
-    /// touching 768 MiB cost 857-876 MiB with it and 792-860 MiB without.
-    ///
-    /// Kept wired up because it is the only way to serve pages from something
-    /// that is not a local file: a lazily fetched remote chunk, or a prefetch
-    /// plan.
-    #[arg(long = "lazy-memory", default_value_t = false, action = clap::ArgAction::Set)]
-    pub is_memory_lazy: bool,
     /// How far the disk provisioned to sandboxes may exceed the filesystem
     /// their disks are on, less its reserve. Each sandbox is charged its whole
     /// disk and each volume its size, however many blocks they share with
@@ -385,7 +365,7 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 300, env = "BURROWD_COLD_BOOT_WAIT_SECS")]
     pub cold_boot_wait_secs: u64,
     /// Disk to keep free on the filesystem sandboxes' disks are on (the
-    /// jailer's chroot base under `--jailer`, else the data directory), in
+    /// jails' `--chroot-base`, else the data directory), in
     /// MiB. It is left out of what may be provisioned, and while free disk is
     /// below it creates, resumes and adopts are refused with ResourceExhausted
     /// and the node says so in its log and in `burrow node ls`. Unset keeps 5%
@@ -525,22 +505,12 @@ pub struct ServeArgs {
     /// against disk admission like a sandbox's disk.
     #[arg(long, default_value_t = 32768, env = "BURROWD_WARM_DISK_PER_NODE_MIB")]
     pub warm_disk_per_node_mib: u64,
-    /// Run each firecracker under the jailer, chrooted into its own sandbox
-    /// directory and dropped to a uid and gid of its own from
-    /// `--jail-uid-base`. Turns on Cloud Hypervisor's confinement too, which
-    /// burrowd builds itself, the same way. Each VM's tap, standbys' and warm
-    /// builds' included, is owned by that uid and gid, so the jailed VMM can
-    /// open it without root.
-    ///
-    /// Off by default only because it needs a writable chroot base; it is
-    /// what should be on wherever sandboxes share a host with anything that
-    /// matters.
-    #[arg(long)]
-    pub jailer: Option<PathBuf>,
-    /// The first of the uids jailed VMMs run as under `--jailer`, each VM's
-    /// its own: this plus its address's index in the pool. Each VMM's gid is
-    /// its uid. The range must hold no other user or group, the TPM
-    /// emulators' among them.
+    /// The first of the uids VMMs run as, each VM's its own: this plus its
+    /// address's index in the pool. Every Firecracker and Cloud Hypervisor
+    /// runs jailed, chrooted into its own sandbox directory as that uid and
+    /// gid, in PID and network namespaces of its own. Each VMM's gid is its
+    /// uid. The range must hold no other user or group, the TPM emulators'
+    /// among them.
     #[arg(long, default_value_t = 1_400_000)]
     pub jail_uid_base: u32,
     /// How many uids from `--jail-uid-base` are reserved for VMMs. At least
@@ -551,6 +521,11 @@ pub struct ServeArgs {
     /// `<base>/<hypervisor>/<id>/root`.
     #[arg(long, default_value = "/var/lib/burrow/jail")]
     pub chroot_base: PathBuf,
+    /// Network namespaces kept ready for Firecracker VMs, each with its tap,
+    /// bridge and veth pair made, so a create only names and addresses one.
+    /// A create that finds none ready makes its own. 0 keeps none.
+    #[arg(long, default_value_t = 16, env = "BURROWD_NETNS_POOL")]
+    pub netns_pool: usize,
     /// Docker-format credentials file for registries that need authentication.
     ///
     /// The same shape as `~/.docker/config.json`, so an existing one can be
@@ -736,17 +711,27 @@ pub struct ServeArgs {
 }
 
 impl ServeArgs {
-    /// How firecracker should be confined, if at all.
-    fn jail(&self) -> Option<crate::sandbox::JailConfig> {
-        self.jailer
-            .as_ref()
-            .map(|jailer| crate::sandbox::JailConfig {
-                jailer: jailer.clone(),
-                layout: burrow_vmm::JailLayout {
-                    chroot_base: self.chroot_base.clone(),
-                },
-                uids: self.jail_uids(),
-            })
+    /// How Firecracker is confined: under the jailer that ships beside it.
+    fn jail(&self) -> crate::sandbox::JailConfig {
+        crate::sandbox::JailConfig {
+            jailer: self.jailer(),
+            layout: burrow_vmm::JailLayout {
+                chroot_base: self.chroot_base.clone(),
+            },
+            uids: self.jail_uids(),
+        }
+    }
+
+    fn jailer(&self) -> PathBuf {
+        self.firecracker.with_file_name("jailer")
+    }
+
+    /// Whether this node runs a hypervisor that is jailed, which every one
+    /// but vz is.
+    fn is_jailing(&self) -> bool {
+        self.hypervisors
+            .iter()
+            .any(|hypervisor| burrow_vmm::HypervisorExt::capabilities(*hypervisor).is_jailable)
     }
 
     fn jail_uids(&self) -> burrow_vmm::UidRange {
@@ -756,26 +741,11 @@ impl ServeArgs {
         }
     }
 
-    /// How Cloud Hypervisor should be confined: whenever Firecracker is, so
-    /// `--jailer` never leaves one VMM running unconfined beside the other
-    /// unless `--unjailed-cloud-hypervisor` says so.
-    fn cloud_hypervisor_jail(&self) -> anyhow::Result<Option<burrow_vmm::ChJail>> {
-        if self.jailer.is_none() {
-            return Ok(None);
-        }
-        if self.is_cloud_hypervisor_unjailed {
-            tracing::warn!(
-                "--unjailed-cloud-hypervisor: Cloud Hypervisor runs as root with the host's \
-                 filesystem in view"
-            );
-            return Ok(None);
-        }
+    /// How Cloud Hypervisor is confined, in the jail burrowd builds itself.
+    fn cloud_hypervisor_jail(&self) -> anyhow::Result<burrow_vmm::ChJail> {
         // Each VM is given its own uid and gid as it starts.
         let jail = burrow_vmm::ChJail::new(self.jail_uid_base, self.jail_uid_base);
-        Ok(Some(anyhow::Context::context(
-            jail,
-            "pinning the cloud hypervisor jail helper",
-        )?))
+        anyhow::Context::context(jail, "pinning the cloud hypervisor jail helper")
     }
 
     /// `--tpm-uid-base`, once its range is known to be clear of root and of
@@ -896,8 +866,7 @@ fn cloud_hypervisor_config(
     version: &str,
 ) -> anyhow::Result<burrow_vmm::CloudHypervisorConfig> {
     let jail = args.cloud_hypervisor_jail()?;
-    let is_memory_on_demand =
-        burrow_vmm::cloud_hypervisor::is_on_demand_restore_supported(version, jail.is_some());
+    let is_memory_on_demand = burrow_vmm::cloud_hypervisor::is_on_demand_restore_supported(version);
     if !is_memory_on_demand
         && args
             .hypervisors
@@ -906,7 +875,7 @@ fn cloud_hypervisor_config(
         tracing::warn!(
             version,
             "cloud hypervisor restores copy guest memory in before the guest runs: on-demand \
-             restores need Burrow's build of it and, for a jailed one, /dev/userfaultfd"
+             restores need Burrow's build of it and /dev/userfaultfd"
         );
     }
     Ok(burrow_vmm::CloudHypervisorConfig {
@@ -918,10 +887,10 @@ fn cloud_hypervisor_config(
     })
 }
 
-/// The hypervisors asked for whose binaries are here. One that is missing is
-/// left out rather than advertised: placement would send this node sandboxes
-/// it could only fail to start. A node offering none is refused: it could run
-/// nothing.
+/// The hypervisors asked for whose binaries are here. One that is missing,
+/// or Firecracker without its jailer, is left out rather than advertised:
+/// placement would send this node sandboxes it could only fail to start. A
+/// node offering none is refused: it could run nothing.
 fn offered_hypervisors(args: &ServeArgs) -> anyhow::Result<Vec<burrow_vmm::Hypervisor>> {
     let mut offered = Vec::new();
     for hypervisor in &args.hypervisors {
@@ -946,8 +915,15 @@ fn offered_hypervisors(args: &ServeArgs) -> anyhow::Result<Vec<burrow_vmm::Hyper
                 continue;
             }
         };
+        let jailer = args.jailer();
         if !bin.exists() {
             tracing::warn!(%hypervisor, bin = %bin.display(), "hypervisor binary missing; not offering it");
+        } else if *hypervisor == burrow_vmm::Hypervisor::Firecracker && !jailer.exists() {
+            tracing::error!(
+                jailer = %jailer.display(),
+                "firecracker runs only under its jailer, which is missing beside it; not \
+                 offering firecracker"
+            );
         } else if !offered.contains(hypervisor) {
             offered.push(*hypervisor);
         }
@@ -1191,10 +1167,10 @@ fn warn_if_firecracker_lacks_huge_pages(hypervisors: &[burrow_vmm::Hypervisor]) 
 }
 
 /// Warns when Firecracker is offered with `--firecracker-huge-pages false`.
-/// A resume over diff snapshots, sealed memory and, under `--jailer`, a
-/// create from a warm snapshot are served by the page-fault handler whatever
-/// `--lazy-memory` says, and filled a 4 KiB page per fault a large working
-/// set comes back a fault at a time: four million of them for 16 GiB.
+/// A resume over diff snapshots, sealed memory and a create from a warm
+/// snapshot are served by the page-fault handler, and filled a 4 KiB page
+/// per fault a large working set comes back a fault at a time: four million
+/// of them for 16 GiB.
 fn warn_if_huge_page_fill_is_off(hypervisors: &[burrow_vmm::Hypervisor], is_on: bool) {
     if !is_on && hypervisors.contains(&burrow_vmm::Hypervisor::Firecracker) {
         tracing::warn!(
@@ -2428,7 +2404,7 @@ fn private_dirs(args: &ServeArgs) -> Vec<PathBuf> {
         args.data_dir.join("build"),
     ]
     .into_iter()
-    .chain(args.jailer.as_ref().map(|_| args.chroot_base.clone()))
+    .chain(args.is_jailing().then(|| args.chroot_base.clone()))
     .collect()
 }
 
@@ -2488,7 +2464,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     refuse_0_1_state(&args.data_dir)?;
     refuse_0_3_state(
         &args.data_dir,
-        args.jailer.as_ref().map(|_| args.chroot_base.as_path()),
+        args.is_jailing().then_some(args.chroot_base.as_path()),
     )?;
     #[cfg(target_os = "linux")]
     refuse_old_kernel()?;
@@ -2498,9 +2474,9 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         restrict_to_owner(&dir);
     }
 
-    node_info.hole_probe = Some(probe_holes(match &args.jailer {
-        Some(_) => &args.chroot_base,
-        None => &args.data_dir,
+    node_info.hole_probe = Some(probe_holes(match args.is_jailing() {
+        true => &args.chroot_base,
+        false => &args.data_dir,
     }));
     warn_if_buffered_loop(&args.data_dir);
     #[cfg(target_os = "linux")]
@@ -2509,11 +2485,11 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         crate::hardening::warn_if_ksm_running(&hardening);
         node_info.hardening = Some(hardening);
     }
-    if args.jailer.is_some() {
+    if args.is_jailing() {
         warn_if_unlinkable(&args.data_dir, &args.chroot_base);
     }
-    let firecracker_exec = match &args.jailer {
-        Some(_) if args.firecracker.exists() => {
+    let firecracker_exec = match args.is_jailing() {
+        true if args.firecracker.exists() => {
             burrow_vmm::jail::stage_exec(&args.firecracker, &args.chroot_base).map_err(|err| {
                 anyhow::anyhow!(
                     "cannot stage {} for the jailer: {err}",
@@ -2549,6 +2525,9 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .into(),
     );
     let hypervisors = offered_hypervisors(&args)?;
+    if hypervisors.contains(&burrow_vmm::Hypervisor::Firecracker) {
+        burrow_net::netns::keep_ready(args.netns_pool);
+    }
     #[cfg(target_os = "macos")]
     let vz_version = burrow_vmm::vz::host_version();
     // Hashed once: every handshake compares the guest's agent against its
@@ -2703,9 +2682,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             match hypervisor {
                 burrow_vmm::Hypervisor::Firecracker => {
                     binaries.push(("firecracker".to_string(), args.firecracker.clone()));
-                    if let Some(jailer) = &args.jailer {
-                        binaries.push(("jailer".to_string(), jailer.clone()));
-                    }
+                    binaries.push(("jailer".to_string(), args.jailer()));
                 }
                 burrow_vmm::Hypervisor::CloudHypervisor => binaries.push((
                     "cloud-hypervisor".to_string(),
@@ -2787,7 +2764,6 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             },
             cgroup_root: Some(args.cgroup_root.clone()),
             is_resource_limits_required: !args.is_unlimited_resources_allowed,
-            is_memory_lazy: args.is_memory_lazy,
             jail: args.jail(),
             cloud_hypervisor: cloud_hypervisor_config(&args, &cloud_hypervisor_version)?,
             swtpm: args.swtpm.clone(),
@@ -3821,9 +3797,14 @@ mod tests {
             .serve
         };
         assert!(offered_hypervisors(&serve("/nonexistent/firecracker")).is_err());
-        let here = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let firecracker = dir.path().join("firecracker");
+        std::fs::write(&firecracker, "").unwrap();
+        // Firecracker without its jailer is not offered.
+        assert!(offered_hypervisors(&serve(firecracker.to_str().unwrap())).is_err());
+        std::fs::write(dir.path().join("jailer"), "").unwrap();
         assert_eq!(
-            offered_hypervisors(&serve(here.to_str().unwrap())).unwrap(),
+            offered_hypervisors(&serve(firecracker.to_str().unwrap())).unwrap(),
             vec![burrow_vmm::Hypervisor::Firecracker]
         );
     }

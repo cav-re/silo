@@ -88,9 +88,8 @@ pub struct CloudHypervisorConfig {
     pub bin: PathBuf,
     /// The edk2 build a guest without a kernel boots, Windows included.
     pub firmware: PathBuf,
-    /// Confines the VMM. `None` runs it as the daemon runs, root with the
-    /// host's filesystem in view.
-    pub jail: Option<ChJail>,
+    /// The jail the VMM runs in.
+    pub jail: ChJail,
     /// A restore fills guest memory on demand rather than copying it all in
     /// before the guest runs: [`is_on_demand_restore_supported`].
     pub is_memory_on_demand: bool,
@@ -102,11 +101,11 @@ pub struct CloudHypervisorConfig {
 
 /// Whether the Cloud Hypervisor that reports `version` can restore guest
 /// memory on demand here: Burrow's build from [`ON_DEMAND_PATCHES`] on, and,
-/// for a jailed VMM, which has no privilege to make a userfaultfd that serves
-/// KVM's faults itself, `/dev/userfaultfd` (Linux 6.1 and later) to bind in.
-pub fn is_on_demand_restore_supported(version: &str, is_jailed: bool) -> bool {
+/// as the jailed VMM has no privilege to make a userfaultfd that serves KVM's
+/// faults itself, `/dev/userfaultfd` (Linux 6.1 and later) to bind in.
+pub fn is_on_demand_restore_supported(version: &str) -> bool {
     patches(version).is_some_and(|count| count >= ON_DEMAND_PATCHES)
-        && (!is_jailed || Path::new(jail::USERFAULTFD).exists())
+        && Path::new(jail::USERFAULTFD).exists()
 }
 
 /// Whether the Cloud Hypervisor that reports `version` writes only the guest
@@ -153,7 +152,7 @@ pub struct ChVm {
     workdir: PathBuf,
     /// [`Self::workdir`] as the VMM sees it.
     vmm_workdir: PathBuf,
-    jail: Option<ChJail>,
+    jail: ChJail,
     /// What [`config::disk`] opens a hotplugged drive for, queues it on and
     /// limits it to.
     guest: Guest,
@@ -199,7 +198,7 @@ impl ChVm {
         let mut phases = crate::Phases::start();
         mount_scratch(&spec, &config)?;
         let mut vm_config = config::vm_config(&spec, &config, std::env::consts::ARCH)?;
-        jail::set_landlock(&mut vm_config, config.jail.is_some());
+        jail::set_landlock(&mut vm_config);
         // NICs are added once the VMM exists, each with its tap opened here.
         let nics = vm_config
             .as_object_mut()
@@ -250,14 +249,13 @@ impl ChVm {
         let started = Instant::now();
         let mut phases = crate::Phases::start();
         mount_scratch(&spec, &config)?;
-        let (restore_dir, vm_config, last_host_port, grant) =
-            unpack(&spec, config.jail.as_ref()).await?;
+        let (restore_dir, vm_config, last_host_port, grant) = unpack(&spec, &config.jail).await?;
         phases.mark("unpack");
         let read_only = jail::absolute_paths(&vm_config);
         if let Some(tpm) = &spec.devices.tpm {
             crate::swtpm::start(tpm, false).await?;
         }
-        let source = jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?.join(&restore_dir);
+        let source = Path::new(jail::VMM_WORKDIR).join(&restore_dir);
         let source_url = format!("file://{}", source.display());
         let spawned = Self::spawn(&spec, &config, read_only, &mut phases).await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
@@ -313,28 +311,23 @@ impl ChVm {
         tokio::fs::create_dir_all(&spec.workdir).await?;
         crate::guest::clear_stale_sockets(&spec.workdir).await?;
         remove_if_present(&spec.workdir.join(CONSOLE_SOCK)).await?;
-        let console = capture_console(&spec.workdir, config.jail.as_ref()).await?;
+        let console = capture_console(&spec.workdir, &config.jail).await?;
         let socket = spec.workdir.join(API_SOCK);
         remove_if_present(&socket).await?;
         crate::vsock::track_ports(&spec.workdir.join(VSOCK_UDS), 0);
 
         let api_socket = format!("path={API_SOCK}");
         let vmm_args: Vec<String> = vec!["--api-socket".into(), api_socket];
-        let (program, args): (&Path, Vec<std::ffi::OsString>) = match &config.jail {
-            None => (&config.bin, vmm_args.into_iter().map(Into::into).collect()),
-            Some(jail) => (
-                &jail.helper,
-                jail::Plan {
-                    workdir: std::path::absolute(&spec.workdir)?,
-                    uid: jail.uid,
-                    gid: jail.gid,
-                    read_only,
-                    program: config.bin.clone(),
-                    args: vmm_args,
-                }
-                .helper_args(),
-            ),
-        };
+        let args = jail::Plan {
+            workdir: std::path::absolute(&spec.workdir)?,
+            uid: config.jail.uid,
+            gid: config.jail.gid,
+            read_only,
+            file_size: crate::rlimit::file_size_limit(spec),
+            program: config.bin.clone(),
+            args: vmm_args,
+        }
+        .helper_args();
         let cgroup = Cgroup::for_vm(
             spec.cgroup_root.as_deref(),
             &spec.vm_id,
@@ -350,7 +343,7 @@ impl ChVm {
         let log = spec.workdir.join(VMM_LOG);
         phases.mark("prespawn");
         let spawned = crate::child::spawn_logged(
-            program,
+            &config.jail.helper,
             &args,
             &spec.workdir,
             cgroup.as_ref().map(Cgroup::path),
@@ -361,7 +354,7 @@ impl ChVm {
             api: UnixHttp::new(socket.clone()),
             process: VmmProcess::new(spawned?, Output::Log(log), cgroup),
             workdir: spec.workdir.clone(),
-            vmm_workdir: jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?,
+            vmm_workdir: jail::VMM_WORKDIR.into(),
             jail: config.jail.clone(),
             guest: spec.guest,
             vcpus: spec.cpu.vcpus,
@@ -396,15 +389,15 @@ impl ChVm {
         if let Some(console) = &self.console {
             console.abort();
         }
-        match (&self.jail, self.process.pid()) {
-            (Some(_), Some(pid)) => {
+        match self.process.pid() {
+            Some(pid) => {
                 let _ = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(pid as i32),
                     nix::sys::signal::Signal::SIGTERM,
                 );
                 let _ = self.process.wait().await;
             }
-            _ => {
+            None => {
                 let _ = self.process.kill().await;
             }
         }
@@ -414,6 +407,14 @@ impl ChVm {
         if self.seal.is_some() {
             crate::scratch::unmount(&self.workdir);
         }
+    }
+
+    /// Lets the VMM, the helper's one child, write `bytes` more.
+    fn grow_file_size(&self, bytes: u64) -> Result<()> {
+        if let Some(helper) = self.process.pid() {
+            crate::rlimit::grow_file_size(crate::rlimit::only_child(helper)?, bytes)?;
+        }
+        Ok(())
     }
 
     /// Adds a NIC to a VM that exists but has not booted, handing over its
@@ -585,11 +586,7 @@ impl Driver for ChVm {
         let workdir = crate::beneath::Dir::open(&self.workdir)?;
         workdir.remove_dir_all(&relative)?;
         workdir.create_dir(&relative, 0o700)?;
-        workdir.own(
-            &relative,
-            self.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
-            0o700,
-        )?;
+        workdir.own(&relative, Some((self.jail.uid, self.jail.gid)), 0o700)?;
         let raised = self
             .seal
             .as_ref()
@@ -654,9 +651,8 @@ impl Driver for ChVm {
 
     /// Hands this VM, restored to wait paused, to the sandbox whose working
     /// directory its own was just renamed to, with its key for the snapshots
-    /// the VM writes. A jailed VMM sees the directory at the same
-    /// path whatever it is called, and an unjailed one by its working
-    /// directory, which moved with it.
+    /// the VM writes. The jailed VMM sees the directory at the same path
+    /// whatever it is called.
     fn move_to(
         &mut self,
         workdir: PathBuf,
@@ -672,7 +668,7 @@ impl Driver for ChVm {
         if let Some(console) = &self.console {
             console.move_to(&workdir);
         }
-        self.vmm_workdir = jail::vmm_workdir(&workdir, self.jail.as_ref())?;
+        self.vmm_workdir = jail::VMM_WORKDIR.into();
         self.workdir = workdir;
         self.seal = seal;
         Ok(())
@@ -699,6 +695,8 @@ impl Driver for ChVm {
     /// Attaches a drive to the running guest, which sees it once it rescans
     /// its PCI bus.
     async fn attach_drive(&self, drive: &DriveSpec) -> Result<()> {
+        let size = std::fs::metadata(self.workdir.join(&drive.path))?.len();
+        self.grow_file_size(size)?;
         self.api
             .call(
                 Method::PUT,
@@ -712,6 +710,7 @@ impl Driver for ChVm {
     /// Resizes a disk under the running guest, which Cloud Hypervisor tells
     /// it of with a config change.
     async fn resize_disk(&self, id: &str, bytes: u64) -> Result<()> {
+        self.grow_file_size(bytes)?;
         self.api
             .put(
                 "/api/v1/vm.resize-disk",
@@ -844,10 +843,10 @@ async fn without_tpm_on_error(spec: &MachineSpec, spawned: Result<ChVm>) -> Resu
 /// clear. Memory in the clear, a warm snapshot's, is on disk already.
 ///
 /// Landlock follows this VMM rather than the one snapshotted: its rules name
-/// the jail's paths, which a VMM run unjailed does not have.
+/// the jail's paths.
 async fn unpack(
     spec: &MachineSpec,
-    jail: Option<&ChJail>,
+    jail: &ChJail,
 ) -> Result<(String, Value, u32, Option<crate::acl::Grant>)> {
     let workdir = crate::beneath::Dir::open(&spec.workdir)?;
     let packed: Packed = serde_json::from_slice(&workdir.read(STATE_FILE)?)?;
@@ -857,7 +856,7 @@ async fn unpack(
     restamp_clock(&mut state, now.map_or(0, |now| now.as_nanos() as u64));
     let mut vm_config = packed.config;
     config::retarget(&mut vm_config, spec)?;
-    jail::set_landlock(&mut vm_config, jail.is_some());
+    jail::set_landlock(&mut vm_config);
     let mut written = vm_config.clone();
     jail::address_nics(&mut written);
     let memory = spec.workdir.join(MEMORY_FILE);
@@ -880,30 +879,21 @@ async fn unpack(
     // A warm snapshot's memory is shared by every sandbox restored from it,
     // and only burrowd may open it.
     let memory_file = workdir.pin(MEMORY_FILE)?;
-    let shared = match jail {
-        Some(jail)
-            if !is_sealed
-                && std::os::unix::fs::MetadataExt::uid(&memory_file.metadata()?) != jail.uid =>
-        {
-            Some(jail)
-        }
-        _ => None,
-    };
+    let is_shared =
+        !is_sealed && std::os::unix::fs::MetadataExt::uid(&memory_file.metadata()?) != jail.uid;
     if is_sealed {
         let (memory, ranges) = (memory.clone(), ranges.path().to_path_buf());
         let keys = spec.restore.memory.keys.clone();
         tokio::task::spawn_blocking(move || crate::sealed::unseal(&memory, &keys, &ranges))
             .await
             .map_err(std::io::Error::other)??;
-    } else if shared.is_none() {
+    } else if !is_shared {
         memory_file.link_to(ranges.path())?;
     }
-    if let Some(jail) = jail {
-        own(&dir, jail)?;
-    }
-    let grant = match shared {
-        Some(jail) => share(memory, memory_file, ranges, jail).await?,
-        None => None,
+    own(&dir, jail)?;
+    let grant = match is_shared {
+        true => share(memory, memory_file, ranges, jail).await?,
+        false => None,
     };
     Ok((relative, vm_config, last_host_port, grant))
 }
@@ -947,7 +937,7 @@ fn mount_scratch(spec: &MachineSpec, config: &CloudHypervisorConfig) -> Result<(
     if spec.seal.is_some() {
         crate::scratch::mount(
             &spec.workdir,
-            config.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
+            Some((config.jail.uid, config.jail.gid)),
             u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64,
         )?;
     }
@@ -1110,14 +1100,11 @@ async fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 /// Last `n` lines of a log, for diagnostics.
-/// Makes the FIFO the VMM writes the guest's console to, owned by the jail
-/// where there is one, and starts copying it into the console log. Opened for
+/// Makes the FIFO the VMM writes the guest's console to, owned by the jail,
+/// and starts copying it into the console log. Opened for
 /// writing too, so the copy does not end each time a VMM closes its end.
 #[cfg(target_os = "linux")]
-async fn capture_console(
-    workdir: &Path,
-    jail: Option<&ChJail>,
-) -> Result<Option<crate::console::Capture>> {
+async fn capture_console(workdir: &Path, jail: &ChJail) -> Result<Option<crate::console::Capture>> {
     use std::os::unix::ffi::OsStrExt as _;
     let path = workdir.join(CONSOLE_PIPE);
     remove_if_present(&path).await?;
@@ -1128,7 +1115,7 @@ async fn capture_console(
         return Err(std::io::Error::last_os_error().into());
     }
     let dir = crate::beneath::Dir::open(workdir)?;
-    dir.own(CONSOLE_PIPE, jail.map(|jail| (jail.uid, jail.gid)), 0o600)?;
+    dir.own(CONSOLE_PIPE, Some((jail.uid, jail.gid)), 0o600)?;
     let fifo = dir.open_with(
         CONSOLE_PIPE,
         nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_NONBLOCK,
@@ -1141,7 +1128,7 @@ async fn capture_console(
 #[cfg(not(target_os = "linux"))]
 async fn capture_console(
     _workdir: &Path,
-    _jail: Option<&ChJail>,
+    _jail: &ChJail,
 ) -> Result<Option<crate::console::Capture>> {
     Ok(None)
 }
@@ -1174,8 +1161,8 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(
-                is_on_demand_restore_supported(version, false),
-                is_supported,
+                is_on_demand_restore_supported(version),
+                is_supported && Path::new("/dev/userfaultfd").exists(),
                 "{version}"
             );
         }
@@ -1191,16 +1178,6 @@ mod tests {
         ] {
             assert_eq!(is_snapshot_resident_only(version), is_resident, "{version}");
         }
-    }
-
-    /// A jailed VMM gets its userfaultfd from the device node bound into the
-    /// jail, so a host without one restores by copy.
-    #[test]
-    fn a_jailed_on_demand_restore_needs_the_userfaultfd_device() {
-        assert_eq!(
-            is_on_demand_restore_supported("v54.1-burrow.10+0123abcd", true),
-            Path::new("/dev/userfaultfd").exists()
-        );
     }
 
     #[test]

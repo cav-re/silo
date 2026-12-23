@@ -17,7 +17,8 @@ use burrow_vmm::{
 
 #[derive(Args, Clone)]
 pub struct VmBootArgs {
-    /// Directory holding the kernel and rootfs; also the VM's working dir.
+    /// Directory holding the kernel and rootfs. Each VM runs jailed in
+    /// `jail/<hypervisor>/<id>/root` under it, with both linked in.
     #[arg(long, default_value = "/var/lib/burrow/dev-vm")]
     pub workdir: PathBuf,
     /// Kernel filename, relative to --workdir.
@@ -36,10 +37,10 @@ pub struct VmBootArgs {
     /// The edk2 build Cloud Hypervisor boots a guest without a kernel from.
     #[arg(long, default_value = burrow_vmm::cloud_hypervisor::DEFAULT_FIRMWARE)]
     pub cloud_hypervisor_firmware: PathBuf,
-    /// Run Cloud Hypervisor in burrowd's jail as this uid and gid, as
-    /// `serve --jailer` does. The working directory becomes the jail's.
-    #[arg(long)]
-    pub jail_uid: Option<u32>,
+    /// The uid and gid the VMM runs as, jailed as `serve` jails it under
+    /// `<workdir>/jail`.
+    #[arg(long, default_value_t = 1_400_000)]
+    pub jail_uid: u32,
     #[arg(long, default_value_t = 1)]
     pub vcpus: u32,
     #[arg(long, default_value_t = 512)]
@@ -65,11 +66,41 @@ impl VmBootArgs {
         burrow_vmm::Guest::LINUX.agent_timeout_at_least(Duration::from_secs(self.timeout))
     }
 
-    fn spec(&self, vm_id: impl Into<String>) -> MachineSpec {
+    fn layout(&self) -> burrow_vmm::JailLayout {
+        burrow_vmm::JailLayout {
+            chroot_base: self.workdir.join("jail"),
+        }
+    }
+
+    /// The jail `vm_id` runs in, as its working directory.
+    fn vm_dir(&self, vm_id: &str) -> PathBuf {
+        self.layout().chroot_for(self.hypervisor, vm_id)
+    }
+
+    /// A VM jailed in [`Self::vm_dir`], with the kernel and root filesystem
+    /// linked in and the directory handed to the jail's uid.
+    async fn spec(&self, vm_id: &str) -> anyhow::Result<MachineSpec> {
+        let dir = self.vm_dir(vm_id);
+        tokio::fs::create_dir_all(&dir).await?;
+        for file in [&self.kernel, &self.rootfs] {
+            let target = dir.join(file);
+            if !tokio::fs::try_exists(&target).await.unwrap_or(false) {
+                tokio::fs::hard_link(self.workdir.join(file), &target).await?;
+            }
+        }
+        let owner = (self.jail_uid, self.jail_uid);
+        let shared = [self.kernel.clone(), self.rootfs.clone()].into();
+        crate::sandbox::storage::grant_to_jail(&dir, owner, &shared).await?;
         let backend = match self.hypervisor {
             Hypervisor::Firecracker => Backend::Firecracker(FirecrackerConfig {
                 bin: self.firecracker.clone(),
-                jail: None,
+                jail: burrow_vmm::Jail {
+                    jailer: self.firecracker.with_file_name("jailer"),
+                    layout: self.layout(),
+                    uid: self.jail_uid,
+                    gid: self.jail_uid,
+                    netns: Some(std::sync::Arc::new(burrow_net::netns::empty()?)),
+                },
                 io_engine: Default::default(),
                 is_huge_page_fill_enabled: true,
                 is_pci_enabled: false,
@@ -77,11 +108,7 @@ impl VmBootArgs {
             Hypervisor::CloudHypervisor => Backend::CloudHypervisor(CloudHypervisorConfig {
                 bin: self.cloud_hypervisor.clone(),
                 firmware: self.cloud_hypervisor_firmware.clone(),
-                jail: self.jail_uid.map(|uid| burrow_vmm::ChJail {
-                    helper: "/proc/self/exe".into(),
-                    uid,
-                    gid: uid,
-                }),
+                jail: burrow_vmm::ChJail::new(self.jail_uid, self.jail_uid)?,
                 is_memory_on_demand: false,
                 is_snapshot_resident_only: true,
             }),
@@ -92,7 +119,7 @@ impl VmBootArgs {
             #[cfg(not(target_os = "macos"))]
             Hypervisor::Vz => unreachable!("vz runs on macOS only"),
         };
-        let mut spec = MachineSpec::new(vm_id, &self.workdir, backend);
+        let mut spec = MachineSpec::new(vm_id, &dir, backend);
         // A dev box often has no delegated cgroup, and these runs are not
         // what limits are for.
         spec.cgroup_root = None;
@@ -107,7 +134,7 @@ impl VmBootArgs {
             burrow_vmm::DEFAULT_BOOT_ARGS,
             self.extra_boot_args
         ));
-        spec
+        Ok(spec)
     }
 
     /// The dev kernel with `cmdline`.
@@ -169,7 +196,7 @@ pub async fn run(args: VmBootArgs) -> anyhow::Result<()> {
 
     for iteration in 1..=args.repeat {
         let started = std::time::Instant::now();
-        let vm = Vm::boot(args.spec(format!("devvm-{iteration}"))).await?;
+        let vm = Vm::boot(args.spec(&format!("devvm-{iteration}")).await?).await?;
 
         match wait_for_console(
             &vm,
@@ -226,7 +253,7 @@ fn median(values: &mut [u64]) -> u64 {
 /// proves the agent comes up as PID 1, that the hybrid-vsock handshake works,
 /// and that gRPC rides over it.
 pub async fn agent_boot(args: VmBootArgs) -> anyhow::Result<()> {
-    let mut spec = args.spec("agenttest");
+    let mut spec = args.spec("agenttest").await?;
     spec.devices.drives = vec![DriveSpec::root_ro(&args.rootfs)];
     spec.devices.is_vsock_enabled = true;
     spec.boot = args.boot(format!(
@@ -290,7 +317,7 @@ pub async fn agent_exec(args: VmBootArgs, cmd: Vec<String>) -> anyhow::Result<()
 
 /// Boots a VM running the agent rootfs and waits for the agent to accept.
 async fn boot_agent_vm(args: &VmBootArgs, id: &str) -> anyhow::Result<Vm> {
-    let mut spec = args.spec(id);
+    let mut spec = args.spec(id).await?;
     spec.devices.is_vsock_enabled = true;
     spec.boot = args.boot(format!(
         "{} root=/dev/vda ro init=/usr/bin/burrow-guest {}",
@@ -384,18 +411,21 @@ pub async fn clone_divergence(args: VmBootArgs) -> anyhow::Result<()> {
     let memory = layout
         .memory
         .ok_or_else(|| anyhow::anyhow!("this hypervisor keeps no memory file to compare"))?;
-    let mem_path = args.workdir.join(memory);
+    let base_dir = args.vm_dir("clonebase");
+    let mem_path = base_dir.join(memory);
     let mem_before = file_digest(&mem_path).await?;
 
     let mut before = Vec::new();
     let mut after = Vec::new();
 
     for name in ["clone-a", "clone-b"] {
-        let dir = args.workdir.join(name);
-        link_clone(&args.workdir, &dir, &[layout.state, memory, &args.rootfs]).await?;
-
-        let mut spec = args.spec(name);
-        spec.workdir = dir;
+        link_clone(
+            &base_dir,
+            &args.vm_dir(name),
+            &[layout.state, memory, &args.rootfs, &args.kernel],
+        )
+        .await?;
+        let mut spec = args.spec(name).await?;
         spec.devices.is_vsock_enabled = true;
         let vm = Vm::restore(spec, true).await?;
         vm.wait_for_vsock(crate::guestconn::AGENT_PORT, args.agent_timeout())
@@ -501,7 +531,7 @@ async fn link_clone(
 /// the burrow agent as init will see; anything above it is image cost, not
 /// hypervisor cost.
 pub async fn boot_floor(args: VmBootArgs) -> anyhow::Result<()> {
-    let mut spec = args.spec("floortest");
+    let mut spec = args.spec("floortest").await?;
     spec.boot = args.boot(format!(
         "{} root=/dev/vda ro init=/bin/sh {}",
         burrow_vmm::DEFAULT_BOOT_ARGS,
@@ -552,7 +582,7 @@ pub async fn boot_floor(args: VmBootArgs) -> anyhow::Result<()> {
 /// which is the property the whole pause/resume design rests on.
 pub async fn snapshot_roundtrip(args: VmBootArgs) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
-    let mut vm = Vm::boot(args.spec("snaptest")).await?;
+    let mut vm = Vm::boot(args.spec("snaptest").await?).await?;
     let ready = wait_for_console(
         &vm,
         &args.ready_marker,
@@ -581,7 +611,7 @@ pub async fn snapshot_roundtrip(args: VmBootArgs) -> anyhow::Result<()> {
     vm.kill().await?;
 
     let restore_start = std::time::Instant::now();
-    let mut vm = Vm::restore(args.spec("snaptest"), true).await?;
+    let mut vm = Vm::restore(args.spec("snaptest").await?, true).await?;
     println!("restored in {}ms", restore_start.elapsed().as_millis());
 
     // The restored shell should still hold $SECRET from before the snapshot.

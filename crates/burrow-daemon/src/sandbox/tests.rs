@@ -111,6 +111,11 @@ async fn memory_restores_only_under_the_build_that_wrote_it() {
 /// sandbox's, is discarded on resume and the sandbox boots on its disk.
 #[tokio::test]
 async fn a_suspended_sandbox_with_unrestorable_memory_boots_on_its_disk() {
+    // The resume hands the jail its files, which only root can.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
     let mut manager = manager().await;
     manager.config_mut().firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
     let workdir = std::env::temp_dir().join(format!(
@@ -1082,12 +1087,26 @@ pub(crate) async fn manager() -> SandboxManager {
             command_log_rotation: Default::default(),
             cgroup_root: None,
             is_resource_limits_required: false,
-            is_memory_lazy: false,
-            jail: None,
+            jail: crate::sandbox::JailConfig {
+                jailer: "/nonexistent/jailer".into(),
+                layout: burrow_vmm::JailLayout {
+                    chroot_base: temp.path().join("jail"),
+                },
+                uids: burrow_vmm::UidRange {
+                    base: std::os::unix::fs::MetadataExt::uid(
+                        &std::fs::metadata(temp.path()).unwrap(),
+                    ),
+                    count: burrow_net::ipam::MAX_ADDRESSES,
+                },
+            },
             cloud_hypervisor: burrow_vmm::CloudHypervisorConfig {
                 bin: "/nonexistent/cloud-hypervisor".into(),
                 firmware: burrow_vmm::cloud_hypervisor::DEFAULT_FIRMWARE.into(),
-                jail: None,
+                jail: burrow_vmm::ChJail {
+                    helper: "/proc/self/exe".into(),
+                    uid: 1_400_000,
+                    gid: 1_400_000,
+                },
                 is_memory_on_demand: false,
                 is_snapshot_resident_only: false,
             },
@@ -2341,7 +2360,15 @@ pub(super) fn running(id: &str) -> Arc<RunningSandbox> {
             &workdir,
             burrow_vmm::Backend::Firecracker(burrow_vmm::FirecrackerConfig {
                 bin: "/nonexistent/firecracker".into(),
-                jail: None,
+                jail: burrow_vmm::Jail {
+                    jailer: "/nonexistent/jailer".into(),
+                    layout: burrow_vmm::JailLayout {
+                        chroot_base: "/nonexistent/jail".into(),
+                    },
+                    uid: 1_400_000,
+                    gid: 1_400_000,
+                    netns: None,
+                },
                 io_engine: Default::default(),
                 is_huge_page_fill_enabled: true,
                 is_pci_enabled: false,
@@ -2771,12 +2798,31 @@ pub(super) async fn under_fake_vmm(
     )
     .unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Runs what follows its `--` as the jailer would exec firecracker.
+    let jailer = workdir.join("jailer");
+    std::fs::write(
+        &jailer,
+        format!(
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec '{}' \"$@\"\n",
+            bin.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&jailer, std::fs::Permissions::from_mode(0o755)).unwrap();
     let sandbox = Arc::new(sandbox_in(workdir.clone()));
     let spec = {
         let mut spec = sandbox.spec.lock().unwrap();
         spec.backend = burrow_vmm::Backend::Firecracker(burrow_vmm::FirecrackerConfig {
             bin,
-            jail: None,
+            jail: burrow_vmm::Jail {
+                jailer,
+                layout: burrow_vmm::JailLayout {
+                    chroot_base: "/nonexistent/jail".into(),
+                },
+                uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&workdir).unwrap()),
+                gid: std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(&workdir).unwrap()),
+                netns: Some(Arc::new(std::fs::File::open("/dev/null").unwrap().into())),
+            },
             io_engine: Default::default(),
             is_huge_page_fill_enabled: true,
             is_pci_enabled: false,
@@ -3542,7 +3588,15 @@ fn sandbox_in(workdir: std::path::PathBuf) -> RunningSandbox {
             &workdir,
             burrow_vmm::Backend::Firecracker(burrow_vmm::FirecrackerConfig {
                 bin: "/nonexistent/firecracker".into(),
-                jail: None,
+                jail: burrow_vmm::Jail {
+                    jailer: "/nonexistent/jailer".into(),
+                    layout: burrow_vmm::JailLayout {
+                        chroot_base: "/nonexistent/jail".into(),
+                    },
+                    uid: 1_400_000,
+                    gid: 1_400_000,
+                    netns: None,
+                },
                 io_engine: Default::default(),
                 is_huge_page_fill_enabled: true,
                 is_pci_enabled: false,

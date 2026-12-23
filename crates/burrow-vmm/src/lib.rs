@@ -26,6 +26,7 @@ mod http;
 pub mod jail;
 pub mod probe;
 mod process;
+mod rlimit;
 mod snapfile;
 mod spec;
 mod vsock;

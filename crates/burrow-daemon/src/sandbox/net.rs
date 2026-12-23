@@ -69,6 +69,26 @@ pub(super) struct Publics {
 
 pub(super) type PeeringsByGuest = HashMap<std::net::Ipv4Addr, Vec<burrow_net::policy::Peering>>;
 
+/// Makes the tap called `name` for a VM under `hypervisor` holding `lease`:
+/// in a network namespace of the VM's own for Firecracker, which opens it by
+/// name, and on the host for Cloud Hypervisor, which is handed it open.
+pub(crate) async fn create_tap_named(
+    name: &str,
+    lease: &Lease,
+    hypervisor: Hypervisor,
+    owner: Option<(u32, u32)>,
+) -> burrow_net::Result<String> {
+    match (hypervisor, owner) {
+        (Hypervisor::Firecracker, Some(owner)) => {
+            burrow_net::netns::create(name, lease, owner).await
+        }
+        _ => {
+            let is_multi_queue = hypervisor.capabilities().is_tap_multi_queue;
+            tap::create_named(name, lease, is_multi_queue, owner).await
+        }
+    }
+}
+
 /// A sandbox's declared egress mode. An unset policy means no egress: a
 /// sandbox that never stated what it needs gets nothing, rather than
 /// inheriting whatever the default happens to be.
@@ -193,7 +213,7 @@ impl Net {
         hypervisor: Hypervisor,
         owner: Option<(u32, u32)>,
     ) -> burrow_net::Result<String> {
-        tap::create(lease, hypervisor.capabilities().is_tap_multi_queue, owner).await
+        create_tap_named(&tap::tap_name(lease), lease, hypervisor, owner).await
     }
 
     /// Removes a sandbox's tap.
@@ -1072,14 +1092,12 @@ impl Net {
                 pool.cidr6()
             ));
         }
-        if let Some(jail) = &self.config.jail
-            && pool.addresses() > jail.uids.count
-        {
+        if pool.addresses() > self.config.jail.uids.count {
             return Err(format!(
                 "the pool {} has {} addresses, more than --jail-uid-count {} gives VMMs uids for",
                 pool.cidr(),
                 pool.addresses(),
-                jail.uids.count
+                self.config.jail.uids.count
             ));
         }
         let mut depended = self.denied_addresses();

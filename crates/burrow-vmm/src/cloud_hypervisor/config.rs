@@ -272,8 +272,7 @@ pub(crate) fn vm_config(
         "console": console,
     });
     if spec.devices.console == crate::ConsoleSpec::Interactive {
-        let socket = super::jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?
-            .join(super::CONSOLE_SOCK);
+        let socket = std::path::Path::new(super::jail::VMM_WORKDIR).join(super::CONSOLE_SOCK);
         for device in ["serial", "console"] {
             if vm[device]["mode"] == "File" {
                 vm[device] = json!({ "mode": "Socket", "socket": socket });
@@ -487,7 +486,11 @@ mod tests {
         CloudHypervisorConfig {
             bin: "/usr/local/bin/cloud-hypervisor".into(),
             firmware: DEFAULT_FIRMWARE.into(),
-            jail: None,
+            jail: crate::ChJail {
+                helper: "/proc/self/exe".into(),
+                uid: 65534,
+                gid: 65534,
+            },
             is_memory_on_demand: false,
             is_snapshot_resident_only: false,
         }
@@ -677,15 +680,9 @@ mod tests {
         assert_eq!(arm["serial"]["mode"], "Off");
         assert_eq!(
             arm["console"],
-            json!({ "mode": "Socket", "socket": "/var/lib/burrow/sandboxes/sbx_1/console.sock" })
+            json!({ "mode": "Socket", "socket": "/work/console.sock" })
         );
-        let mut jailed = config();
-        jailed.jail = Some(crate::ChJail {
-            helper: "/proc/self/exe".into(),
-            uid: 65534,
-            gid: 65534,
-        });
-        let x86 = vm_config(&spec, &jailed, "x86_64").unwrap();
+        let x86 = vm_config(&spec, &config(), "x86_64").unwrap();
         assert_eq!(x86["serial"]["socket"], "/work/console.sock");
         assert_eq!(x86["console"]["mode"], "Off");
     }

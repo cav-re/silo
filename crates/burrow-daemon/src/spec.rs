@@ -5,7 +5,7 @@ use std::path::Path;
 
 use burrow_net::Lease;
 use burrow_proto::common::v1 as common;
-use burrow_vmm::{DriveSpec, Hypervisor, HypervisorExt, MachineSpec, NetSpec, TpmSpec};
+use burrow_vmm::{DriveSpec, Hypervisor, MachineSpec, NetSpec, TpmSpec};
 
 use crate::sandbox::NodeConfig;
 use crate::warm::Shape;
@@ -69,7 +69,6 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
     if let Some(net) = spec.devices.net.as_mut() {
         net.bandwidth = sandbox.bandwidth;
     }
-    let capabilities = hypervisor.capabilities();
     spec.cpu.vcpus = resources.vcpus.max(1);
     // What the VM booted with, which a restore must describe too.
     spec.cpu.max_vcpus = resources.max_vcpus;
@@ -92,8 +91,6 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
         resources.max_mem_mib,
     );
     confine(&mut spec, config, resources, mem_mib);
-    // Only consulted on restore; a cold boot has no memory file to serve.
-    spec.restore.memory.is_lazy = config.is_memory_lazy && capabilities.is_lazy_memory_supported;
     // Required for diff snapshots, and only useful for them. It costs a
     // little guest write performance, which is a good trade against
     // writing the whole of memory on every suspend.
@@ -243,8 +240,17 @@ fn base(config: &NodeConfig, guest: &Guest) -> MachineSpec {
         .drives
         .extend(crate::datadisk::drives(guest.root.data_disks));
     spec.devices.is_vsock_enabled = true;
+    // Firecracker opens its tap by name inside the namespace that holds it,
+    // where it has the same name for every VM.
+    let tap = match &mut spec.backend {
+        burrow_vmm::Backend::Firecracker(firecracker) => {
+            firecracker.jail.netns = burrow_net::netns::handle(guest.tap);
+            burrow_net::netns::TAP
+        }
+        _ => guest.tap,
+    };
     spec.devices.net = Some(NetSpec {
-        tap: guest.tap.to_string(),
+        tap: tap.to_string(),
         guest_mac: Some(guest.lease.guest_mac()),
         bandwidth: Default::default(),
     });
@@ -427,7 +433,15 @@ mod tests {
         [
             burrow_vmm::Backend::Firecracker(burrow_vmm::FirecrackerConfig {
                 bin: "/nonexistent/firecracker".into(),
-                jail: None,
+                jail: burrow_vmm::Jail {
+                    jailer: "/nonexistent/jailer".into(),
+                    layout: burrow_vmm::JailLayout {
+                        chroot_base: "/nonexistent/jail".into(),
+                    },
+                    uid: 1_400_000,
+                    gid: 1_400_000,
+                    netns: None,
+                },
                 io_engine: Default::default(),
                 is_huge_page_fill_enabled: false,
                 is_pci_enabled: true,
@@ -435,7 +449,11 @@ mod tests {
             burrow_vmm::Backend::CloudHypervisor(burrow_vmm::CloudHypervisorConfig {
                 bin: "/nonexistent/cloud-hypervisor".into(),
                 firmware: "/nonexistent/firmware.fd".into(),
-                jail: None,
+                jail: burrow_vmm::ChJail {
+                    helper: "/proc/self/exe".into(),
+                    uid: 1_400_000,
+                    gid: 1_400_000,
+                },
                 is_memory_on_demand: false,
                 is_snapshot_resident_only: false,
             }),

@@ -1062,11 +1062,11 @@ pub async fn build_warm_snapshot(
         .await
         .map_err(|err| Status::internal(format!("warm dir: {err}")))?;
 
-    // Under the jailer the VM's files have to live in the chroot the jailer
-    // builds, which is fixed by the vm id and is not the staging directory the
+    // A jailed VM's files have to live in the chroot its jail is built in,
+    // which is fixed by the vm id and is not the staging directory the
     // snapshot is published from. So the VM runs there and its products are
-    // moved into the staging directory afterwards; without the jailer the two
-    // are the same place and nothing moves.
+    // moved into the staging directory afterwards; for vz, which is not
+    // jailed, the two are the same place and nothing moves.
     let vm_id = format!("warm-{}", template.get(..16).unwrap_or(template));
     let run_dir = match config.jail_for(hypervisor) {
         Some(jail) => jail.chroot_for(hypervisor, &vm_id),
@@ -1129,10 +1129,10 @@ pub async fn build_warm_snapshot(
     // A throwaway lease: the address only has to be valid enough for the guest
     // to finish booting, and every clone is re-addressed on resume anyway.
     burrow_net::tap::delete(WARM_TAP).await;
-    let tap = burrow_net::tap::create_named(
+    let tap = crate::sandbox::create_tap_named(
         WARM_TAP,
         &lease,
-        hypervisor.capabilities().is_tap_multi_queue,
+        hypervisor,
         config.jail_owner(hypervisor, lease.index),
     )
     .await
@@ -1543,10 +1543,10 @@ async fn profile_restore(
             .map_err(|err| Status::internal(format!("preparing the profiling jail: {err}")))?;
     }
     burrow_net::tap::delete(WARM_TAP).await;
-    let tap = burrow_net::tap::create_named(
+    let tap = crate::sandbox::create_tap_named(
         WARM_TAP,
         &lease,
-        hypervisor.capabilities().is_tap_multi_queue,
+        hypervisor,
         config.jail_owner(hypervisor, lease.index),
     )
     .await
