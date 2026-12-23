@@ -277,6 +277,12 @@ pub struct RestoreMemory {
     /// Serve guest memory lazily instead of letting the kernel page the whole
     /// memory file in.
     pub is_lazy: bool,
+    /// Copy every page the chain defines into the guest's memory before it
+    /// runs, in parallel and on huge pages, and leave the memory to the
+    /// kernel from then on: the guest takes no fault on its way back to its
+    /// working set. Ignored while a layer is still arriving, which is served
+    /// lazily, and wherever lazy memory is not supported.
+    pub is_filled: bool,
     /// Memory files to restore from, oldest first: a full base followed by any
     /// diff snapshots layered over it. Empty means the conventional memory
     /// file alone. More than one entry forces the page-fault handler on,

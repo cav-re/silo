@@ -4192,6 +4192,7 @@ fn available_memory_mib() -> u64 {
 /// the kernel serves memory more cheaply.
 fn record_working_set(spec: &mut MachineSpec, is_stored: bool) {
     let is_served = spec.restore.memory.is_lazy
+        || spec.restore.memory.is_filled
         || spec.restore.memory.chain.len() > 1
         || spec.restore.memory.prefetch.is_some()
         || spec.restore.memory.source.is_some();

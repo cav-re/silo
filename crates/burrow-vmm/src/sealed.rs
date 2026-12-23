@@ -216,6 +216,31 @@ impl SealedFile {
         Ok(())
     }
 
+    /// Asks the disk to start reading the pages of `[offset, offset + len)`
+    /// and their tags, without waiting for it.
+    #[cfg(target_os = "linux")]
+    pub fn advise(&self, offset: u64, len: u64) {
+        use std::os::fd::AsRawFd as _;
+        let fd = self.file.as_raw_fd();
+        let first = offset / PAGE;
+        let tags = len.div_ceil(PAGE) * TAG_BYTES as u64;
+        // SAFETY: plain integers; the advice changes nothing read.
+        unsafe {
+            libc::posix_fadvise(
+                fd,
+                (HEADER + offset) as _,
+                len as _,
+                libc::POSIX_FADV_WILLNEED,
+            );
+            libc::posix_fadvise(
+                fd,
+                (self.header.tags_at() + first * TAG_BYTES as u64) as _,
+                tags as _,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
+    }
+
     /// [`Self::read_pages`] for any range, whole pages or not.
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         if offset.is_multiple_of(PAGE) && (buf.len() as u64).is_multiple_of(PAGE) {

@@ -175,6 +175,10 @@ pub struct MicroVm {
     /// answered hangs instead of failing.
     #[cfg(target_os = "linux")]
     memory: Option<UffdBackend>,
+    /// What filling a restore's memory before it ran cost, once the handler
+    /// that filled it has stopped.
+    #[cfg(target_os = "linux")]
+    filled: Option<std::sync::Arc<crate::probe::FaultStats>>,
 }
 
 /// Unlinks the files a snapshot is about to be written to (see
@@ -266,6 +270,8 @@ impl MicroVm {
             console,
             #[cfg(target_os = "linux")]
             memory: None,
+            #[cfg(target_os = "linux")]
+            filled: None,
         };
         if let Err(err) = vm.configure().await {
             let _ = vm.process.kill().await;
@@ -647,6 +653,8 @@ impl MicroVm {
             console,
             #[cfg(target_os = "linux")]
             memory: None,
+            #[cfg(target_os = "linux")]
+            filled: None,
         })
     }
 
@@ -717,6 +725,22 @@ impl MicroVm {
                 }
             )));
         }
+        // Every page is in place before the guest runs, and the memory the
+        // kernel's from then on. Not resumed part way: a guest faulting
+        // while the fill runs leaves blocks on small pages and slows the
+        // fill, and took a 5.5 GiB working set 36 s to get back, not 3 to 6.
+        #[cfg(target_os = "linux")]
+        if self.spec.restore.memory.is_filled
+            && let Some(memory) = &self.memory
+            && memory.filled().await == uffd::Filled::Handed
+            && let Some(memory) = self.memory.take()
+        {
+            self.filled = Some(memory.stats());
+            // The stopped handler writes the working set it recorded while
+            // the guest runs, rather than before.
+            tokio::task::spawn_blocking(move || drop(memory));
+        }
+        self.phases.mark("fill");
         let limited = async {
             self.limit_restored().await?;
             if !resume {
@@ -759,7 +783,10 @@ impl MicroVm {
         let prefetching = self.spec.restore.memory.prefetch.is_some()
             || self.spec.restore.memory.record_prefetch.is_some()
             || self.spec.restore.memory.record_early.is_some();
+        let is_filled =
+            self.spec.restore.memory.is_filled && self.spec.restore.memory.source.is_none();
         if !self.spec.restore.memory.is_lazy
+            && !is_filled
             && !chained
             && !prefetching
             && self.spec.restore.memory.source.is_none()
@@ -815,6 +842,7 @@ impl MicroVm {
                 record_resident_to: Some(self.spec.workdir.join(crate::RESIDENT_PLAN)),
                 is_huge_page_fill_enabled: self.config.is_huge_page_fill_enabled,
                 fault_threads: self.spec.cpu.ceiling() as usize,
+                is_filled,
             },
         )?;
         self.memory = Some(backend);
@@ -1103,7 +1131,10 @@ impl Driver for MicroVm {
 
     #[cfg(target_os = "linux")]
     fn fault_stats(&self) -> Option<std::sync::Arc<crate::probe::FaultStats>> {
-        self.memory.as_ref().map(UffdBackend::stats)
+        self.memory
+            .as_ref()
+            .map(UffdBackend::stats)
+            .or_else(|| self.filled.clone())
     }
 }
 

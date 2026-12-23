@@ -76,6 +76,9 @@ use serde::Deserialize;
 use crate::memfile;
 use crate::probe::FaultStats;
 
+mod fill;
+pub use fill::Filled;
+
 /// Socket Firecracker connects to, relative to the VM working directory.
 pub const UFFD_SOCK: &str = "uffd.sock";
 
@@ -707,13 +710,16 @@ impl Collapse {
         }
     }
 
-    fn run(&mut self, start: u64, end: u64) {
-        let Some(pidfd) = &self.pidfd else { return };
+    /// Collapses `[start, end)`, returning whether it now is a huge page.
+    fn run(&mut self, start: u64, end: u64) -> bool {
+        let Some(pidfd) = &self.pidfd else {
+            return false;
+        };
         if self
             .paused_until
             .is_some_and(|until| Instant::now() < until)
         {
-            return;
+            return false;
         }
         let iov = libc::iovec {
             iov_base: start as *mut libc::c_void,
@@ -733,7 +739,7 @@ impl Collapse {
         };
         if done >= 0 {
             self.has_collapsed = true;
-            return;
+            return true;
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
@@ -744,6 +750,7 @@ impl Collapse {
             Some(libc::EINVAL) if !self.has_collapsed => self.give_up(&err),
             _ => {}
         }
+        false
     }
 
     fn give_up(&mut self, err: &io::Error) {
@@ -815,6 +822,10 @@ pub struct MemoryPlan {
     /// Threads serving faults, at least one: one per vCPU, up to
     /// [`MAX_FAULT_THREADS`].
     pub fault_threads: usize,
+    /// Fill every page the chain defines before the guest runs, then hand
+    /// the memory to the kernel ([`fill`]). Only for a chain that is all on
+    /// local disk; the prefetch plan is not read.
+    pub is_filled: bool,
 }
 
 impl std::fmt::Debug for MemoryPlan {
@@ -825,6 +836,7 @@ impl std::fmt::Debug for MemoryPlan {
             .field("is_base_arriving", &self.base_source.is_some())
             .field("is_huge_page_fill_enabled", &self.is_huge_page_fill_enabled)
             .field("fault_threads", &self.fault_threads)
+            .field("is_filled", &self.is_filled)
             .finish()
     }
 }
@@ -1004,6 +1016,8 @@ pub struct UffdBackend {
     paths: Arc<Mutex<Recordings>>,
     /// Whether the head of the prefetch plan is in place.
     primed: tokio::sync::watch::Receiver<bool>,
+    /// How filling the whole of memory went, once it has.
+    filled: tokio::sync::watch::Receiver<Option<Filled>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1075,6 +1089,7 @@ impl UffdBackend {
             resident: plan.record_resident_to.clone(),
         }));
         let (primed_tx, primed) = tokio::sync::watch::channel(false);
+        let (filled_tx, filled) = tokio::sync::watch::channel(None);
         let stats = Arc::new(FaultStats::default());
         let threads = plan.fault_threads.clamp(1, MAX_FAULT_THREADS);
         stats.set_mode(threads as u64, plan.is_huge_page_fill_enabled);
@@ -1089,7 +1104,8 @@ impl UffdBackend {
                 .name("burrow-uffd".into())
                 .spawn(move || {
                     let served = serve(
-                        &listener, layers, &served, &stop, &plan, threads, paths, primed_tx, &stats,
+                        &listener, layers, &served, &stop, &plan, threads, paths, primed_tx,
+                        filled_tx, &stats,
                     );
                     if let Err(err) = served {
                         // A guest whose faults go unanswered stalls silently,
@@ -1109,8 +1125,21 @@ impl UffdBackend {
             stats,
             paths,
             primed,
+            filled,
             thread: Some(thread),
         })
+    }
+
+    /// Waits for a restore filling the whole of memory to finish, and says
+    /// how it went: [`Filled::Handed`] once the kernel holds every page and
+    /// the handler has stopped, [`Filled::Lazy`] when the handler serves the
+    /// rest, or stopped without filling.
+    pub async fn filled(&self) -> Filled {
+        let mut filled = self.filled.clone();
+        match filled.wait_for(Option::is_some).await {
+            Ok(filled) => filled.unwrap_or(Filled::Lazy),
+            Err(_) => Filled::Lazy,
+        }
     }
 
     /// Waits, at most `cap`, for the head of the prefetch plan to be in
@@ -1193,6 +1222,7 @@ fn serve(
     threads: usize,
     paths: Arc<Mutex<Recordings>>,
     primed: tokio::sync::watch::Sender<bool>,
+    filled: tokio::sync::watch::Sender<Option<Filled>>,
     stats: &FaultStats,
 ) -> io::Result<()> {
     let stream = accept(listener, stop)?;
@@ -1208,6 +1238,11 @@ fn serve(
         Some(Blocks::new(Backing::zeroes()?, Collapse::of(&stream)))
     } else {
         None
+    };
+    let is_filled = plan.is_filled && layers.iter().all(|layer| layer.source.is_none());
+    let pidfd = match is_filled {
+        true => Collapse::of(&stream).pidfd,
+        false => None,
     };
 
     let (regions, uffd) = receive_layout(&stream)?;
@@ -1226,7 +1261,10 @@ fn serve(
     // Fetched from the store all at once on a thread of its own, so its
     // pages come in parallel while faults are answered, rather than one
     // blocking fetch per run of the plan.
-    let offsets = plan.prefetch.as_deref().map(read_plan).unwrap_or_default();
+    let offsets = match is_filled {
+        true => Vec::new(),
+        false => plan.prefetch.as_deref().map(read_plan).unwrap_or_default(),
+    };
     tracing::debug!(
         regions = regions.len(),
         bytes = total,
@@ -1262,13 +1300,41 @@ fn serve(
         prefetch.planned(served.pages),
     );
     serving.recorder.get_mut().unwrap().early_to = Some(Arc::clone(&paths));
-    let handled = handle_faults(&serving, prefetch, threads);
+    let fill = is_filled.then(|| {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        fill::Fill::new(&regions, &layers, pidfd, threads.min(MAX_FAULT_THREADS))
+    });
+    let handled = std::thread::scope(|scope| {
+        match &fill {
+            Some(fill) => {
+                let (serving, filled) = (&serving, &filled);
+                let spawned = std::thread::Builder::new()
+                    .name("burrow-fill".into())
+                    .spawn_scoped(scope, move || {
+                        filled.send_replace(Some(fill.run(serving)));
+                    });
+                if spawned.is_err() {
+                    filled.send_replace(Some(Filled::Lazy));
+                }
+            }
+            None => {
+                filled.send_replace(Some(Filled::Lazy));
+            }
+        }
+        handle_faults(&serving, prefetch, threads)
+    });
     let mut recorder = serving.recorder.into_inner().unwrap();
     if !recorder.is_early_closed {
         recorder.close_early(stats).write();
     }
     handled?;
 
+    // A filled restore's guest faults on nothing: what it holds is its
+    // working set.
+    let is_handed = *filled.borrow() == Some(Filled::Handed);
+    if is_handed && plan.record_to.is_some() {
+        recorder.order = resident_plan(&recorder.order, &served.resident());
+    }
     if let Some(path) = &plan.record_to {
         if let Err(err) = write_plan(path, &recorder.order) {
             tracing::warn!(path = %path.display(), %err, "could not write the prefetch plan");
@@ -1277,7 +1343,7 @@ fn serve(
         }
     }
     let resident_to = paths.lock().unwrap().resident.clone();
-    if let Some(path) = resident_to {
+    if let Some(path) = resident_to.filter(|_| !is_handed) {
         let order: Vec<u64> = recorder
             .stalled
             .iter()
@@ -1556,6 +1622,9 @@ struct Serving<'a> {
     is_done: AtomicBool,
     /// Set by the first thread to see the VM restored.
     is_released: AtomicBool,
+    /// Set while a fill hands the memory to the kernel: a fault taken then
+    /// is retried there, and one that fails to fill is no error.
+    is_handing: AtomicBool,
 }
 
 impl<'a> Serving<'a> {
@@ -1584,6 +1653,7 @@ impl<'a> Serving<'a> {
             reader: Mutex::new(()),
             is_done: AtomicBool::new(false),
             is_released: AtomicBool::new(false),
+            is_handing: AtomicBool::new(false),
         }
     }
 
@@ -1670,15 +1740,18 @@ impl<'a> Serving<'a> {
                 }
                 parse_event(&buf)
             };
-            match event {
+            let served = match event {
                 Event::PageFault { address } => {
                     self.stats.began();
                     let served = self.fault(address);
                     self.stats.ended();
-                    served?;
+                    served
                 }
-                Event::Remove { start, end } => self.remove(start, end)?,
-                Event::Other => {}
+                Event::Remove { start, end } => self.remove(start, end),
+                Event::Other => Ok(()),
+            };
+            if !self.is_handing.load(Ordering::Acquire) {
+                served?;
             }
         }
     }
@@ -2529,20 +2602,20 @@ mod tests {
         assert_eq!(region.offset_of(0x7f00_0020_0000), 0x1010_0000);
     }
 
-    const PAGES: u64 = 4 * BLOCK / memfile::PAGE;
+    pub(super) const PAGES: u64 = 4 * BLOCK / memfile::PAGE;
 
     /// Four blocks of anonymous memory registered with a userfaultfd, as
     /// Firecracker hands a guest's over, and a memory file whose every page
     /// holds its index plus one.
-    struct Guest {
+    pub(super) struct Guest {
         uffd: OwnedFd,
-        regions: [RegionMapping; 1],
+        pub(super) regions: [RegionMapping; 1],
         mapped: u64,
         dir: PathBuf,
     }
 
     impl Guest {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             const UFFDIO_API: u32 = iowr(0x3f, 24);
             const UFFDIO_REGISTER: u32 = iowr(0x00, 32);
             let len = (PAGES * memfile::PAGE) as usize;
@@ -2602,7 +2675,7 @@ mod tests {
         }
 
         /// The memory file as a base layer defining `defined`.
-        fn layer(
+        pub(super) fn layer(
             &self,
             defined: Vec<(u64, u64)>,
             source: Option<Arc<dyn super::super::PageSource>>,
@@ -2630,7 +2703,7 @@ mod tests {
                 .prefetch(&plan)
         }
 
-        fn serving<'a>(
+        pub(super) fn serving<'a>(
             &'a self,
             layers: &'a [Layer],
             blocks: Option<&'a Blocks>,
@@ -2690,13 +2763,13 @@ mod tests {
             })
         }
 
-        fn read(&self, page: u64) -> u64 {
+        pub(super) fn read(&self, page: u64) -> u64 {
             let at = self.regions[0].base_host_virt_addr + page * memfile::PAGE;
             // SAFETY: the page is inside the registered mapping.
             unsafe { std::ptr::read_volatile(at as *const u64) }
         }
 
-        fn write(&self, page: u64, value: u64) {
+        pub(super) fn write(&self, page: u64, value: u64) {
             let at = self.regions[0].base_host_virt_addr + page * memfile::PAGE;
             // SAFETY: as for a read.
             unsafe { std::ptr::write_volatile(at as *mut u64, value) }
@@ -2712,7 +2785,7 @@ mod tests {
         }
     }
 
-    fn blocks() -> Blocks {
+    pub(super) fn blocks() -> Blocks {
         Blocks::new(
             Backing::zeroes().unwrap(),
             Collapse {
