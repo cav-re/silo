@@ -2,7 +2,7 @@
 
 The TypeScript SDK for [Cav Silo](https://cav.re/introduction/): zero-trust fast microVM sandboxes for untrusted code on your own hardware.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![npm](https://img.shields.io/npm/v/%40pixec%2Fburrow?label=npm&cacheSeconds=3600)](https://www.npmjs.com/package/@pixec/burrow)
 
 ## Install
@@ -37,4 +37,4 @@ The documentation is available at [cav.re](https://cav.re/sdk/typescript/overvie
 
 ## License
 
-The TypeScript SDK is licensed under the MIT License, in [LICENSE](LICENSE). Cav Silo itself is licensed under the GNU Affero General Public License, version 3.
+The TypeScript SDK is licensed under the Apache License, Version 2.0, in [LICENSE](LICENSE), as is Cav Silo itself.

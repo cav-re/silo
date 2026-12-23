@@ -2,7 +2,7 @@
 
 The Python SDK for [Cav Silo](https://cav.re/introduction/): zero-trust fast microVM sandboxes for untrusted code on your own hardware.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/pixec-burrow?label=pypi&cacheSeconds=3600)](https://pypi.org/project/pixec-burrow/)
 
 ## Install
@@ -37,4 +37,4 @@ The documentation is available at [cav.re](https://cav.re/sdk/python/overview/).
 
 ## License
 
-The Python SDK is licensed under the MIT License, in [LICENSE](LICENSE). Cav Silo itself is licensed under the GNU Affero General Public License, version 3.
+The Python SDK is licensed under the Apache License, Version 2.0, in [LICENSE](LICENSE), as is Cav Silo itself.

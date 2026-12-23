@@ -1,2 +1,14 @@
-Burrow's display server encodes JPEG with the jpeg-encoder crate. This
-software is based in part on the work of the Independent JPEG Group.
+Cav Silo
+Copyright 2026 Pixec Technologies (LA0088227-U)
+
+Third-party notices
+-------------------
+
+The display server encodes JPEG with the jpeg-encoder crate. This software
+is based in part on the work of the Independent JPEG Group.
+
+crates/burrow-h264/src/nvenc_sys.rs is written from nvEncodeAPI.h in
+FFmpeg's nv-codec-headers, Copyright (c) 2010-2022 NVIDIA Corporation, and
+crates/burrow-h264/src/va_sys.rs from libva's headers, Copyright (c)
+2007-2012 Intel Corporation. Both are used under the MIT License, whose
+text is kept at the head of each file.

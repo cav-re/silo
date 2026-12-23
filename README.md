@@ -2,7 +2,7 @@
 
 The zero-trust fast microVM sandboxes for untrusted code on your own hardware.
 
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/cav-re/silo?display_name=tag)](https://github.com/cav-re/silo/releases)
 [![TypeScript SDK](https://img.shields.io/npm/v/%40pixec%2Fburrow?label=npm&cacheSeconds=3600)](https://www.npmjs.com/package/@pixec/burrow)
 [![Python SDK](https://img.shields.io/pypi/v/pixec-burrow?label=pypi&cacheSeconds=3600)](https://pypi.org/project/pixec-burrow/)
@@ -23,6 +23,6 @@ The documentation is available at [cav.re](https://cav.re/introduction).
 
 ## License
 
-Cav Silo is licensed under the GNU Affero General Public License, version 3, in [LICENSE](LICENSE).
-The Python and TypeScript SDKs in `sdk/` are licensed under the MIT License, in their own `LICENSE` files.
+Cav Silo, including the Python and TypeScript SDKs in `sdk/`, is licensed under the Apache License, Version 2.0, in [LICENSE](LICENSE). Copyright and third-party notices are in [NOTICE](NOTICE).
+The license does not grant rights to the Cav and Cav Silo names or logos; see [TRADEMARKS.md](TRADEMARKS.md).
 Contributions are accepted under the [Contributor License Agreement](CLA.md).

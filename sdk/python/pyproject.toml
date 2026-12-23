@@ -7,7 +7,7 @@ name = "pixec-burrow"
 version = "0.2.1"
 description = "Python client for Cav Silo, zero-trust fast microVM sandboxes for untrusted code on your own hardware"
 readme = "README.md"
-license = "MIT"
+license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Pixec Technologies", email = "oss@cav.re" }]
