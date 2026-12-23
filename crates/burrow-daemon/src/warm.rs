@@ -133,6 +133,11 @@ pub fn set_vmm_versions(versions: std::collections::HashMap<Hypervisor, String>)
     let _ = VMM_VERSIONS.set(versions);
 }
 
+/// What `hypervisor` on this node reports, once set.
+pub fn vmm_version(hypervisor: Hypervisor) -> Option<&'static str> {
+    VMM_VERSIONS.get()?.get(&hypervisor).map(String::as_str)
+}
+
 /// The digest of the agent this node ships for `guest_os`, empty for none.
 pub fn shipped_agent(guest_os: burrow_vmm::GuestOs) -> String {
     agent()

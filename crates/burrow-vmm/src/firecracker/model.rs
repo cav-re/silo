@@ -308,7 +308,9 @@ pub enum SnapshotType {
 pub struct CreateSnapshot {
     pub snapshot_type: SnapshotType,
     pub snapshot_path: String,
-    pub mem_file_path: String,
+    /// `None` writes the VM's state alone ([`super::STATE_ONLY_PATCHES`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

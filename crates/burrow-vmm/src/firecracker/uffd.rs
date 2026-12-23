@@ -1032,6 +1032,8 @@ pub struct UffdBackend {
     primed: tokio::sync::watch::Receiver<bool>,
     /// How filling the whole of memory went, once it has.
     filled: tokio::sync::watch::Receiver<Option<Filled>>,
+    /// The guest's regions, once Firecracker has sent them.
+    layout: Arc<std::sync::OnceLock<Vec<super::guestmem::GuestRegion>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1107,7 +1109,9 @@ impl UffdBackend {
         let stats = Arc::new(FaultStats::default());
         let threads = plan.fault_threads.clamp(1, MAX_FAULT_THREADS);
         stats.set_mode(threads as u64, plan.is_huge_page_fill_enabled);
+        let layout = Arc::new(std::sync::OnceLock::new());
         let thread = {
+            let layout = Arc::clone(&layout);
             let stop = Arc::clone(&stop);
             let served = Arc::clone(&served);
             let stats = Arc::clone(&stats);
@@ -1119,7 +1123,7 @@ impl UffdBackend {
                 .spawn(move || {
                     let served = serve(
                         &listener, layers, &served, &stop, &plan, threads, paths, primed_tx,
-                        filled_tx, &stats,
+                        filled_tx, &stats, &layout,
                     );
                     if let Err(err) = served {
                         // A guest whose faults go unanswered stalls silently,
@@ -1140,8 +1144,14 @@ impl UffdBackend {
             paths,
             primed,
             filled,
+            layout,
             thread: Some(thread),
         })
+    }
+
+    /// The guest's memory regions, once Firecracker has sent them.
+    pub fn regions(&self) -> Option<Vec<super::guestmem::GuestRegion>> {
+        self.layout.get().cloned()
     }
 
     /// Waits for a restore filling the whole of memory to finish, and says
@@ -1238,6 +1248,7 @@ fn serve(
     primed: tokio::sync::watch::Sender<bool>,
     filled: tokio::sync::watch::Sender<Option<Filled>>,
     stats: &FaultStats,
+    layout: &std::sync::OnceLock<Vec<super::guestmem::GuestRegion>>,
 ) -> io::Result<()> {
     let stream = accept(listener, stop)?;
     let Some(stream) = stream else { return Ok(()) };
@@ -1276,6 +1287,16 @@ fn serve(
         .min()
         .unwrap_or(0);
     let total = check_regions(&regions, memory)?;
+    let _ = layout.set(
+        regions
+            .iter()
+            .map(|region| super::guestmem::GuestRegion {
+                host: region.base_host_virt_addr,
+                size: region.size as u64,
+                offset: region.offset,
+            })
+            .collect(),
+    );
 
     // Fetched from the store all at once on a thread of its own, so its
     // pages come in parallel while faults are answered, rather than one

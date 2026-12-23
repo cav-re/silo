@@ -482,6 +482,16 @@ impl ImageEnvironment {
             "" => guest_os.default_hypervisor(),
             name => name.parse().map_err(tonic::Status::failed_precondition)?,
         };
+        if hypervisor == burrow_vmm::Hypervisor::Firecracker
+            && !self.data_disks.is_empty()
+            && crate::warm::vmm_version(hypervisor).is_some_and(|version| {
+                !burrow_vmm::firecracker::are_drive_serials_supported(version)
+            })
+        {
+            return Err(tonic::Status::failed_precondition(
+                "this node's Firecracker does not give data disks their serials; upgrade the node",
+            ));
+        }
         Ok((hypervisor, guest_os))
     }
 

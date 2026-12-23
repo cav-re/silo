@@ -3,6 +3,8 @@
 
 mod api;
 mod cpu_config;
+#[cfg(target_os = "linux")]
+mod guestmem;
 mod metrics;
 mod model;
 mod process;
@@ -71,14 +73,41 @@ pub fn transport_version(version: &str, is_pci_enabled: bool) -> String {
 /// to: the series' eighth commit.
 pub const PREFAULT_PATCHES: u32 = 8;
 
-/// Whether the Firecracker that reports `version` pre-faults restored memory
-/// on request ([`PREFAULT_PATCHES`]).
-pub fn is_prefault_supported(version: &str) -> bool {
+/// The first build of the fork that writes a snapshot's state without its
+/// memory: the series' ninth commit.
+pub const STATE_ONLY_PATCHES: u32 = 9;
+
+/// The first build of the fork whose drives report their drive id as their
+/// serial: the series' tenth commit.
+pub const DRIVE_SERIAL_PATCHES: u32 = 10;
+
+/// Whether the Firecracker that reports `version` is the fork's build from
+/// its `patches`th commit on.
+fn has_patches(version: &str, patches: u32) -> bool {
     version
         .rsplit_once("-burrow.")
         .and_then(|(_, series)| series.split_once('+'))
         .and_then(|(count, _)| count.parse::<u32>().ok())
-        .is_some_and(|count| count >= PREFAULT_PATCHES)
+        .is_some_and(|count| count >= patches)
+}
+
+/// Whether the Firecracker that reports `version` pre-faults restored memory
+/// on request ([`PREFAULT_PATCHES`]).
+pub fn is_prefault_supported(version: &str) -> bool {
+    has_patches(version, PREFAULT_PATCHES)
+}
+
+/// Whether the Firecracker that reports `version` snapshots a VM's state
+/// alone ([`STATE_ONLY_PATCHES`]).
+pub fn is_state_only_snapshot_supported(version: &str) -> bool {
+    has_patches(version, STATE_ONLY_PATCHES)
+}
+
+/// Whether a guest of the Firecracker that reports `version` reads each
+/// drive's id as its serial, as under Cloud Hypervisor
+/// ([`DRIVE_SERIAL_PATCHES`]).
+pub fn are_drive_serials_supported(version: &str) -> bool {
+    has_patches(version, DRIVE_SERIAL_PATCHES)
 }
 
 /// Firecracker's block I/O engine.
@@ -194,6 +223,10 @@ pub struct MicroVm {
     /// that filled it has stopped.
     #[cfg(target_os = "linux")]
     filled: Option<std::sync::Arc<crate::probe::FaultStats>>,
+    /// Where a filled restore's memory lies in the VMM, kept from the
+    /// handler that filled it.
+    #[cfg(target_os = "linux")]
+    regions: Option<Vec<guestmem::GuestRegion>>,
 }
 
 /// Unlinks the files a snapshot is about to be written to (see
@@ -288,6 +321,8 @@ impl MicroVm {
             memory: None,
             #[cfg(target_os = "linux")]
             filled: None,
+            #[cfg(target_os = "linux")]
+            regions: None,
         };
         if let Err(err) = vm.configure().await {
             let _ = vm.process.kill().await;
@@ -451,10 +486,74 @@ impl MicroVm {
         mem_file: &str,
         below: &[String],
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let (SnapshotType::Diff, Some(sealer), Some(memory)) =
+            (kind, &self.spec.seal, self.guest_memory().await)
+        {
+            detach_snapshot_targets(&self.spec.workdir, mem_file).await?;
+            return self.seal_in_place(memory, mem_file, sealer, below).await;
+        }
         self.write_snapshot(kind, mem_file, below)
             .await?
             .finish()
             .await
+    }
+
+    /// The guest memory of this VM, for a snapshot to read from the paused
+    /// VMM: known for a restored VM, whose regions its page-fault handler was
+    /// sent, under a Firecracker that snapshots state alone.
+    #[cfg(target_os = "linux")]
+    async fn guest_memory(&self) -> Option<guestmem::GuestMemory> {
+        let regions = match &self.memory {
+            Some(memory) => memory.regions(),
+            None => self.regions.clone(),
+        }?;
+        let pid = self.process.pid()?;
+        let info = self.api.instance_info().await.ok()?;
+        is_state_only_snapshot_supported(&info.vmm_version)
+            .then(|| guestmem::GuestMemory::new(pid, regions))
+    }
+
+    /// Writes a diff of a **paused** VM sealed, without a plain copy of its
+    /// memory: Firecracker writes the state alone, and every page the VMM
+    /// holds is read from it and sealed into `mem_file`, leaving out those
+    /// that read as the layers below. The VM must stay paused until this
+    /// returns.
+    #[cfg(target_os = "linux")]
+    async fn seal_in_place(
+        &self,
+        memory: guestmem::GuestMemory,
+        mem_file: &str,
+        sealer: &crate::sealed::Sealer,
+        below: &[String],
+    ) -> Result<()> {
+        let mut phases = crate::Phases::start();
+        let _held = self.hold_memory(SnapshotType::Diff);
+        self.api
+            .create_snapshot(&CreateSnapshot {
+                snapshot_type: SnapshotType::Diff,
+                snapshot_path: SNAPSHOT_FILE.into(),
+                mem_file_path: None,
+            })
+            .await?;
+        crate::snapfile::restrict(&self.spec.workdir.join(SNAPSHOT_FILE)).await?;
+        phases.mark("write");
+        let below = self.open_below(below, sealer).ok();
+        let (to, sealer) = (self.spec.workdir.join(mem_file), sealer.clone());
+        let pages = tokio::task::spawn_blocking(move || {
+            let map = memory.present()?;
+            let zeroes = match &below {
+                Some(layers) => crate::sealed::Zeroes::Below(layers),
+                None => crate::sealed::Zeroes::Kept,
+            };
+            let read = |buf: &mut [u8], offset: u64| memory.read(buf, offset);
+            crate::sealed::seal_from(&read, &map, &to, &sealer, &zeroes).map(|()| map.count())
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        phases.mark("seal");
+        tracing::debug!(vm_id = self.spec.vm_id, pages, %phases, "sealed diff read from the vmm");
+        Ok(())
     }
 
     /// [`Self::snapshot_to`], returning once Firecracker has written the
@@ -478,7 +577,7 @@ impl MicroVm {
             .create_snapshot(&CreateSnapshot {
                 snapshot_type: kind,
                 snapshot_path: SNAPSHOT_FILE.into(),
-                mem_file_path: mem_file.into(),
+                mem_file_path: Some(mem_file.into()),
             })
             .await?;
         for name in [SNAPSHOT_FILE, mem_file] {
@@ -528,7 +627,7 @@ impl MicroVm {
                 .create_snapshot(&CreateSnapshot {
                     snapshot_type: kind,
                     snapshot_path: SNAPSHOT_FILE.into(),
-                    mem_file_path: relative.clone(),
+                    mem_file_path: Some(relative.clone()),
                 })
                 .await?;
             crate::snapfile::restrict(&self.spec.workdir.join(SNAPSHOT_FILE)).await?;
@@ -676,6 +775,8 @@ impl MicroVm {
             memory: None,
             #[cfg(target_os = "linux")]
             filled: None,
+            #[cfg(target_os = "linux")]
+            regions: None,
         })
     }
 
@@ -774,6 +875,7 @@ impl MicroVm {
             && let Some(memory) = self.memory.take()
         {
             self.filled = Some(memory.stats());
+            self.regions = memory.regions();
             // The stopped handler writes the working set it recorded while
             // the guest runs, rather than before.
             tokio::task::spawn_blocking(move || drop(memory));
@@ -1213,6 +1315,21 @@ mod tests {
         assert!(is_prefault_supported("v1.17.0-burrow.12+0123abcd"));
         assert!(!is_prefault_supported("v1.16.2-burrow.7+9453d60f"));
         assert!(!is_prefault_supported("v1.16.2"));
+    }
+
+    #[test]
+    fn state_only_snapshots_and_drive_serials_need_the_ninth_and_tenth_commits() {
+        assert!(!is_state_only_snapshot_supported(
+            "v1.16.2-burrow.8+f7279c9d"
+        ));
+        assert!(is_state_only_snapshot_supported(
+            "v1.16.2-burrow.9+0123abcd"
+        ));
+        assert!(!are_drive_serials_supported("v1.16.2-burrow.9+0123abcd"));
+        assert!(are_drive_serials_supported(
+            "v1.16.2-burrow.10+0123abcd.mmio"
+        ));
+        assert!(!are_drive_serials_supported("v1.16.2"));
     }
 
     #[test]
