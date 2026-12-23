@@ -114,6 +114,11 @@ pub trait PageSource: Send + Sync {
     fn extents(&self) -> Vec<(u64, u64)>;
     /// Blocks until `[offset, offset + len)` of the file holds its contents.
     fn ensure(&self, offset: u64, len: u64) -> std::io::Result<()>;
+    /// As [`Self::ensure`], for pages wanted ahead of the guest rather than
+    /// by a vCPU stalled on them.
+    fn ensure_ahead(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        self.ensure(offset, len)
+    }
     /// Makes many pages present at once, before the guest runs. Fetching them
     /// one fault at a time would pay a round trip per page.
     fn ensure_all(&self, offsets: &[u64], page_size: u64) -> std::io::Result<()> {

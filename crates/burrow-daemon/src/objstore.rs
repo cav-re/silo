@@ -180,10 +180,10 @@ impl Grants {
         self.urls.lock().unwrap().remove(key);
     }
 
-    fn learn(&self, key: &str, index: &crate::chunks::ImageIndex) {
+    fn learn(&self, key: &str, ids: impl Iterator<Item = String>) {
         let mut named_by = self.named_by.lock().unwrap();
-        for digest in index.digests() {
-            named_by.insert(crate::chunks::chunk_key(&digest), key.to_string());
+        for id in ids {
+            named_by.insert(crate::chunks::chunk_key(&id), key.to_string());
         }
     }
 
@@ -532,7 +532,14 @@ impl ObjectStore {
     /// them names it. Nothing for this node's own objects.
     pub fn learn_index(&self, key: &str, index: &crate::chunks::ImageIndex) {
         if let Some(grants) = &self.grants {
-            grants.learn(key, index);
+            grants.learn(key, index.digests());
+        }
+    }
+
+    /// Notes that the packed index read at `key` names its packs.
+    pub fn learn_packs(&self, key: &str, index: &burrow_common::pack::PackIndex) {
+        if let Some(grants) = &self.grants {
+            grants.learn(key, index.objects());
         }
     }
 
@@ -647,6 +654,18 @@ impl ObjectStore {
             .await
             .expect("the upload semaphore is never closed");
         let bytes = self.seal_bytes(key, bytes)?;
+        self.put_bytes(key, bytes).await
+    }
+
+    /// Puts a pack, whose frames are each sealed on their own, holding one
+    /// of the node's upload slots while it is sent and retried.
+    pub async fn put_pack(&self, key: &str, bytes: Vec<u8>) -> Result<(), Status> {
+        self.writable(key)?;
+        let _slot = self
+            .uploads
+            .acquire()
+            .await
+            .expect("the upload semaphore is never closed");
         self.put_bytes(key, bytes).await
     }
 
@@ -929,7 +948,7 @@ impl ObjectStore {
         key: &str,
     ) -> Result<Option<(Vec<u8>, String)>, Status> {
         if let Some(grants) = &self.grants {
-            return self.get_granted(grants, key).await;
+            return self.get_granted(grants, key, None).await;
         }
         let read = async {
             let reader = self.op.reader(key).await?;
@@ -948,9 +967,35 @@ impl ObjectStore {
         }
     }
 
+    /// Bytes `range` of an object, as stored: a frame of a pack is opened
+    /// by its reader, not here. `None` when there is no such object.
+    pub async fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Option<Vec<u8>>, Status> {
+        if let Some(grants) = &self.grants {
+            return Ok(self
+                .get_granted(grants, key, Some(range))
+                .await?
+                .map(|(bytes, _)| bytes));
+        }
+        let want = range.end - range.start;
+        let read = async { Ok(self.op.read_with(key).range(range).await?.to_vec()) };
+        match self.bounded(read).await {
+            Ok(bytes) if bytes.len() as u64 == want => Ok(Some(bytes)),
+            Ok(bytes) => Err(Status::data_loss(format!(
+                "object store get {key}: {} bytes came back for a range of {want}",
+                bytes.len()
+            ))),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(self.failed("get", key, err)),
+        }
+    }
+
     pub async fn exists(&self, key: &str) -> Result<bool, Status> {
         if let Some(grants) = &self.grants {
-            return Ok(self.get_granted(grants, key).await?.is_some());
+            return Ok(self.get_granted(grants, key, None).await?.is_some());
         }
         Ok(self.stat(key).await?.is_some())
     }
@@ -1052,6 +1097,7 @@ impl ObjectStore {
         &self,
         grants: &Grants,
         key: &str,
+        range: Option<std::ops::Range<u64>>,
     ) -> Result<Option<(Vec<u8>, String)>, Status> {
         let fail = |err: &dyn std::fmt::Display| {
             Status::unavailable(format!(
@@ -1065,7 +1111,14 @@ impl ObjectStore {
         loop {
             let url = grants.url(key).await?;
             let sent = tokio::time::timeout(self.timeouts.operation, async {
-                let response = self.http.get(&url).send().await?;
+                let mut request = self.http.get(&url);
+                if let Some(range) = &range {
+                    request = request.header(
+                        http::header::RANGE,
+                        format!("bytes={}-{}", range.start, range.end - 1),
+                    );
+                }
+                let response = request.send().await?;
                 let status = response.status();
                 let etag = response
                     .headers()
@@ -1081,9 +1134,15 @@ impl ObjectStore {
             })
             .await;
             let err: Box<dyn std::fmt::Display + Send + Sync> = match sent {
-                Ok(Ok((status, etag, bytes))) if status.is_success() => {
+                Ok(Ok((status, etag, bytes)))
+                    if status.is_success()
+                        && range
+                            .as_ref()
+                            .is_none_or(|range| bytes.len() as u64 == range.end - range.start) =>
+                {
                     return Ok(Some((bytes, etag)));
                 }
+                Ok(Ok((status, _, _))) if status.is_success() => Box::new("a short range"),
                 Ok(Ok((status, _, _))) if status == http::StatusCode::NOT_FOUND => {
                     return Ok(None);
                 }
@@ -1500,7 +1559,19 @@ pub(crate) mod fake {
                         (200, None, body.into_bytes())
                     }
                     "GET" | "HEAD" => match objects.by_key.get(&key) {
-                        Some((bytes, etag)) => (200, Some(etag.clone()), bytes.clone()),
+                        Some((bytes, etag)) => match headers
+                            .get("range")
+                            .and_then(|range| range.strip_prefix("bytes="))
+                            .and_then(|range| range.split_once('-'))
+                            .and_then(|(from, to)| {
+                                Some((from.parse::<usize>().ok()?, to.parse::<usize>().ok()?))
+                            }) {
+                            Some((from, to)) if method == "GET" => {
+                                let to = (to + 1).min(bytes.len());
+                                (206, Some(etag.clone()), bytes[from.min(to)..to].to_vec())
+                            }
+                            _ => (200, Some(etag.clone()), bytes.clone()),
+                        },
                         None => (404, None, error("NoSuchKey")),
                     },
                     "DELETE" => {

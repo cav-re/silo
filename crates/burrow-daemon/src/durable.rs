@@ -70,8 +70,9 @@ use tonic::Status;
 
 use burrow_vmm::HypervisorExt;
 
-use crate::chunks::{Hydrator, ImageIndex, LayerId, Reuse};
+use crate::chunks::{ImageIndex, LayerId};
 use crate::objstore::ObjectStore;
+use crate::packs::{Hydrator, PackIndex};
 
 /// 2 seals the guest data under its data key ([`ObjectStore::sealed`]).
 const FORMAT: u32 = 3;
@@ -82,10 +83,26 @@ const TEMPLATE_ROOTFS: &str = crate::rootdisk::IMAGE;
 /// The sandbox's command logs, by file name, as chunked images.
 const COMMAND_LOGS: &str = "command-logs.json";
 
-/// The guest-memory offsets a VM faulted on while it ran, recorded by the
-/// page-fault handler as it exits. Uploaded with the state, so a node adopting
-/// the sandbox fetches what the guest was using before the guest asks for it.
-pub const WORKING_SET: &str = "workingset.bin";
+/// The order a node restoring the sandbox reads its memory in, uploaded with
+/// each generation: a little-endian `u64` count of the pages to have before
+/// the guest runs, then the offsets of the pages the guest held, those to
+/// have first at the front. Made from what the page-fault handler recorded
+/// ([`compose_plan`]), so a node adopting the sandbox reads what the guest
+/// was using before the guest asks for it.
+const PLAN: &str = "plan.bin";
+
+/// The pages a guest faulted on in its first moments after a restore,
+/// recorded by the page-fault handler in its working directory.
+pub const EARLY: &str = "early.bin";
+
+/// The head of the plan a sandbox was staged with, kept in its working
+/// directory: pages the handler installed ahead of the guest are never
+/// faulted on, so they would otherwise drop out of the next plan's head.
+const PLAN_HEAD: &str = "plan-head.bin";
+
+/// The head of a generation's plan, packed on its own
+/// ([`crate::packs::head`]).
+const HEAD: &str = "head.bin";
 
 pub const STATE_SUSPENDED: &str = "suspended";
 pub const STATE_RUNNING: &str = "running";
@@ -267,6 +284,15 @@ fn index_key(id: &str, generation: u64, file: &str) -> String {
     generation_key(id, generation, &format!("{file}.caibx"))
 }
 
+/// Where a generation's memory image's packed index is.
+fn packed_key(id: &str, generation: u64, file: &str) -> String {
+    generation_key(
+        id,
+        generation,
+        &format!("{file}{}", crate::packs::INDEX_SUFFIX),
+    )
+}
+
 /// Which version of a file this is, cheaply. Firecracker writes a fresh
 /// vmstate on every suspend and the guest writes its disk while it runs, so a
 /// file whose stamp is unchanged is the file that was uploaded.
@@ -302,7 +328,7 @@ pub struct LocalState {
     pub disk: Stamp,
     pub kernel: Stamp,
     pub rootfs: Stamp,
-    pub memory: ImageIndex,
+    pub memory: PackIndex,
     pub disk_index: ImageIndex,
     pub logs: std::collections::BTreeMap<String, LogImage>,
     /// The node whose prefix holds what this names. Only state under this
@@ -339,17 +365,17 @@ impl LocalState {
     /// Where the index of the memory image this names is.
     pub fn memory_index_key(&self) -> Option<String> {
         let memory = self.manifest.layout().ok()?.memory?;
-        Some(index_key(
+        Some(packed_key(
             &self.manifest.id,
             self.manifest.generation,
             memory,
         ))
     }
 
+    /// The chunks it names. Memory is in packs, which no other image shares.
     fn digests(&self) -> HashSet<String> {
-        self.memory
+        self.disk_index
             .digests()
-            .chain(self.disk_index.digests())
             .chain(self.logs.values().flat_map(|log| log.index.digests()))
             .collect()
     }
@@ -524,11 +550,12 @@ pub async fn upload(
 
     let reuse = reusable
         .filter(|p| layers.starts_with(&p.layers))
-        .map(|p| Reuse {
+        .map(|p| crate::packs::Reuse {
             index: &p.memory,
             covered: p.layers.len(),
         });
-    let memory = crate::chunks::put_image(store, workdir, chain, reuse, &known).await?;
+    let memory = crate::packs::put_memory(store, workdir, chain, reuse).await?;
+    let plan = compose_plan(workdir, reusable.map(|p| &p.memory), &memory).await;
     let disk_index = match reusable.filter(|p| p.disk == disk) {
         Some(previous) => previous.disk_index.clone(),
         None => {
@@ -548,20 +575,32 @@ pub async fn upload(
             &workdir.join(layout.state),
         )
         .await?;
-    if tokio::fs::try_exists(workdir.join(WORKING_SET))
-        .await
-        .unwrap_or(false)
-    {
+    if let Some((head, pages)) = plan {
+        let head = head.min(crate::packs::head::MAX_PAGES);
+        let frames = match head {
+            0 => Vec::new(),
+            _ => {
+                crate::packs::head::put(
+                    store,
+                    workdir,
+                    chain,
+                    &pages[..head],
+                    &generation_key(&id, generation, HEAD),
+                )
+                .await?
+            }
+        };
+        let plan = Plan {
+            head,
+            frames,
+            pages,
+        };
         store
-            .put_file(
-                &generation_key(&id, generation, WORKING_SET),
-                &workdir.join(WORKING_SET),
-            )
+            .put_chunk(&generation_key(&id, generation, PLAN), plan.encode())
             .await?;
     }
-    for (file, index) in [(memory_file, &memory), (disk_file, &disk_index)] {
-        crate::chunks::put_index(store, &index_key(&id, generation, file), index).await?;
-    }
+    crate::packs::put_index(store, &packed_key(&id, generation, memory_file), &memory).await?;
+    crate::chunks::put_index(store, &index_key(&id, generation, disk_file), &disk_index).await?;
     let indexes: std::collections::BTreeMap<&String, &ImageIndex> =
         logs.iter().map(|(name, log)| (name, &log.index)).collect();
     let json = serde_json::to_vec(&indexes)
@@ -907,11 +946,9 @@ pub async fn stage(
     // another. The image comes from this node's own copy, or once from the
     // store when it has none.
     let (kernel_path, rootfs_path) = (dest.join(manifest.boot_file()), dest.join(TEMPLATE_ROOTFS));
-    let (vmstate_path, working_set_path) = (dest.join(vmstate), dest.join(WORKING_SET));
+    let vmstate_path = dest.join(vmstate);
     let vmstate_key = generation_key(id, generation, vmstate);
-    let working_set_key = generation_key(id, generation, WORKING_SET);
     let disk_key = index_key(id, generation, disk_file);
-    let memory_key = index_key(id, generation, memory_file);
     let rootfs = async {
         let image = crate::rootdisk::fetch_image(
             store,
@@ -926,13 +963,13 @@ pub async fn stage(
         Ok::<_, Status>(image)
     };
     let plain = store.plain();
-    let (kernel, image, vmstate_fetched, working_set, disk_index, memory, tpm) = tokio::join!(
+    let (kernel, image, vmstate_fetched, plan, disk_index, memory, tpm) = tokio::join!(
         snapshots.fetch_blob(&plain, manifest.boot_digest(), &kernel_path),
         rootfs,
         store.get_to_file(&vmstate_key, &vmstate_path),
-        store.get_to_file(&working_set_key, &working_set_path),
+        read_plan(store, id, generation),
         crate::chunks::read_index(store, &disk_key),
-        crate::chunks::read_index(store, &memory_key),
+        read_memory_index(store, id, generation, memory_file),
         fetch_tpm(store, snapshots, manifest, dest),
     );
     kernel?;
@@ -941,52 +978,73 @@ pub async fn stage(
     vmstate_fetched?.ok_or_else(|| missing(vmstate))?;
     let disk_index = disk_index?.ok_or_else(|| missing(disk_file))?;
     let memory = memory?.ok_or_else(|| missing(memory_file))?;
-    let working_set = match working_set? {
-        Some(()) => read_offsets(&working_set_path).await,
-        None => Vec::new(),
-    };
+    let Plan {
+        head,
+        frames,
+        pages: plan,
+    } = plan?;
     let fetched_small = started.elapsed();
     keep_image(manifest, dest).await?;
+    // The plan, for the page-fault handler to install ahead of the guest,
+    // and its head, carried into the next plan.
+    write_offsets(&dest.join(burrow_vmm::RESIDENT_PLAN), &plan)
+        .and_then(|()| write_offsets(&dest.join(PLAN_HEAD), &plan[..head]))
+        .map_err(|err| Status::internal(format!("writing the memory plan: {err}")))?;
 
     store
-        .prefetch(
-            memory
-                .chunks
-                .values()
-                .map(|digest| crate::chunks::chunk_key(digest)),
-        )
+        .prefetch(memory.objects().map(|id| crate::chunks::chunk_key(&id)))
         .await?;
-    let hydrator = Hydrator::begin(store.clone(), memory.clone(), &dest.join(memory_file))
-        .map_err(|err| Status::internal(format!("preparing guest memory: {err}")))?;
-    // The pages the guest was using, fetched alongside the disk rather than
-    // one fault at a time once it runs. A failure here costs
-    // only faults later, which fetch for themselves. The rest of the image
-    // waits until both are in: it is what the guest does not need yet, and
-    // fetching it alongside them only makes the restore wait longer.
+    let hydrator = Hydrator::begin(
+        store.clone(),
+        memory.clone(),
+        &dest.join(memory_file),
+        &crate::packs::plan_segments(&plan),
+    )
+    .map_err(|err| Status::internal(format!("preparing guest memory: {err}")))?;
+    // The pages the guest reached for first, fetched alongside the disk
+    // rather than one fault at a time once it runs: packed on their own when
+    // the upload packed them, from their segments otherwise. A failure here
+    // costs only faults later, which fetch for themselves. The rest of the
+    // plan and the image follow once both are in, the plan first: fetching
+    // them alongside only makes the restore wait longer.
     let warming = {
         let hydrator = Arc::clone(&hydrator);
-        tokio::task::spawn_blocking(move || {
-            use burrow_vmm::PageSource as _;
-            hydrator.ensure_all(&working_set, PAGE)
-        })
+        let head_pages = plan[..head].to_vec();
+        let head_key = generation_key(id, generation, HEAD);
+        async move {
+            if !frames.is_empty() {
+                return hydrator.install_head(&head_key, &frames, &head_pages).await;
+            }
+            tokio::task::spawn_blocking(move || {
+                use burrow_vmm::PageSource as _;
+                hydrator.ensure_all(&head_pages, PAGE)
+            })
+            .await
+            .map_err(|err| Status::internal(format!("fetching the working set: {err}")))?
+            .map_err(|err| Status::unavailable(err.to_string()))
+        }
     };
     let disk_path = dest.join(disk_file);
-    let (fetched_disk, warmed) = tokio::join!(
+    let (fetched_disk, warmed, logs) = tokio::join!(
         crate::rootdisk::materialise(store, &disk_index, Some(&image), &disk_path),
-        warming
+        warming,
+        stage_logs(store, id, generation, logs_dir),
     );
     let disk_fetched_bytes = fetched_disk?;
-    if let Ok(Err(err)) = warmed {
+    if let Err(err) = warmed {
         tracing::warn!(sandbox = %id, %err, "could not fetch the working set ahead of the guest");
     }
-    hydrator.start();
+    let logs = logs?;
+    let reads = hydrator.reads();
     let fetched_scratch = started.elapsed();
     // On the disk before the guest runs on it: a manifest marked running with
-    // a disk still in the page cache is a disk a power cut takes back.
+    // a disk still in the page cache is a disk a power cut takes back. The
+    // fill starts after, so this does not wait on memory being written: a
+    // memory file is trusted only once whole, which its marker records.
     crate::fsync::tree(dest)
         .await
         .map_err(|err| Status::internal(format!("syncing the adopted state: {err}")))?;
-    let logs = stage_logs(store, id, generation, logs_dir).await?;
+    hydrator.start();
 
     let io = |what: &str, err: std::io::Error| Status::internal(format!("{what}: {err}"));
     let stamp = |file: &str| Stamp::of(&dest.join(file)).map_err(|err| io(file, err));
@@ -1008,6 +1066,10 @@ pub async fn stage(
         sandbox = %id,
         small_ms = fetched_small.as_millis() as u64,
         disk_and_working_set_ms = (fetched_scratch - fetched_small).as_millis() as u64,
+        plan_pages = plan.len(),
+        head_pages = head,
+        memory_requests = reads.requests,
+        memory_fetched_bytes = reads.bytes,
         disk_bytes = local.disk_index.stored_bytes(),
         disk_fetched_bytes,
         rest_ms = (started.elapsed() - fetched_scratch).as_millis() as u64,
@@ -1017,6 +1079,175 @@ pub async fn stage(
 }
 
 const PAGE: u64 = 4096;
+
+/// A generation's memory index: packed, or the casync one 0.4 stored.
+async fn read_memory_index(
+    store: &ObjectStore,
+    id: &str,
+    generation: u64,
+    file: &str,
+) -> Result<Option<PackIndex>, Status> {
+    match crate::packs::read_index(store, &packed_key(id, generation, file)).await? {
+        Some(index) => Ok(Some(index)),
+        None => {
+            crate::packs::migrate_0_4::read_index(store, &index_key(id, generation, file)).await
+        }
+    }
+}
+
+/// A generation's memory plan.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// How many of `pages` to have before the guest runs.
+    pub head: usize,
+    /// The frames of the head packed on its own, [`HEAD`]. None when it
+    /// was not.
+    pub frames: Vec<crate::packs::head::Frame>,
+    /// The pages the guest held, in the order to read them.
+    pub pages: Vec<u64>,
+}
+
+impl Plan {
+    /// As [`PLAN`] lays it out: the head's length, the number of frames
+    /// and each frame's length and digest, then the pages, all
+    /// little-endian, as one zstd frame. A guest's pages come in runs, so a
+    /// plan of a large guest is a fraction of its eight bytes a page.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.frames.len() * 40 + self.pages.len() * 8);
+        out.extend_from_slice(&(self.head as u64).to_le_bytes());
+        out.extend_from_slice(&(self.frames.len() as u64).to_le_bytes());
+        for frame in &self.frames {
+            out.extend_from_slice(&frame.len.to_le_bytes());
+            out.extend_from_slice(&frame.digest);
+        }
+        for page in &self.pages {
+            out.extend_from_slice(&page.to_le_bytes());
+        }
+        zstd::bulk::compress(&out, 3).expect("compressing in memory")
+    }
+
+    fn decode(packed: &[u8]) -> Option<Self> {
+        use std::io::Read as _;
+        // Eight bytes a page of a guest far larger than any node holds.
+        const LIMIT: u64 = 1 << 30;
+        let mut bytes = Vec::new();
+        zstd::stream::read::Decoder::new(packed)
+            .ok()?
+            .take(LIMIT)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let bytes = &bytes;
+        let word = |at: usize| {
+            bytes
+                .get(at..at + 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+        };
+        let head = word(0)? as usize;
+        let count = word(8)? as usize;
+        let pages_at = count.checked_mul(40)?.checked_add(16)?;
+        let frames = (0..count)
+            .map(|n| {
+                let at = 16 + n * 40;
+                Some(crate::packs::head::Frame {
+                    len: word(at)?,
+                    digest: bytes.get(at + 8..at + 40)?.try_into().ok()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let pages: Vec<u64> = bytes
+            .get(pages_at..)?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| u64::from_le_bytes(*word))
+            .collect();
+        let is_whole = head <= pages.len()
+            && frames.len() == head.div_ceil(crate::packs::head::FRAME_PAGES)
+            || frames.is_empty() && head <= pages.len();
+        is_whole.then_some(Self {
+            head,
+            frames,
+            pages,
+        })
+    }
+}
+
+/// A generation's memory plan. Empty when it has none, or one that does not
+/// read: the guest's pages then arrive by address, and as it faults.
+async fn read_plan(store: &ObjectStore, id: &str, generation: u64) -> Result<Plan, Status> {
+    let Some(bytes) = store
+        .get_chunk(&generation_key(id, generation, PLAN))
+        .await?
+    else {
+        let (head, pages) =
+            crate::packs::migrate_0_4::read_working_set(store, id, generation).await?;
+        return Ok(Plan {
+            head,
+            frames: Vec::new(),
+            pages,
+        });
+    };
+    Ok(Plan::decode(&bytes).unwrap_or_default())
+}
+
+/// Writes a plan file in the page-fault handler's format.
+fn write_offsets(path: &Path, offsets: &[u64]) -> std::io::Result<()> {
+    let bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+    let temp = path.with_extension("writing");
+    let _ = std::fs::remove_file(&temp);
+    burrow_vmm::beneath::write(&temp, &bytes)?;
+    std::fs::rename(&temp, path)
+}
+
+/// The plan a node restoring this upload reads its memory in, [`PLAN`],
+/// from what the page-fault handler recorded when the guest last stopped:
+/// the pages it held, first those it stalled on waiting for them to arrive,
+/// then those it reached for in its first moments or that the last plan's
+/// head installed ahead of it, then those in segments written since the
+/// last upload, then the rest. `None` when the handler recorded nothing.
+async fn compose_plan(
+    workdir: &Path,
+    previous: Option<&PackIndex>,
+    memory: &PackIndex,
+) -> Option<(usize, Vec<u64>)> {
+    let resident = read_offsets(&workdir.join(burrow_vmm::RESIDENT_PLAN)).await;
+    if resident.is_empty() {
+        return None;
+    }
+    let stalled: HashSet<u64> = read_offsets(&workdir.join(burrow_vmm::STALLED_PLAN))
+        .await
+        .into_iter()
+        .collect();
+    let mut early: HashSet<u64> = read_offsets(&workdir.join(EARLY))
+        .await
+        .into_iter()
+        .collect();
+    early.extend(read_offsets(&workdir.join(PLAN_HEAD)).await);
+    let rewritten =
+        |n: u64| memory.segments.get(&n) != previous.and_then(|previous| previous.segments.get(&n));
+    Some(order_plan(&resident, &stalled, &early, rewritten))
+}
+
+/// Orders the pages a guest held for its next restore, keeping their order
+/// within each class: stalled, early, rewritten, the rest. Returns how many
+/// are stalled or early, the plan's head.
+fn order_plan(
+    resident: &[u64],
+    stalled: &HashSet<u64>,
+    early: &HashSet<u64>,
+    rewritten: impl Fn(u64) -> bool,
+) -> (usize, Vec<u64>) {
+    let class = |offset: &u64| match () {
+        () if stalled.contains(offset) => 0,
+        () if early.contains(offset) => 1,
+        () if rewritten(offset / crate::packs::SEGMENT) => 2,
+        () => 3,
+    };
+    let mut plan = resident.to_vec();
+    plan.sort_by_cached_key(class);
+    let head = plan.iter().take_while(|offset| class(offset) <= 1).count();
+    (head, plan)
+}
 
 /// Fetches a TPM guest's packed emulator state beside the rest.
 async fn fetch_tpm(
@@ -1186,7 +1417,7 @@ pub async fn upload_disk_checkpoint(
         disk,
         kernel,
         rootfs,
-        memory: ImageIndex::default(),
+        memory: PackIndex::default(),
         disk_index,
         logs: Default::default(),
         store_node: store.node().to_string(),
@@ -1310,7 +1541,7 @@ pub async fn stage_disk(
         disk: stamp(disk_file)?,
         kernel,
         rootfs,
-        memory: ImageIndex::default(),
+        memory: PackIndex::default(),
         disk_index,
         logs: Default::default(),
         store_node: store.owner().to_string(),
@@ -1412,21 +1643,24 @@ async fn read_offsets(path: &Path) -> Vec<u64> {
         .collect()
 }
 
-/// Folds an adopted sandbox's working set into its prefetch plan, so the
-/// restore populates both before the guest runs. Written by rename, because
-/// the plan may be a link to the template's.
+/// Folds an adopted sandbox's memory plan into its prefetch plan, so the
+/// restore populates both: the sandbox's own in its order, which is the
+/// order its pages arrive in, then the template's pages it does not name.
+/// Written by rename, because the plan may be a link to the template's.
 pub async fn merge_working_set(workdir: &Path, plan: &str) -> std::io::Result<bool> {
-    let mut offsets = read_offsets(&workdir.join(WORKING_SET)).await;
+    let offsets = read_offsets(&workdir.join(burrow_vmm::RESIDENT_PLAN)).await;
     if offsets.is_empty() {
         return Ok(false);
     }
-    offsets.extend(read_offsets(&workdir.join(plan)).await);
-    offsets.sort_unstable();
-    offsets.dedup();
-    let bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+    let mut seen = HashSet::new();
+    let merged: Vec<u64> = offsets
+        .into_iter()
+        .chain(read_offsets(&workdir.join(plan)).await)
+        .filter(|offset| seen.insert(*offset))
+        .collect();
     let temp = workdir.join(format!(".{plan}.merging"));
     let _ = tokio::fs::remove_file(&temp).await;
-    burrow_vmm::beneath::write(&temp, &bytes)?;
+    write_offsets(&temp, &merged)?;
     tokio::fs::rename(&temp, workdir.join(plan)).await?;
     Ok(true)
 }
@@ -1477,6 +1711,14 @@ pub async fn collect_garbage(
                 crate::chunks::read_index(store, &index_key(id, manifest.generation, file)).await?
             {
                 referenced.extend(index.digests());
+            }
+        }
+        for (key, _) in objects.iter().filter(|(key, _)| {
+            key.strip_prefix(&prefix)
+                .is_some_and(|file| file.ends_with(crate::packs::INDEX_SUFFIX))
+        }) {
+            if let Some(index) = crate::packs::read_index(store, key).await? {
+                referenced.extend(index.objects());
             }
         }
         if let Some(bytes) = store
@@ -1653,7 +1895,7 @@ pub(crate) mod tests {
             disk: Stamp::default(),
             kernel: Stamp::default(),
             rootfs: Stamp::default(),
-            memory: ImageIndex::default(),
+            memory: PackIndex::default(),
             disk_index: ImageIndex::default(),
             logs: Default::default(),
             store_node: "test".into(),
@@ -2109,5 +2351,61 @@ pub(crate) mod tests {
             .unwrap();
         purge(&store, "sbx_1", None).await.unwrap();
         assert!(read_manifest(&store, "sbx_1").await.unwrap().is_none());
+    }
+
+    /// The next restore reads first what the guest stalled on, then what
+    /// it reached for first, then what it wrote since the last upload, then
+    /// the rest, each in the order the handler recorded.
+    #[test]
+    fn a_plan_orders_stalls_then_early_then_rewritten_then_the_rest() {
+        let segment = crate::packs::SEGMENT;
+        let resident = [
+            1,
+            2,
+            segment,
+            segment + 1,
+            2 * segment,
+            5,
+            3,
+            2 * segment + 9,
+        ];
+        let stalled: HashSet<u64> = [3].into();
+        let early: HashSet<u64> = [2 * segment, 1].into();
+        let (head, plan) = order_plan(&resident, &stalled, &early, |n| n == 1);
+        assert_eq!(head, 3);
+        assert_eq!(
+            plan,
+            vec![
+                3,
+                1,
+                2 * segment,
+                segment,
+                segment + 1,
+                2,
+                5,
+                2 * segment + 9
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plan_round_trips_and_a_torn_one_is_refused() {
+        let plan = Plan {
+            head: 2,
+            frames: vec![crate::packs::head::Frame {
+                len: 77,
+                digest: [5; 32],
+            }],
+            pages: vec![8192, 4096, 0],
+        };
+        let bytes = plan.encode();
+        assert_eq!(Plan::decode(&bytes), Some(plan));
+        assert_eq!(Plan::decode(&bytes[..20]), None);
+        let mut lying = zstd::stream::decode_all(&bytes[..]).unwrap();
+        lying[..8].copy_from_slice(&9u64.to_le_bytes());
+        assert_eq!(
+            Plan::decode(&zstd::bulk::compress(&lying, 3).unwrap()),
+            None
+        );
     }
 }

@@ -1270,8 +1270,17 @@ fn serve(
     }
     let resident_to = paths.lock().unwrap().resident.clone();
     if let Some(path) = resident_to {
-        let plan = resident_plan(&recorder.order, &served.resident());
-        if let Err(err) = write_plan(&path, &plan) {
+        let order: Vec<u64> = recorder
+            .stalled
+            .iter()
+            .chain(&recorder.order)
+            .copied()
+            .collect();
+        let plan = resident_plan(&order, &served.resident());
+        let stalled = path.with_file_name(crate::STALLED_PLAN);
+        if let Err(err) =
+            write_plan(&path, &plan).and_then(|()| write_plan(&stalled, &recorder.stalled))
+        {
             tracing::warn!(path = %path.display(), %err, "could not write the pages the guest held");
         }
     }
@@ -1418,6 +1427,9 @@ fn receive_layout(stream: &UnixStream) -> io::Result<(Vec<RegionMapping>, OwnedF
 struct Recorder {
     early_to: Option<Arc<Mutex<Recordings>>>,
     order: Vec<u64>,
+    /// The pages of `order` whose contents had not arrived when the guest
+    /// faulted on them, in the same order.
+    stalled: Vec<u64>,
     seen: memfile::PageMap,
     faults: u64,
     serving: Duration,
@@ -1446,6 +1458,7 @@ impl Recorder {
         Self {
             early_to: None,
             order: Vec::new(),
+            stalled: Vec::new(),
             seen: memfile::PageMap::new(pages),
             faults: 0,
             serving: Duration::ZERO,
@@ -1454,7 +1467,7 @@ impl Recorder {
         }
     }
 
-    fn fault(&mut self, offset: u64, took: Duration) {
+    fn fault(&mut self, offset: u64, took: Duration, is_stalled: bool) {
         self.faults += 1;
         self.serving += took;
         let page = offset / memfile::PAGE;
@@ -1462,6 +1475,9 @@ impl Recorder {
             self.seen.insert(page);
             if self.order.len() < RECORD_MAX {
                 self.order.push(offset);
+                if is_stalled {
+                    self.stalled.push(offset);
+                }
             }
         }
     }
@@ -1674,11 +1690,13 @@ impl<'a> Serving<'a> {
         let began = Instant::now();
         let offset = region.offset_of(page);
         let layer = memfile::resolve(self.layers, offset);
+        let mut is_stalled = false;
         if layer.is_some_and(|index| self.layers[index].source.is_some()) {
-            ensure(region, page, size, layer, self.layers)?;
+            ensure(region, page, size, layer, self.layers, false)?;
             let took = began.elapsed();
             if took >= FETCH_WAIT {
                 self.stats.fetches.record(took);
+                is_stalled = true;
             }
         }
         let reading = Instant::now();
@@ -1710,7 +1728,10 @@ impl<'a> Serving<'a> {
         // Recorded by file offset, because the address a region lands at is
         // a property of this restore, not of the snapshot.
         let took = began.elapsed();
-        self.recorder.lock().unwrap().fault(offset, took);
+        self.recorder
+            .lock()
+            .unwrap()
+            .fault(offset, took, is_stalled);
         self.stats.fault(size, took);
         Ok(())
     }
@@ -1865,7 +1886,7 @@ impl<'a> Serving<'a> {
         let (start, end) = region.block_of(at);
         let offset = region.offset_of(start);
         if let Some(source) = self.layers.first().and_then(|layer| layer.source.as_ref())
-            && source.ensure(offset, end - start).is_err()
+            && source.ensure_ahead(offset, end - start).is_err()
         {
             return;
         }
@@ -1963,7 +1984,7 @@ impl<'a> Serving<'a> {
             let len = (end - at) as u64 * page_size;
             at = end;
             // A missing page is simply skipped, and with it the rest of its run.
-            if ensure(region, start, len, layer, self.layers).is_err() {
+            if ensure(region, start, len, layer, self.layers, true).is_err() {
                 continue;
             }
             let mut piece = start;
@@ -2056,16 +2077,19 @@ impl Drop for Opened {
 }
 
 /// Has the pages a fill is to populate arrive, when their layer is still
-/// arriving. Before they are recorded: one that never arrives is never
-/// filled, and a diff could not hold it.
+/// arriving: for a stalled vCPU, or `is_ahead` of the guest. Before they are
+/// recorded: one that never arrives is never filled, and a diff could not
+/// hold it.
 fn ensure(
     region: &RegionMapping,
     start: u64,
     len: u64,
     layer: Option<usize>,
     layers: &[Layer],
+    is_ahead: bool,
 ) -> io::Result<()> {
     match layer.and_then(|index| layers[index].source.as_ref()) {
+        Some(source) if is_ahead => source.ensure_ahead(region.offset_of(start), len),
         Some(source) => source.ensure(region.offset_of(start), len),
         None => Ok(()),
     }

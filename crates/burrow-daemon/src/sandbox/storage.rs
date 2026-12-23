@@ -841,7 +841,7 @@ impl Storage {
                     .for_object(burrow_common::datakey::Kind::Sandbox, sandbox.id())
                     .await
                 {
-                    Ok(source) => crate::chunks::Hydrator::resume(
+                    Ok(source) => crate::packs::Hydrator::resume(
                         source.sealed(key),
                         &path,
                         &crate::durable::load_local(workdir)

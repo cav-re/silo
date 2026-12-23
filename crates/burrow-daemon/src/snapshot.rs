@@ -42,7 +42,7 @@ use tonic::Status;
 
 use burrow_vmm::HypervisorExt;
 
-use crate::chunks::Hydrator;
+use crate::packs::Hydrator;
 
 use burrow_proto::common::v1 as common;
 
@@ -273,6 +273,23 @@ fn blob_key(digest: &str) -> String {
 
 fn index_key(id: &str, file: &str) -> String {
     remote_key(id, &format!("{file}.caibx"))
+}
+
+/// Where a snapshot's memory image's packed index is.
+fn packed_key(id: &str, file: &str) -> String {
+    remote_key(id, &format!("{file}{}", crate::packs::INDEX_SUFFIX))
+}
+
+/// A snapshot's memory index: packed, or the casync one 0.4 stored.
+async fn read_memory_index(
+    remote: &crate::objstore::ObjectStore,
+    id: &str,
+    file: &str,
+) -> Result<Option<crate::packs::PackIndex>, Status> {
+    match crate::packs::read_index(remote, &packed_key(id, file)).await? {
+        Some(index) => Ok(Some(index)),
+        None => crate::packs::migrate_0_4::read_index(remote, &index_key(id, file)).await,
+    }
 }
 
 /// One command log's index, beside the images' so the chunk sweep finds it.
@@ -649,15 +666,8 @@ impl SnapshotStore {
         // restoring it, and so what the snapshot shares with its sandbox's own
         // stored state, and its disk with its image, is stored once.
         let memory = memory_file(layout)?;
-        let index = crate::chunks::put_image(
-            remote,
-            &dir,
-            &[memory.to_string()],
-            None,
-            &Default::default(),
-        )
-        .await?;
-        crate::chunks::put_index(remote, &index_key(id, memory), &index).await?;
+        let index = crate::packs::put_memory(remote, &dir, &[memory.to_string()], None).await?;
+        crate::packs::put_index(remote, &packed_key(id, memory), &index).await?;
         let disk = crate::rootdisk::ROOT_DISK;
         let index =
             crate::chunks::put_disk(remote, &dir.join(disk), Some(&image), &Default::default())
@@ -850,14 +860,9 @@ impl SnapshotStore {
         // arrive through `fetching`, which this call still holds.
         let path = live.join(memory_file(layout)?);
         remote
-            .prefetch(
-                memory
-                    .chunks
-                    .values()
-                    .map(|digest| crate::chunks::chunk_key(digest)),
-            )
+            .prefetch(memory.objects().map(|id| crate::chunks::chunk_key(&id)))
             .await?;
-        let hydrator = Hydrator::begin(remote.clone(), memory, &path)
+        let hydrator = Hydrator::begin(remote.clone(), memory, &path, &[])
             .map_err(|err| Status::internal(format!("preparing {}: {err}", path.display())))?;
         hydrator.start();
         self.hydrators
@@ -893,7 +898,7 @@ impl SnapshotStore {
             return Ok(None);
         };
         let path = self.dir(id).join(memory);
-        match Hydrator::resume(remote.clone(), &path, &index_key(id, memory)) {
+        match Hydrator::resume(remote.clone(), &path, &packed_key(id, memory)) {
             None => Ok(None),
             Some(Ok(hydrator)) => {
                 hydrator.start();
@@ -922,7 +927,7 @@ impl SnapshotStore {
         remote: &crate::objstore::ObjectStore,
         manifest: &Manifest,
         dir: &Path,
-    ) -> Result<crate::chunks::ImageIndex, Status> {
+    ) -> Result<crate::packs::PackIndex, Status> {
         let id = &manifest.id;
         self.fetch_blob(
             &remote.plain(),
@@ -972,7 +977,7 @@ impl SnapshotStore {
             .ok_or_else(|| missing(disk))?;
         crate::rootdisk::materialise(remote, &index, Some(&image), &dir.join(disk)).await?;
         let memory_file = memory_file(layout)?;
-        crate::chunks::read_index(remote, &index_key(id, memory_file))
+        read_memory_index(remote, id, memory_file)
             .await?
             .ok_or_else(|| missing(memory_file))
     }
@@ -1111,11 +1116,15 @@ impl SnapshotStore {
                     .and_then(|rest| rest.split_once('/'))
                     .is_some_and(|(id, _)| stored.contains(id))
             })
-            .filter(|key| key.ends_with(".caibx"))
+            .filter(|key| key.ends_with(".caibx") || key.ends_with(crate::packs::INDEX_SUFFIX))
             .cloned()
             .collect();
         for key in indexes {
-            if let Some(index) = crate::chunks::read_index(remote, &key).await? {
+            if key.ends_with(crate::packs::INDEX_SUFFIX) {
+                if let Some(index) = crate::packs::read_index(remote, &key).await? {
+                    out.extend(index.objects());
+                }
+            } else if let Some(index) = crate::chunks::read_index(remote, &key).await? {
                 out.extend(index.digests());
             }
         }

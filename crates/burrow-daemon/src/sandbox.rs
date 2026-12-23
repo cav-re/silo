@@ -2176,7 +2176,7 @@ impl RestoreSource<'_> {
         snapshots: &crate::snapshot::SnapshotStore,
         dest: &Path,
         logs_dir: &Path,
-    ) -> Result<(Vec<String>, Option<Arc<crate::chunks::Hydrator>>), Status> {
+    ) -> Result<(Vec<String>, Option<Arc<crate::packs::Hydrator>>), Status> {
         match self {
             Self::Sandbox(source, capture) => Ok((
                 source
@@ -4167,7 +4167,7 @@ fn record_working_set(spec: &mut MachineSpec, is_stored: bool) {
         || spec.restore.memory.prefetch.is_some()
         || spec.restore.memory.source.is_some();
     if is_stored && is_served {
-        spec.restore.memory.record_prefetch = Some(crate::durable::WORKING_SET.to_string());
+        spec.restore.memory.record_early = Some(crate::durable::EARLY.to_string());
     }
 }
 

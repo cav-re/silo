@@ -259,6 +259,11 @@ pub const EARLY_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 /// the next restore of that memory.
 pub const RESIDENT_PLAN: &str = "resident.bin";
 
+/// Beside [`RESIDENT_PLAN`]: the pages the guest faulted on before their
+/// contents had arrived from where its memory was being filled in from, in
+/// the order it did. Its first reach on its next restore.
+pub const STALLED_PLAN: &str = "stalled.bin";
+
 /// How restored memory is served. Honoured only where
 /// [`Capabilities::is_lazy_memory_supported`].
 #[derive(Debug, Clone, Default)]

@@ -1181,7 +1181,9 @@ impl RunningSandbox {
             hydrator.detach(&self.workdir.join(memory));
         }
         Self::remove_stale_diffs(&self.workdir, true).await;
-        let _ = tokio::fs::remove_file(self.workdir.join(burrow_vmm::RESIDENT_PLAN)).await;
+        for plan in [burrow_vmm::RESIDENT_PLAN, burrow_vmm::STALLED_PLAN] {
+            let _ = tokio::fs::remove_file(self.workdir.join(plan)).await;
+        }
         self.suspended_at
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.set_state(common::SandboxState::Stopped);

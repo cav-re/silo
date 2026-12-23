@@ -43,6 +43,7 @@ mod nodeapi;
 mod objstore;
 mod oci;
 mod opreport;
+mod packs;
 mod publicip;
 mod record;
 mod resizer;

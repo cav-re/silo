@@ -1,30 +1,24 @@
-//! Disk and memory images in the object store, as content-addressed chunks.
+//! Disk images, volumes and command logs in the object store, as
+//! content-addressed chunks.
 //!
 //! An image is cut into fixed chunks, each stored once under its SHA-256,
 //! compressed, and described by an index naming the digest of every chunk.
 //! The store is laid out as casync lays one out, chunks at
 //! `chunks.castr/<first 4 hex>/<sha256>.cacnk` as zstd frames and indexes in
 //! casync's format ([`crate::caibx`]), so casync and desync can rebuild an
-//! image from it without Burrow. Two things follow from the chunking:
+//! image from it without Burrow. Uploads cost what changed: a disk suspended
+//! a second time shares almost every chunk with its first suspend, and a
+//! snapshot's disk shares most of its chunks with its image, so only new
+//! digests are sent.
 //!
-//! - **Uploads cost what changed.** A sandbox suspended a second time shares
-//!   almost every chunk with its first suspend, and a snapshot shares most of
-//!   its chunks with the sandbox it came from, so only new digests are sent.
-//! - **A restore can start before the image has arrived.** A chunk is a unit
-//!   that can be fetched on its own, so guest memory is served lazily: the
-//!   page-fault handler asks a [`Hydrator`] for the chunk under a fault, while
-//!   the rest is filled in behind the running guest.
-//!
-//! A memory image is always uploaded flattened, the newest layer of a chain
-//! winning page by page, so the index describes one file and a restore never
-//! has a chain to rebuild remotely.
+//! Guest memory is stored otherwise, as packed frames ([`crate::packs`]).
 
 #![allow(clippy::result_large_err)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
@@ -138,15 +132,15 @@ pub struct Reuse<'a> {
     pub covered: usize,
 }
 
-struct OpenLayer {
-    file: std::fs::File,
-    layer: burrow_vmm::memfile::Layer,
+pub(crate) struct OpenLayer {
+    pub(crate) file: std::fs::File,
+    pub(crate) layer: burrow_vmm::memfile::Layer,
     /// A sealed layer, read through its key rather than from `file`.
-    sealed: Option<Box<burrow_vmm::sealed::SealedFile>>,
+    pub(crate) sealed: Option<Box<burrow_vmm::sealed::SealedFile>>,
 }
 
 impl OpenLayer {
-    fn chunks(&self, chunk_size: u64) -> impl Iterator<Item = u64> + '_ {
+    pub(crate) fn chunks(&self, chunk_size: u64) -> impl Iterator<Item = u64> + '_ {
         self.layer
             .defined
             .iter()
@@ -156,7 +150,7 @@ impl OpenLayer {
 
 /// Opens a chain, oldest first, each layer with the ranges it defines: a
 /// diff's from its page map, never from the filesystem.
-fn open_layers(
+pub(crate) fn open_layers(
     paths: &[PathBuf],
     extents: &dyn burrow_vmm::memfile::Extents,
     keys: &burrow_common::datakey::Keys,
@@ -186,7 +180,7 @@ fn open_layers(
 
 /// Reads one chunk of the chain as the guest sees it: oldest layer first, each
 /// newer one written over it where it holds data.
-fn read_merged(layers: &[OpenLayer], start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_merged(layers: &[OpenLayer], start: u64, end: u64) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; (end - start) as usize];
     for layer in layers {
         for (s, e) in layer.layer.overlapping(start, end) {
@@ -559,7 +553,7 @@ async fn get_chunk(store: &ObjectStore, digest: &str) -> Result<Vec<u8>, Status>
 
 /// Writes a chunk at its offset, leaving its zero pages as holes so a filled
 /// file is as sparse as the one that was uploaded.
-fn write_chunk(file: &std::fs::File, start: u64, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_chunk(file: &std::fs::File, start: u64, bytes: &[u8]) -> std::io::Result<()> {
     let mut run: Option<usize> = None;
     let pages = bytes.len().div_ceil(PAGE);
     for page in 0..=pages {
@@ -727,7 +721,7 @@ async fn read_local(path: Arc<PathBuf>, offset: u64, len: u64) -> std::io::Resul
     .map_err(std::io::Error::other)?
 }
 
-fn create_sized(path: &Path, size: u64) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_sized(path: &Path, size: u64) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -743,342 +737,6 @@ pub fn marker_path(path: &Path) -> PathBuf {
     name.push(".");
     name.push(MARKER_SUFFIX);
     path.with_file_name(name)
-}
-
-fn write_marker(path: &Path, index: &ImageIndex) -> std::io::Result<()> {
-    let marker = marker_path(path);
-    let temp = marker.with_extension("tmp");
-    std::fs::write(
-        &temp,
-        serde_json::to_vec(index).map_err(std::io::Error::other)?,
-    )?;
-    std::fs::rename(&temp, &marker)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    Missing,
-    Fetching,
-    Present,
-}
-
-struct State {
-    slots: HashMap<u64, Slot>,
-    remaining: usize,
-    /// Every name the file is reachable by that carries a marker, removed
-    /// together once it is complete.
-    markers: Vec<PathBuf>,
-}
-
-/// A memory file being filled in from the object store while a guest runs on
-/// it.
-///
-/// Faults and the background fill both go through [`Self::claim`], so a chunk
-/// is fetched once whoever wants it first, and a fault for a chunk the fill is
-/// already fetching waits for that fetch rather than starting another.
-pub struct Hydrator {
-    path: PathBuf,
-    file: std::fs::File,
-    index: ImageIndex,
-    store: ObjectStore,
-    runtime: tokio::runtime::Handle,
-    state: Mutex<State>,
-    arrived: Condvar,
-    done: tokio::sync::watch::Sender<bool>,
-    cancelled: std::sync::atomic::AtomicBool,
-}
-
-impl Hydrator {
-    /// Starts filling a new file at `path` from `index`.
-    pub fn begin(store: ObjectStore, index: ImageIndex, path: &Path) -> std::io::Result<Arc<Self>> {
-        let file = create_sized(path, index.size)?;
-        write_marker(path, &index)?;
-        Ok(Self::new(store, index, path, file))
-    }
-
-    /// Picks up a fill a restart interrupted, if `path` has one, of the image
-    /// whose index is at `key`. Nothing written before the restart is
-    /// trusted: a chunk may have been half way through its write.
-    pub fn resume(
-        store: ObjectStore,
-        path: &Path,
-        key: &str,
-    ) -> Option<std::io::Result<Arc<Self>>> {
-        let bytes = burrow_vmm::beneath::read(&marker_path(path)).ok()?;
-        Some((|| {
-            let index: ImageIndex =
-                serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
-            store.learn_index(key, &index);
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)?;
-            file.set_len(index.size)?;
-            Ok(Self::new(store, index, path, file))
-        })())
-    }
-
-    fn new(store: ObjectStore, index: ImageIndex, path: &Path, file: std::fs::File) -> Arc<Self> {
-        let slots: HashMap<u64, Slot> = index.chunks.keys().map(|&n| (n, Slot::Missing)).collect();
-        let remaining = slots.len();
-        let hydrator = Arc::new(Self {
-            path: path.to_path_buf(),
-            file,
-            store,
-            runtime: tokio::runtime::Handle::current(),
-            state: Mutex::new(State {
-                slots,
-                remaining,
-                markers: vec![marker_path(path)],
-            }),
-            arrived: Condvar::new(),
-            done: tokio::sync::watch::channel(false).0,
-            cancelled: std::sync::atomic::AtomicBool::new(false),
-            index,
-        });
-        if remaining == 0 {
-            hydrator.complete(&mut hydrator.state.lock().unwrap());
-        }
-        hydrator
-    }
-
-    /// Fills in every chunk no fault has asked for yet, behind the guest.
-    pub fn start(self: &Arc<Self>) {
-        let this = Arc::clone(self);
-        tokio::spawn(async move { this.fill().await });
-    }
-
-    /// Forgets one name of the file, for one reader that is gone. A snapshot
-    /// and the sandboxes restored from it share a fill, so it stops only once
-    /// no name is left that anything will read.
-    pub fn detach(&self, path: &Path) {
-        let marker = marker_path(path);
-        let mut state = self.state.lock().unwrap();
-        state.markers.retain(|held| *held != marker);
-        let _ = std::fs::remove_file(&marker);
-        if state.markers.is_empty() {
-            self.cancelled
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    pub fn is_complete(&self) -> bool {
-        *self.done.borrow()
-    }
-
-    /// Waits for the whole file to be present.
-    pub async fn wait(&self) {
-        let mut done = self.done.subscribe();
-        let _ = done.wait_for(|done| *done).await;
-    }
-
-    /// Gives the file a second name, marked as incomplete for as long as it
-    /// is. Returns whether it still is.
-    pub fn link_to(&self, dest: &Path) -> std::io::Result<bool> {
-        let mut state = self.state.lock().unwrap();
-        std::fs::hard_link(&self.path, dest)?;
-        if state.remaining == 0 {
-            return Ok(false);
-        }
-        write_marker(dest, &self.index)?;
-        state.markers.push(marker_path(dest));
-        Ok(true)
-    }
-
-    /// Takes a chunk to fetch, or waits out someone else's fetch of it.
-    /// `None` means it is already present.
-    fn claim(&self, n: u64, wait: bool) -> Option<()> {
-        let mut state = self.state.lock().unwrap();
-        loop {
-            match state.slots.get(&n).copied() {
-                None | Some(Slot::Present) => return None,
-                Some(Slot::Fetching) if wait => state = self.arrived.wait(state).unwrap(),
-                Some(Slot::Fetching) => return None,
-                Some(Slot::Missing) => {
-                    state.slots.insert(n, Slot::Fetching);
-                    return Some(());
-                }
-            }
-        }
-    }
-
-    fn settle(&self, n: u64, result: &Result<(), Status>) {
-        let mut state = self.state.lock().unwrap();
-        if result.is_ok() {
-            state.slots.insert(n, Slot::Present);
-            state.remaining -= 1;
-            if state.remaining == 0 {
-                self.complete(&mut state);
-            }
-        } else {
-            state.slots.insert(n, Slot::Missing);
-        }
-        drop(state);
-        self.arrived.notify_all();
-    }
-
-    fn complete(&self, state: &mut State) {
-        if let Err(err) = self.file.sync_data() {
-            tracing::warn!(path = %self.path.display(), %err, "could not flush a filled image");
-            return;
-        }
-        for marker in state.markers.drain(..) {
-            let _ = std::fs::remove_file(marker);
-        }
-        self.done.send_replace(true);
-        tracing::info!(
-            path = %self.path.display(),
-            bytes = self.index.stored_bytes(),
-            "image fully arrived from the object store"
-        );
-    }
-
-    async fn fetch(&self, n: u64) -> Result<Vec<u8>, Status> {
-        fetch_chunk(&self.store, &self.index.chunks[&n]).await
-    }
-
-    fn write(&self, n: u64, bytes: &[u8]) -> Result<(), Status> {
-        write_chunk(&self.file, self.index.range(n).0, bytes)
-            .map_err(|err| Status::internal(format!("writing {}: {err}", self.path.display())))
-    }
-
-    async fn fill(self: Arc<Self>) {
-        let started = std::time::Instant::now();
-        let mut backoff = std::time::Duration::from_secs(1);
-        loop {
-            if self.is_complete() || self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            let wanted: Vec<u64> = {
-                let state = self.state.lock().unwrap();
-                let mut wanted: Vec<u64> = state
-                    .slots
-                    .iter()
-                    .filter(|(_, slot)| **slot == Slot::Missing)
-                    .map(|(n, _)| *n)
-                    .collect();
-                wanted.sort_unstable();
-                wanted
-            };
-            let keys = wanted.iter().map(|n| chunk_key(&self.index.chunks[n]));
-            if let Err(err) = self.store.prefetch(keys.collect::<Vec<_>>()).await {
-                tracing::warn!(path = %self.path.display(), %err, "could not ready the image's reads");
-            }
-            let failed = std::sync::atomic::AtomicUsize::new(0);
-            futures::stream::iter(wanted)
-                .for_each_concurrent(PARALLELISM, |n| {
-                    let this = Arc::clone(&self);
-                    let failed = &failed;
-                    async move {
-                        if this.cancelled.load(std::sync::atomic::Ordering::Relaxed)
-                            || this.claim(n, false).is_none()
-                        {
-                            return;
-                        }
-                        let result = match this.fetch(n).await {
-                            Ok(bytes) => {
-                                let writer = Arc::clone(&this);
-                                tokio::task::spawn_blocking(move || writer.write(n, &bytes))
-                                    .await
-                                    .unwrap_or_else(|err| {
-                                        Err(Status::internal(format!("writing a chunk: {err}")))
-                                    })
-                            }
-                            Err(err) => Err(err),
-                        };
-                        if let Err(err) = &result {
-                            failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            tracing::warn!(path = %this.path.display(), chunk = n, %err, "could not fill a chunk");
-                        }
-                        this.settle(n, &result);
-                    }
-                })
-                .await;
-            if failed.into_inner() > 0 {
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
-            } else {
-                // Whatever is left is a fault's fetch still in flight.
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        }
-        tracing::debug!(
-            path = %self.path.display(),
-            took_ms = started.elapsed().as_millis() as u64,
-            "background fill finished"
-        );
-    }
-
-    /// Fetches the chunks `numbers` names that nobody has yet, in parallel,
-    /// from a thread outside the runtime.
-    fn ensure_chunks(&self, numbers: impl IntoIterator<Item = u64>) -> std::io::Result<()> {
-        let mut claimed = Vec::new();
-        let mut waited = Vec::new();
-        for n in numbers {
-            match self.claim(n, false) {
-                Some(()) => claimed.push(n),
-                None => waited.push(n),
-            }
-        }
-        let fetched: Vec<(u64, Result<Vec<u8>, Status>)> = self.runtime.block_on(
-            futures::stream::iter(claimed)
-                .map(|n| async move { (n, self.fetch(n).await) })
-                .buffer_unordered(PARALLELISM * 2)
-                .collect(),
-        );
-        let mut first_error = None;
-        for (n, bytes) in fetched {
-            let result = bytes.and_then(|bytes| self.write(n, &bytes));
-            self.settle(n, &result);
-            if let Err(err) = result {
-                first_error.get_or_insert(err);
-            }
-        }
-        if let Some(err) = first_error {
-            return Err(std::io::Error::other(err.message().to_string()));
-        }
-        // Chunks someone else was fetching: wait for theirs, and fetch any
-        // whose fetch failed.
-        for n in waited {
-            while self.claim(n, true).is_some() {
-                let result = self
-                    .runtime
-                    .block_on(self.fetch(n))
-                    .and_then(|bytes| self.write(n, &bytes));
-                self.settle(n, &result);
-                result.map_err(|err| std::io::Error::other(err.message().to_string()))?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl burrow_vmm::PageSource for Hydrator {
-    fn extents(&self) -> Vec<(u64, u64)> {
-        let mut out: Vec<(u64, u64)> = Vec::new();
-        for &n in self.index.chunks.keys() {
-            let (start, end) = self.index.range(n);
-            match out.last_mut() {
-                Some(last) if last.1 == start => last.1 = end,
-                _ => out.push((start, end)),
-            }
-        }
-        out
-    }
-
-    fn ensure(&self, offset: u64, len: u64) -> std::io::Result<()> {
-        let chunk = self.index.chunk_size;
-        self.ensure_chunks((offset / chunk)..(offset + len).div_ceil(chunk))
-    }
-
-    fn ensure_all(&self, offsets: &[u64], page_size: u64) -> std::io::Result<()> {
-        let chunk = self.index.chunk_size;
-        let numbers: std::collections::BTreeSet<u64> = offsets
-            .iter()
-            .flat_map(|&offset| (offset / chunk)..(offset + page_size).div_ceil(chunk))
-            .collect();
-        self.ensure_chunks(numbers)
-    }
 }
 
 /// Collects chunks no index references any more.

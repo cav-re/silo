@@ -825,7 +825,9 @@ impl FleetStore {
 
 /// Whether `key` is an index a grant can name chunks by.
 pub fn is_index(key: &str) -> bool {
-    key.ends_with(".caibx") || key.ends_with(COMMAND_LOGS)
+    key.ends_with(".caibx")
+        || key.ends_with(burrow_common::pack::INDEX_SUFFIX)
+        || key.ends_with(COMMAND_LOGS)
 }
 
 /// A sandbox generation's command log indexes, as one object.
@@ -834,6 +836,14 @@ const COMMAND_LOGS: &str = "/command-logs.json";
 /// The chunk keys an index's bytes name.
 pub(crate) fn chunks_named(path: &str, bytes: &[u8]) -> Result<HashSet<String>, Status> {
     let unreadable = |err: String| Status::data_loss(format!("index {path} is unreadable: {err}"));
+    if path.ends_with(burrow_common::pack::INDEX_SUFFIX) {
+        let (body, _) = burrow_common::caibx::split_mac(bytes);
+        return Ok(burrow_common::pack::decode(body)
+            .map_err(unreadable)?
+            .objects()
+            .map(|id| burrow_common::caibx::chunk_key(&id))
+            .collect());
+    }
     let indexes = match path.ends_with(COMMAND_LOGS) {
         true => serde_json::from_slice::<BTreeMap<String, burrow_common::caibx::ImageIndex>>(bytes)
             .map_err(|err| unreadable(err.to_string()))?
@@ -892,6 +902,31 @@ mod tests {
         };
         let bytes = burrow_common::caibx::encode(&index).unwrap();
         let named = chunks_named("sandboxes/s/1/root.ext4.caibx", &bytes).unwrap();
+        let packed = burrow_common::pack::PackIndex {
+            size: burrow_common::pack::SEGMENT,
+            segments: [(
+                0,
+                burrow_common::pack::Segment {
+                    id: "cd".repeat(32),
+                    place: burrow_common::pack::Place::Packed {
+                        pack: "ef".repeat(32),
+                        offset: 0,
+                        len: 10,
+                        pages: Default::default(),
+                    },
+                },
+            )]
+            .into(),
+            packs: [("ef".repeat(32), 10)].into(),
+        };
+        let mut bytes = burrow_common::pack::encode(&packed).unwrap();
+        bytes.extend_from_slice(&[7; 32]);
+        bytes.extend_from_slice(burrow_common::caibx::INDEX_MAC);
+        assert!(is_index("sandboxes/s/1/snapshot.mem.bpix"));
+        assert_eq!(
+            chunks_named("sandboxes/s/1/snapshot.mem.bpix", &bytes).unwrap(),
+            [burrow_common::caibx::chunk_key(&"ef".repeat(32))].into()
+        );
         assert!(named.contains(&burrow_common::caibx::chunk_key(&"ab".repeat(32))));
         assert!(named.contains(&burrow_common::caibx::chunk_key(
             &burrow_common::caibx::zero_id(burrow_common::caibx::CHUNK_SIZE)
