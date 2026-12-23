@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(hotplugged["num_queues"], 2);
         assert_eq!(hotplugged["poll_us"], crate::DISK_POLL_US);
         assert_eq!(hotplugged["sparse"], true);
-        assert_eq!(hotplugged.as_object().unwrap().len(), 9);
+        assert_eq!(hotplugged.as_object().unwrap().len(), 10);
         let read_only = disk(
             &crate::DriveSpec::root_ro("rootfs.ext4"),
             Guest::LINUX,
