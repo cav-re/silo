@@ -25,6 +25,7 @@ use burrow_proto::api::v1::{LimitsOutcome, ResourceChange, ResourceOutcome};
 
 mod adopt;
 mod create;
+mod evict;
 mod fork;
 mod install;
 mod leases;
@@ -264,6 +265,23 @@ async fn with_frozen<T>(
 /// published ports cannot collide with the host's own connections.
 const HOST_PORT_RANGE: std::ops::Range<u16> = 20000..30000;
 
+/// When suspended sandboxes' local snapshots are evicted to the object store.
+///
+/// Eviction starts when free disk on the filesystem admission measures drops
+/// below `below_free_bytes`, and evicts least-frequently-used suspended
+/// sandboxes until free disk reaches `until_free_bytes`. Zero disables it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StateEvictionPolicy {
+    pub below_free_bytes: u64,
+    pub until_free_bytes: u64,
+}
+
+impl StateEvictionPolicy {
+    pub fn is_enabled(&self) -> bool {
+        self.below_free_bytes > 0
+    }
+}
+
 #[derive(Clone)]
 pub struct NodeConfig {
     pub data_dir: PathBuf,
@@ -387,6 +405,9 @@ pub struct NodeConfig {
     /// The shortest interval a sandbox's checkpoints are taken at, whatever
     /// its policy asks, so no tenant can hammer the object store.
     pub checkpoint_min_secs: u64,
+    /// How free disk pressure evicts suspended sandboxes' local snapshots to
+    /// the object store, where a resume restores them cold.
+    pub state_eviction: StateEvictionPolicy,
 }
 
 /// How VMMs are jailed on this node.

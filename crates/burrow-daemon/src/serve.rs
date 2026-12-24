@@ -392,6 +392,26 @@ pub struct ServeArgs {
     /// of the filesystem.
     #[arg(long, env = "BURROWD_DISK_RESERVE_MIB")]
     pub disk_reserve_mib: Option<u64>,
+    /// Free disk on the filesystem admission measures, in MiB, below which
+    /// suspended sandboxes' local snapshots are evicted to the object store.
+    /// Eviction keeps the stored copy and a resume restores it cold. 0, the
+    /// default, disables eviction.
+    #[arg(long, default_value_t = 0, env = "BURROWD_STATE_EVICT_BELOW_FREE_MIB")]
+    pub state_evict_below_free_mib: u64,
+    /// Free disk, in MiB, eviction aims for once it starts: least-frequently
+    /// used suspended sandboxes are evicted until free disk reaches it. Must
+    /// be at least --state-evict-below-free-mib; 0 is allowed only when
+    /// eviction is disabled.
+    #[arg(long, default_value_t = 0, env = "BURROWD_STATE_EVICT_UNTIL_FREE_MIB")]
+    pub state_evict_until_free_mib: u64,
+    /// Seconds between checks of free disk for state eviction.
+    #[arg(
+        long,
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(1..),
+        env = "BURROWD_STATE_EVICT_INTERVAL_SECS"
+    )]
+    pub state_evict_interval_secs: u64,
     /// The interface public addresses arrive on. Unset uses the interface the
     /// node reaches each pool's gateway through.
     #[arg(long, env = "BURROWD_PUBLIC_INTERFACE")]
@@ -1329,6 +1349,38 @@ fn loop_direct_io(sys: &std::path::Path, dev: u64) -> Option<bool> {
 /// Both are expressed in seconds but neither is a deadline anyone measures
 /// precisely, so a coarse sweep costs nothing and keeps the node quiet.
 pub(crate) const REAP_INTERVAL_SECS: u64 = 10;
+
+fn state_eviction_policy(args: &ServeArgs) -> crate::sandbox::StateEvictionPolicy {
+    crate::sandbox::StateEvictionPolicy {
+        below_free_bytes: args
+            .state_evict_below_free_mib
+            .saturating_mul(burrow_common::disk::MIB),
+        until_free_bytes: args
+            .state_evict_until_free_mib
+            .saturating_mul(burrow_common::disk::MIB),
+    }
+}
+
+fn validate_state_eviction(
+    policy: &crate::sandbox::StateEvictionPolicy,
+    has_object_store: bool,
+) -> Result<(), String> {
+    if policy.is_enabled() && !has_object_store {
+        return Err(
+            "eviction needs --object-store: evicted state restores cold from the object store"
+                .to_string(),
+        );
+    }
+    if policy.is_enabled() && policy.until_free_bytes < policy.below_free_bytes {
+        return Err(format!(
+            "the target free space ({} MiB) is below the trigger ({} MiB); eviction would start \
+             without a target to stop at",
+            policy.until_free_bytes / burrow_common::disk::MIB,
+            policy.below_free_bytes / burrow_common::disk::MIB
+        ));
+    }
+    Ok(())
+}
 
 fn warm_policy(args: &ServeArgs) -> crate::warm::WarmPolicy {
     let mut policy = crate::warm::WarmPolicy {
@@ -2754,6 +2806,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     disk_io
         .validate()
         .map_err(|reason| anyhow::anyhow!("--sandbox-disk-*: {reason}"))?;
+    let state_eviction = state_eviction_policy(&args);
+    validate_state_eviction(&state_eviction, object_store.is_some()).map_err(|reason| {
+        anyhow::anyhow!("--state-evict-below-free-mib/--state-evict-until-free-mib: {reason}")
+    })?;
     let sandboxes = SandboxManager::new(
         NodeConfig {
             data_dir: args.data_dir.clone(),
@@ -2825,6 +2881,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             public: public_config(&args),
             warm: warm_policy(&args),
             checkpoint_min_secs: args.checkpoint_min_secs,
+            state_eviction,
             bandwidth,
             disk_io,
         },
@@ -2864,6 +2921,11 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     {
         let sandboxes = sandboxes.clone();
         tokio::spawn(async move { sandboxes.checkpoint_running().await });
+    }
+    {
+        let sandboxes = sandboxes.clone();
+        let every = Duration::from_secs(args.state_evict_interval_secs);
+        tokio::spawn(async move { sandboxes.evict_states(every).await });
     }
     {
         let sandboxes = sandboxes.clone();
@@ -3654,6 +3716,41 @@ mod tests {
         let cli = Cli::try_parse_from(["burrowd"]).unwrap();
         assert_eq!(cli.serve.disk_overcommit, 1.0);
         assert_eq!(cli.serve.disk_reserve_mib, None);
+        assert_eq!(cli.serve.state_evict_below_free_mib, 0);
+        assert_eq!(cli.serve.state_evict_until_free_mib, 0);
+        assert_eq!(cli.serve.state_evict_interval_secs, 60);
+        assert!(validate_state_eviction(&state_eviction_policy(&cli.serve), false).is_ok());
+        let cli = Cli::try_parse_from([
+            "burrowd",
+            "--state-evict-below-free-mib",
+            "20480",
+            "--state-evict-until-free-mib",
+            "40960",
+            "--state-evict-interval-secs",
+            "30",
+        ])
+        .unwrap();
+        assert_eq!(cli.serve.state_evict_below_free_mib, 20480);
+        assert_eq!(cli.serve.state_evict_until_free_mib, 40960);
+        assert_eq!(cli.serve.state_evict_interval_secs, 30);
+        assert!(validate_state_eviction(&state_eviction_policy(&cli.serve), true).is_ok());
+        assert!(
+            validate_state_eviction(&state_eviction_policy(&cli.serve), false).is_err(),
+            "eviction without an object store would evict state it cannot restore"
+        );
+        let too_low = Cli::try_parse_from([
+            "burrowd",
+            "--state-evict-below-free-mib",
+            "20480",
+            "--state-evict-until-free-mib",
+            "10240",
+        ])
+        .unwrap();
+        assert!(validate_state_eviction(&state_eviction_policy(&too_low.serve), true).is_err());
+        let no_target =
+            Cli::try_parse_from(["burrowd", "--state-evict-below-free-mib", "20480"]).unwrap();
+        assert!(validate_state_eviction(&state_eviction_policy(&no_target.serve), true).is_err());
+        assert!(Cli::try_parse_from(["burrowd", "--state-evict-interval-secs", "0"]).is_err());
         let cli = Cli::try_parse_from([
             "burrowd",
             "--disk-overcommit",

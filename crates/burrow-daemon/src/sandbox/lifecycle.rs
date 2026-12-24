@@ -178,14 +178,20 @@ impl SandboxManager {
             reason = why.message(),
             "booting a suspended sandbox on its disk; its memory cannot be restored here"
         );
-        sandbox.discard_memory().await;
-        sandbox.base_record.lock().unwrap().state_reason =
-            format!("{REASON_MEMORY_UNRESTORABLE}: {}", why.message());
-        self.note_memory_discarded(sandbox, why.message());
-        self.resync_public(sandbox).await;
-        self.storage.forget_stored(sandbox).await;
-        self.storage.volumes.release_all(id);
-        self.persist(sandbox).await;
+        {
+            let _eviction = sandbox.durable.eviction.lock().await;
+            if sandbox.durable.is_evicted() {
+                self.restore_disk_locked(sandbox).await?;
+            }
+            sandbox.discard_memory().await;
+            sandbox.base_record.lock().unwrap().state_reason =
+                format!("{REASON_MEMORY_UNRESTORABLE}: {}", why.message());
+            self.note_memory_discarded(sandbox, why.message());
+            self.resync_public(sandbox).await;
+            self.storage.forget_stored(sandbox).await;
+            self.storage.volumes.release_all(id);
+            self.persist(sandbox).await;
+        }
         self.start_now(id, BootKernel::Default).await
     }
 
@@ -224,6 +230,8 @@ impl SandboxManager {
                  it; try again shortly"
             )));
         }
+        let _eviction = sandbox.durable.eviction.lock().await;
+        let was_evicted = sandbox.durable.is_evicted();
         if sandbox.is_suspended() {
             let written = sandbox
                 .base_record
@@ -238,7 +246,9 @@ impl SandboxManager {
             )?;
         }
         let saved = sandbox.base_record.lock().unwrap().kernel.clone();
-        crate::kernels::require_saved(&sandbox.workdir, saved.as_ref()).await?;
+        if !was_evicted {
+            crate::kernels::require_saved(&sandbox.workdir, saved.as_ref()).await?;
+        }
         // Its disk is already counted; what is checked is that the node is not
         // already past its reserve, where a running guest's writes may fail.
         if !sandbox.is_running() {
@@ -293,8 +303,65 @@ impl SandboxManager {
         // stays suspended rather than resuming without its data.
         let volumes = record.policy.unwrap_or_default().volumes;
         self.claim_volumes(id, &volumes, guest_os).await?;
-        self.storage.regrant_volumes(&sandbox, &volumes).await?;
+        if !was_evicted {
+            self.storage.regrant_volumes(&sandbox, &volumes).await?;
+        }
         let uploading = sandbox.durable.stop_uploading().await;
+        if was_evicted {
+            let staged = match self.storage.rehydrate(&sandbox).await {
+                Ok(staged) => staged,
+                Err(err) => {
+                    if let Err(revert) = self.storage.remark_evicted(&sandbox).await {
+                        tracing::warn!(
+                            sandbox = id,
+                            err = revert.message(),
+                            "could not keep the state marked evicted after a failed restore"
+                        );
+                    }
+                    self.storage.volumes.release_all(id);
+                    return Err(err);
+                }
+            };
+            let mut linked = volumes.clone();
+            let prepared = async {
+                let sources = self.storage.volume_sources(&mut linked, true).await?;
+                self.storage
+                    .finish_workdir(
+                        &sandbox.workdir,
+                        sandbox.hypervisor,
+                        sandbox.lease.index,
+                        false,
+                        &linked,
+                        &sources,
+                    )
+                    .await?;
+                crate::kernels::require_saved(&sandbox.workdir, saved.as_ref()).await?;
+                Ok::<_, Status>(())
+            }
+            .await;
+            if let Err(err) = prepared {
+                if let Err(revert) = self.storage.abandon_rehydrated(&sandbox, staged).await {
+                    tracing::warn!(
+                        sandbox = id,
+                        err = revert.message(),
+                        "could not keep the state marked evicted after a failed restore"
+                    );
+                }
+                self.storage.volumes.release_all(id);
+                return Err(err);
+            }
+            if let Err(err) = self.storage.commit_rehydrated(&sandbox, staged).await {
+                if let Err(revert) = self.storage.remark_evicted(&sandbox).await {
+                    tracing::warn!(
+                        sandbox = id,
+                        err = revert.message(),
+                        "could not keep the state marked evicted after a failed restore"
+                    );
+                }
+                self.storage.volumes.release_all(id);
+                return Err(err);
+            }
+        }
         if let Err(err) = self.storage.mark_running(&sandbox).await {
             self.storage.volumes.release_all(id);
             return Err(err);
@@ -329,6 +396,13 @@ impl SandboxManager {
                 format!("its last resume failed: {}", err.message());
             self.persist(&sandbox).await;
             return Err(err);
+        }
+        if was_evicted && !sandbox.hypervisor.capabilities().is_lazy_memory_supported {
+            // A restore that copied the memory file in leaves it unsealed
+            // until the next suspend; seal it behind the restore as an adopt
+            // does.
+            let sealing = Arc::clone(&sandbox);
+            tokio::spawn(async move { sealing.seal_plain_layers().await });
         }
         self.readdress_resumed(&sandbox).await;
         sandbox.base_record.lock().unwrap().inspection_root_digest = inspection_root;
@@ -372,10 +446,28 @@ impl SandboxManager {
         is_replaced: bool,
     ) -> Result<common::Sandbox, Status> {
         let id = sandbox.id();
-        let discarded = match sandbox.is_suspended() {
+        let was_suspended = sandbox.is_suspended();
+        let discarded = match was_suspended {
             true => self.resume_now(id).await.err(),
             false => None,
         };
+        // Hold eviction off from before deciding the disk is real until the
+        // stopped sandbox's stored state is gone, so an eviction cannot turn
+        // the disk into a sparse placeholder under the stop and purge.
+        let _eviction = sandbox.durable.eviction.lock().await;
+        if sandbox.durable.is_evicted() {
+            // Its local disk is only a sparse placeholder after eviction.
+            // Restore the real one before stopping discards the memory and
+            // purges the stored copy.
+            if let Err(disk) = self.restore_disk_locked(sandbox).await {
+                return Err(Status::failed_precondition(format!(
+                    "sandbox {id} is suspended with its local snapshot evicted, and \
+                     its disk could not be restored from the object store to stop \
+                     it safely: {}",
+                    disk.message()
+                )));
+            }
+        }
         if let Some(err) = &discarded {
             tracing::warn!(
                 sandbox = id,
@@ -474,6 +566,15 @@ impl SandboxManager {
             )));
         }
         drop(sandbox.clear_stale_vmm(std::time::Duration::ZERO).await?);
+        if sandbox.durable.is_evicted() {
+            if sandbox.is_suspended() {
+                return Err(Status::failed_precondition(format!(
+                    "sandbox {id} is suspended with its local snapshot evicted; resume it instead \
+                     (`burrow resume {id}`)"
+                )));
+            }
+            self.restore_evicted_disk(&sandbox).await?;
+        }
         let record = sandbox.record();
         let is_held = record.state == common::SandboxState::Stopped as i32
             && self

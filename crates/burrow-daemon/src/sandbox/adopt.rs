@@ -173,10 +173,14 @@ impl SandboxManager {
                 .await
                 .unwrap_or(false)
         };
-        let is_resumable =
-            row.state == common::SandboxState::Suspended as i32 && exists(layout.state).await;
+        let local = crate::durable::load_local(&workdir).await;
+        let is_evicted = local
+            .as_ref()
+            .is_some_and(|local| local.is_evicted_current());
+        let is_resumable = row.state == common::SandboxState::Suspended as i32
+            && (exists(layout.state).await || is_evicted);
 
-        if !exists(disk_file(guest_os)).await {
+        if !exists(disk_file(guest_os)).await && !is_evicted {
             tracing::warn!(
                 sandbox = row.id,
                 "nothing of the sandbox is left on disk; recording it deleted"
