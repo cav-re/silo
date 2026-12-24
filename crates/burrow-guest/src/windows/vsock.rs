@@ -27,7 +27,7 @@ use tokio::io::{
 use tokio::sync::mpsc;
 use tonic::transport::server::Connected;
 use windows_sys::Win32::Networking::WinSock::{
-    INVALID_SOCKET, SD_SEND, SOCK_STREAM, SOCKADDR, SOCKET, SOCKET_ERROR,
+    INVALID_SOCKET, SD_BOTH, SD_SEND, SOCK_STREAM, SOCKADDR, SOCKET, SOCKET_ERROR,
     WSA_FLAG_NO_HANDLE_INHERIT, WSADATA, WSASocketW, WSAStartup, accept, bind, closesocket, listen,
     recv, send, shutdown,
 };
@@ -45,6 +45,9 @@ const VMADDR_CID_ANY: u32 = u32::MAX;
 const HOST_CID: u32 = 2;
 /// Bytes buffered between a socket's threads and tonic, each way.
 const BRIDGE_BYTES: usize = 256 * 1024;
+/// How many times in a row a send viosock refuses for want of room is
+/// retried, waiting up to 50 ms each, before the connection is given up.
+const SEND_WAITS: u32 = 1200;
 
 /// viosock's `SOCKADDR_VM`.
 #[repr(C)]
@@ -297,18 +300,47 @@ fn bridge(socket: Arc<Socket>, runtime: &tokio::runtime::Handle) -> DuplexStream
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
-                let mut sent = 0;
-                while sent < n {
-                    // SAFETY: the range is within `buf`.
-                    let rc = unsafe { send(socket.0, buf[sent..n].as_ptr(), (n - sent) as i32, 0) };
-                    if rc <= 0 {
-                        return;
-                    }
-                    sent += rc as usize;
+                if let Err(err) = send_all(&socket, &buf[..n]) {
+                    // Both ways, so the reader sees its end too and the
+                    // connection closes rather than stalling with its
+                    // replies, keepalive answers among them, unsent.
+                    tracing::warn!(%err, "vsock send failed; closing the connection");
+                    // SAFETY: shuts down a socket this thread still holds.
+                    unsafe { shutdown(socket.0, SD_BOTH) };
+                    return;
                 }
             }
             // SAFETY: half-closes a socket this thread still holds.
             unsafe { shutdown(socket.0, SD_SEND) };
         });
     agent
+}
+
+/// Sends all of `bytes`, waiting out what viosock reports while the host has
+/// no room for more.
+fn send_all(socket: &Socket, bytes: &[u8]) -> std::io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{WSAEINTR, WSAENOBUFS, WSAEWOULDBLOCK};
+    let mut sent = 0;
+    let mut waits = 0u32;
+    while sent < bytes.len() {
+        let chunk = &bytes[sent..];
+        // SAFETY: the range is within `bytes`.
+        let rc = unsafe { send(socket.0, chunk.as_ptr(), chunk.len() as i32, 0) };
+        if rc > 0 {
+            sent += rc as usize;
+            waits = 0;
+            continue;
+        }
+        let err = wsa_error();
+        let is_full = matches!(
+            err.raw_os_error(),
+            Some(WSAEWOULDBLOCK | WSAENOBUFS | WSAEINTR)
+        );
+        if rc == 0 || !is_full || waits >= SEND_WAITS {
+            return Err(err);
+        }
+        waits += 1;
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(waits.min(50))));
+    }
+    Ok(())
 }
