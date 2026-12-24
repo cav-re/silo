@@ -124,10 +124,15 @@ ARG OPENH264_SHA256_AARCH64=9ac664b0154fd0868491c2a904397b8a05779874c0603b8b1f16
 # without mounting them (mkfs.ext4 -d). For `burrow templates build
 # --windows`, p7zip-full reads the Windows installer and virtio-win ISOs,
 # wimtools (wimlib-imagex) changes their images, and dosfstools and mtools
-# write the FAT32 install disk, none of them mounting anything.
+# write the FAT32 install disk, none of them mounting anything. swtpm and
+# libtpms, which every sandbox with a TPM runs, are pinned: a change to either
+# is a reviewed change here.
+ARG SWTPM_VERSION=0.7.1-1.3
+ARG LIBTPMS_VERSION=0.9.2-3.1+deb12u1
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bzip2 ca-certificates curl iproute2 libstdc++6 nftables e2fsprogs \
-        wireguard-tools conntrack swtpm p7zip-full wimtools \\
+        wireguard-tools conntrack p7zip-full wimtools \
+        swtpm=${SWTPM_VERSION} swtpm-libs=${SWTPM_VERSION} libtpms0=${LIBTPMS_VERSION} \
         dosfstools mtools && \
     rm -rf /var/lib/apt/lists/*
 
