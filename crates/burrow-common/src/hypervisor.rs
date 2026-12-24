@@ -420,6 +420,7 @@ impl Guest {
                 TemplateKind::Image => GuestProfile {
                     flush_command: &["sync"],
                     warm_command: &["sh", "-c", "true"],
+                    shutdown_command: &[],
                     is_network_in_handshake: false,
                     is_root_freezable: true,
                     memory_hotplug: Some(MemoryHotplug::VirtioMem),
@@ -439,6 +440,7 @@ impl Guest {
                 TemplateKind::Disk => GuestProfile {
                     flush_command: &["sync"],
                     warm_command: &["sh", "-c", "true"],
+                    shutdown_command: &[],
                     is_network_in_handshake: true,
                     is_root_freezable: true,
                     memory_hotplug: None,
@@ -461,6 +463,7 @@ impl Guest {
                     "Get-Volume | Where-Object FileSystem -eq NTFS | Write-VolumeCache -ErrorAction SilentlyContinue",
                 ],
                 warm_command: &["cmd.exe", "/c", "rem"],
+                shutdown_command: &["shutdown.exe", "/s", "/t", "0", "/f", "/d", "p:0:0"],
                 is_network_in_handshake: true,
                 is_root_freezable: false,
                 memory_hotplug: Some(MemoryHotplug::Acpi),
@@ -477,6 +480,7 @@ impl Guest {
             GuestOs::MacOs => GuestProfile {
                 flush_command: &["sync"],
                 warm_command: &["sh", "-c", "true"],
+                shutdown_command: &[],
                 is_network_in_handshake: false,
                 is_root_freezable: false,
                 memory_hotplug: None,
@@ -523,6 +527,10 @@ pub struct GuestProfile {
     /// What a warm build runs once, so a clone's first exec does not fault
     /// in the agent's spawn path one page at a time.
     pub warm_command: &'static [&'static str],
+    /// What has the guest shut itself down cleanly, for a stop that powers
+    /// it off rather than killing its VMM; empty where a kill after the
+    /// flush leaves the disk as a shutdown would.
+    pub shutdown_command: &'static [&'static str],
     /// Every boot's handshake carries the guest's address: its agent is not
     /// init, and reads no kernel command line of Burrow's.
     pub is_network_in_handshake: bool,

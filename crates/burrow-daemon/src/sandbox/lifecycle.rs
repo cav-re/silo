@@ -75,6 +75,69 @@ async fn freeze_root(sandbox: &RunningSandbox) -> bool {
     )
 }
 
+/// How long a guest asked through its agent gets to power off.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a guest gets to power off after its power button is pressed.
+const POWER_BUTTON_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Has a guest whose profile names a `shutdown_command`
+/// power itself off: through its agent, then by its ACPI power button, each
+/// waited for a bounded time. Returns whether its VMM exited, which leaves
+/// the disk as the guest's own shutdown did; false is for the caller to
+/// flush and kill as for any other guest.
+async fn power_off(sandbox: &RunningSandbox) -> bool {
+    let command = sandbox.guest_os().profile().shutdown_command;
+    if command.is_empty() || !sandbox.is_running() {
+        return false;
+    }
+    let began = std::time::Instant::now();
+    // Held throughout, so the VMM exiting is not taken for the guest
+    // stopping on its own.
+    let mut slot = sandbox.vm.lock().await;
+    let Some(vm) = slot.as_mut() else {
+        return false;
+    };
+    let shutdown = burrow_proto::guest::v1::ExecStart {
+        cmd: command.iter().map(|arg| arg.to_string()).collect(),
+        ..Default::default()
+    };
+    // The agent goes down with the guest, so the command may never report
+    // back.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        guestconn::run_to_completion(sandbox, shutdown),
+    )
+    .await;
+    let mut how = "agent";
+    let mut is_off = vm
+        .wait_exited(SHUTDOWN_WAIT.saturating_sub(began.elapsed()))
+        .await;
+    if !is_off {
+        how = "power button";
+        is_off = match vm.power_button().await {
+            Ok(()) => vm.wait_exited(POWER_BUTTON_WAIT).await,
+            Err(err) => {
+                tracing::warn!(sandbox = sandbox.id(), %err, "could not press the power button");
+                false
+            }
+        };
+    }
+    match is_off {
+        true => tracing::info!(
+            sandbox = sandbox.id(),
+            how,
+            ms = began.elapsed().as_millis() as u64,
+            "guest powered off"
+        ),
+        false => tracing::warn!(
+            sandbox = sandbox.id(),
+            ms = began.elapsed().as_millis() as u64,
+            "guest did not power off when asked; stopping its VMM"
+        ),
+    }
+    is_off
+}
+
 const ENDED_DELETED: common::SessionEnd = common::SessionEnd::Deleted;
 
 const ENDED_STOPPED: common::SessionEnd = common::SessionEnd::Stopped;
@@ -420,10 +483,10 @@ impl SandboxManager {
                 "could not resume a suspended sandbox to stop it cleanly; discarding its memory"
             );
         }
-        // The VMM is killed, not powered off, so the guest's page cache
-        // would otherwise die with it and the disk a boot comes back to
-        // would miss what was last written.
-        if !is_replaced || !freeze_root(sandbox).await {
+        // A guest that is not powered off has its VMM killed, so its page
+        // cache would otherwise die with it and the disk a boot comes back
+        // to would miss what was last written.
+        if !power_off(sandbox).await && (!is_replaced || !freeze_root(sandbox).await) {
             flush_guest(sandbox).await;
         }
         sandbox.shutdown().await?;

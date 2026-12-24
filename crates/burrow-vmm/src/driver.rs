@@ -143,6 +143,12 @@ pub(crate) trait Driver: Send + Sync {
         Ok(0)
     }
 
+    /// Presses the machine's ACPI power button, which asks the guest to shut
+    /// down.
+    async fn power_button(&self) -> Result<()> {
+        Err(self.unsupported("press a guest's power button"))
+    }
+
     /// Waits for the guest to shut itself down, as after a `shutdown -h` in
     /// it.
     async fn wait_stopped(&self, _timeout: Duration) -> Result<()> {

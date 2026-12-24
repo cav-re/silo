@@ -579,6 +579,10 @@ impl Driver for ChVm {
         self.api.put_empty("/api/v1/vm.pause").await
     }
 
+    async fn power_button(&self) -> Result<()> {
+        self.api.put_empty("/api/v1/vm.power-button").await
+    }
+
     /// Resumes the guest, which after a restore first takes up the host
     /// ports the snapshotted VMM handed out.
     async fn resume(&self) -> Result<()> {

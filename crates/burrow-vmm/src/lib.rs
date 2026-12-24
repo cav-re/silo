@@ -420,6 +420,26 @@ impl Vm {
         self.0.pause().await
     }
 
+    /// Presses the machine's ACPI power button, where the backend has one.
+    pub async fn power_button(&self) -> Result<()> {
+        self.0.power_button().await
+    }
+
+    /// Waits up to `timeout` for the VMM process to exit on its own, as it
+    /// does once its guest has powered off. Returns whether it has.
+    pub async fn wait_exited(&mut self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.has_exited() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     pub async fn resume(&self) -> Result<()> {
         self.0.resume().await
     }
