@@ -344,6 +344,16 @@ pub struct ServeArgs {
         env = "BURROWD_REQUIRE_LEASE"
     )]
     pub is_lease_required: bool,
+    /// Offer guests nested virtualization, where the hypervisor and the
+    /// host's KVM can give it. Off by default: a nested guest reaches KVM's
+    /// nested virtualization code, which is more of the host kernel than an
+    /// ordinary guest touches.
+    #[arg(
+        long = "allow-nested-virt",
+        default_value_t = false,
+        env = "BURROWD_ALLOW_NESTED_VIRT"
+    )]
+    pub is_nested_virt_allowed: bool,
     /// The most sandboxes the node holds at once, in any state: a total
     /// (`10`), or a hypervisor's cap (`vz=2`), repeatable or comma-separated.
     /// Builds and warm builds hold a slot while their VM runs. A node offering
@@ -2597,9 +2607,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     warn_if_huge_page_fill_is_off(&hypervisors, args.is_firecracker_huge_page_fill_enabled);
     warn_unless_encrypted_at_rest(&args.data_dir);
     warn_if_taps_are_managed(std::path::Path::new("/"));
-    node_info.is_nested_virt_supported = hypervisors
-        .iter()
-        .any(|h| burrow_vmm::HypervisorExt::capabilities(*h).is_nested_virt_supported)
+    node_info.is_nested_virt_supported = args.is_nested_virt_allowed
+        && hypervisors
+            .iter()
+            .any(|h| burrow_vmm::HypervisorExt::capabilities(*h).is_nested_virt_supported)
         && burrow_vmm::is_nested_virt_supported();
     let kernels = Arc::new(
         crate::kernels::Kernels::load(&args.kernels, &args.default_kernels, &hypervisors).await?,
@@ -2771,6 +2782,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             tpm_uid_base: args.tpm_uid_base()?,
             hypervisors,
             kernels,
+            is_nested_virt_allowed: args.is_nested_virt_allowed,
             is_nested_virt_supported: node_info.is_nested_virt_supported,
             vmm_memory_overhead_mib,
             artifact_retention: Duration::from_secs(

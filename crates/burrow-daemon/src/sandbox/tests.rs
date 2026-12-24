@@ -1115,6 +1115,7 @@ pub(crate) async fn manager() -> SandboxManager {
             tpm_uid_base: 5_600_000,
             hypervisors: vec![Hypervisor::Firecracker],
             kernels: Default::default(),
+            is_nested_virt_allowed: false,
             is_nested_virt_supported: false,
             vmm_memory_overhead_mib: HashMap::new(),
             artifact_retention: std::time::Duration::from_secs(7 * 24 * 60 * 60),
@@ -1206,7 +1207,7 @@ async fn the_address_slice_is_taken_once_and_kept_while_sandboxes_exist() {
 
 /// A manager whose data directory is its own, for recovery tests.
 /// Firecracker and Cloud Hypervisor show a guest SVM or VMX only on
-/// x86_64, where the node's KVM nests.
+/// x86_64, where the node's KVM nests, and only on a node that allows it.
 #[tokio::test]
 async fn nested_virtualization_is_refused_where_it_cannot_be_given() {
     let mut manager = manager().await;
@@ -1214,6 +1215,18 @@ async fn nested_virtualization_is_refused_where_it_cannot_be_given() {
         is_nested_virt_enabled: true,
         ..Default::default()
     };
+    for hypervisor in [Hypervisor::Firecracker, Hypervisor::CloudHypervisor] {
+        let err = manager
+            .require_nested_virt(hypervisor, &nested)
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message().contains("--allow-nested-virt"),
+            "{}",
+            err.message()
+        );
+    }
+    manager.config_mut().is_nested_virt_allowed = true;
     let why = match cfg!(target_arch = "x86_64") {
         true => "nesting off",
         false => "needs an x86_64 node",

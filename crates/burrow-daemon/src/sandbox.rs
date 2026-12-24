@@ -310,8 +310,10 @@ pub struct NodeConfig {
     pub hypervisors: Vec<Hypervisor>,
     /// The kernels templates are built with here (`--kernel`).
     pub kernels: Arc<crate::kernels::Kernels>,
-    /// Whether a guest here can be given nested virtualization: a hypervisor
-    /// that can show it the extensions, on a KVM with nesting on.
+    /// Whether the node was started with `--allow-nested-virt`.
+    pub is_nested_virt_allowed: bool,
+    /// Whether a guest here can be given nested virtualization: allowed, and
+    /// a hypervisor that can show it the extensions, on a KVM with nesting on.
     pub is_nested_virt_supported: bool,
     /// Host memory each hypervisor's VMM is allowed beyond its guest
     /// (`--vmm-memory-overhead-mib`); one not named gets its default.
@@ -2828,9 +2830,10 @@ impl SandboxManager {
         Ok(held)
     }
 
-    /// Refuses nested virtualization where the guest could not be given it:
-    /// under a hypervisor that masks the extensions, or on a node whose KVM
-    /// has nesting off.
+    /// Refuses nested virtualization where the guest may not or could not be
+    /// given it: on a node not started with `--allow-nested-virt`, under a
+    /// hypervisor that masks the extensions, or on a node whose KVM has
+    /// nesting off.
     #[allow(clippy::result_large_err)]
     fn require_nested_virt(
         &self,
@@ -2839,6 +2842,12 @@ impl SandboxManager {
     ) -> Result<(), Status> {
         if !resources.is_nested_virt_enabled {
             return Ok(());
+        }
+        if !self.config.is_nested_virt_allowed {
+            return Err(Status::failed_precondition(
+                "this node does not offer nested virtualization; its operator enables it with \
+                 burrowd --allow-nested-virt",
+            ));
         }
         if !hypervisor.capabilities().is_nested_virt_supported {
             return Err(Status::failed_precondition(format!(
