@@ -1127,6 +1127,7 @@ pub(crate) async fn manager() -> SandboxManager {
             public: Default::default(),
             warm: Default::default(),
             checkpoint_min_secs: 60,
+            state_eviction: Default::default(),
         },
         Arc::new(burrow_proxy::PolicyTable::default()),
         Arc::new(burrow_proxy::Resolutions::default()),
@@ -1524,6 +1525,9 @@ async fn an_unlisted_copy_is_destroyed_without_touching_stored_state() {
         disk_index: Default::default(),
         logs: Default::default(),
         store_node: "test".into(),
+        access_count: 0,
+        last_access_unix_ms: 0,
+        is_evicted: false,
     });
     manager
         .sandboxes
@@ -3920,6 +3924,452 @@ impl SandboxManager {
     pub(crate) fn config_mut(&mut self) -> ConfigMut<'_> {
         ConfigMut(self)
     }
+}
+
+/// Eviction picks the least frequently used suspended states first, then the
+/// least recently resumed, then the longest suspended, then by id.
+#[test]
+fn eviction_ranks_the_least_frequently_used_suspended_sandboxes_first() {
+    use super::evict::{Candidate, rank};
+    let candidate = |id: &str, access_count, last_access_unix_ms, suspended_at| Candidate {
+        id: id.to_string(),
+        access_count,
+        last_access_unix_ms,
+        suspended_at,
+    };
+    let mut candidates = vec![
+        candidate("hot", 5, 100, 30),
+        candidate("warm", 1, 200, 20),
+        candidate("cold-newer", 0, 0, 50),
+        candidate("cold-older-b", 0, 0, 10),
+        candidate("cold-older-a", 0, 0, 10),
+        candidate("once-older", 1, 100, 5),
+    ];
+    rank(&mut candidates);
+    let ids: Vec<_> = candidates.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "cold-older-a",
+            "cold-older-b",
+            "cold-newer",
+            "once-older",
+            "warm",
+            "hot"
+        ]
+    );
+}
+
+/// A suspended sandbox with its state uploaded to a fake object store, ready
+/// for eviction and cold restore.
+async fn durable_suspended(manager: &SandboxManager, id: &str, root: &Path) -> Arc<RunningSandbox> {
+    let workdir = root.join(id);
+    std::fs::create_dir_all(&workdir).unwrap();
+    crate::oci::keep_environment(&workdir, &crate::oci::ImageEnvironment::default())
+        .await
+        .unwrap();
+    let mut kernel = vec![0u8; 65_536];
+    match std::env::consts::ARCH {
+        "x86_64" => {
+            kernel[..5].copy_from_slice(b"\x7fELF\x02");
+            kernel[18..20].copy_from_slice(&62u16.to_le_bytes());
+        }
+        _ => kernel[56..60].copy_from_slice(b"ARM\x64"),
+    }
+    std::fs::write(workdir.join(TEMPLATE_KERNEL), kernel).unwrap();
+    for file in [
+        TEMPLATE_ROOTFS,
+        "snapshot.vmstate",
+        "snapshot.mem",
+        crate::rootdisk::ROOT_DISK,
+    ] {
+        std::fs::write(workdir.join(file), vec![7u8; 65_536]).unwrap();
+    }
+    let mut sandbox = sandbox_in(workdir);
+    sandbox.id = id.to_string();
+    sandbox.logs = Arc::new(crate::cmdlogs::CommandLogs::new(
+        &root.join("command-logs").join(id),
+        Default::default(),
+    ));
+    let version = manager.config.version(sandbox.hypervisor).to_string();
+    let kernel = crate::kernels::in_dir(&sandbox.workdir, TEMPLATE_KERNEL)
+        .await
+        .unwrap();
+    {
+        let mut record = sandbox.base_record.lock().unwrap();
+        record.hypervisor_version = version;
+        record.kernel = kernel;
+    }
+    sandbox.enter_suspended();
+    let sandbox = Arc::new(sandbox);
+    *sandbox.memory_chain.lock().await = vec!["snapshot.mem".to_string()];
+    assert!(manager.storage.make_durable(&sandbox).await.unwrap());
+    assert!(sandbox.durable.is_current());
+    sandbox
+}
+
+/// Eviction removes the local snapshot files, keeps a sparse disk placeholder
+/// that admission still charges, and restoring cold brings the files, the
+/// memory bytes and the access counters back from the object store.
+#[tokio::test]
+async fn an_evicted_sandbox_keeps_its_stored_state_and_restores_cold() {
+    let mut manager = manager().await;
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::objstore::fake::store(true).await;
+    {
+        let mut config = manager.config_mut();
+        config.object_store = Some(store);
+        config.state_eviction = crate::sandbox::StateEvictionPolicy {
+            below_free_bytes: u64::MAX,
+            until_free_bytes: u64::MAX,
+        };
+    }
+    let sandbox = durable_suspended(&manager, "sbx_evicted", root.path()).await;
+    let disk_bytes = std::fs::metadata(sandbox.disk_path()).unwrap().len();
+    {
+        let mut local = sandbox.durable.stored.lock().unwrap().clone().unwrap();
+        local.access_count = 3;
+        local.last_access_unix_ms = 1234;
+        crate::durable::save_local(&sandbox.workdir, &local)
+            .await
+            .unwrap();
+        *sandbox.durable.stored.lock().unwrap() = Some(local);
+    }
+    manager
+        .sandboxes
+        .lock()
+        .await
+        .insert(sandbox.id().to_string(), Arc::clone(&sandbox));
+
+    assert_eq!(manager.evict_once().await.unwrap(), 1);
+
+    assert!(sandbox.durable.is_evicted());
+    assert!(sandbox.durable.is_current());
+    assert!(sandbox.record().is_durable);
+    assert!(sandbox.memory_chain.lock().await.is_empty());
+    let durable = crate::durable::load_local(&sandbox.workdir).await.unwrap();
+    assert!(durable.is_evicted);
+    assert_eq!(
+        (durable.access_count, durable.last_access_unix_ms),
+        (3, 1234)
+    );
+    assert!(!sandbox.workdir.join("snapshot.mem").exists());
+    assert!(!sandbox.workdir.join("snapshot.vmstate").exists());
+    assert!(!sandbox.workdir.join(TEMPLATE_ROOTFS).exists());
+    let placeholder = sandbox.disk_path();
+    assert_eq!(std::fs::metadata(&placeholder).unwrap().len(), disk_bytes);
+    assert_eq!(crate::rootdisk::provisioned_bytes(&placeholder), disk_bytes);
+    let entries: Vec<_> = std::fs::read_dir(&sandbox.workdir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries.len(), 3, "left {entries:?}");
+    assert!(
+        sandbox
+            .workdir
+            .join(crate::oci::SANDBOX_ENVIRONMENT)
+            .exists()
+    );
+
+    {
+        let _eviction = sandbox.durable.eviction.lock().await;
+        manager.ensure_local_locked(&sandbox).await.unwrap();
+    }
+    sandbox.durable.settle_memory().await;
+
+    assert!(!sandbox.durable.is_evicted());
+    assert!(sandbox.durable.is_current());
+    assert!(sandbox.record().is_durable);
+    let durable = crate::durable::load_local(&sandbox.workdir).await.unwrap();
+    assert!(!durable.is_evicted);
+    assert_eq!(
+        (durable.access_count, durable.last_access_unix_ms),
+        (3, 1234)
+    );
+    assert_eq!(
+        *sandbox.memory_chain.lock().await,
+        vec!["snapshot.mem".to_string()]
+    );
+    assert!(sandbox.workdir.join("snapshot.vmstate").exists());
+    assert_eq!(
+        std::fs::read(sandbox.workdir.join("snapshot.mem")).unwrap(),
+        vec![7u8; 65_536]
+    );
+    assert_eq!(
+        std::fs::read(sandbox.disk_path()).unwrap(),
+        vec![7u8; 65_536]
+    );
+
+    // A second eviction, then restoring only the disk for a stop or boot that
+    // discards the memory.
+    assert_eq!(manager.evict_once().await.unwrap(), 1);
+    assert!(sandbox.durable.is_evicted());
+    manager.restore_evicted_disk(&sandbox).await.unwrap();
+    assert!(!sandbox.durable.is_evicted());
+    assert!(!sandbox.durable.is_current());
+    assert!(!sandbox.workdir.join("snapshot.mem").exists());
+    assert_eq!(
+        std::fs::read(sandbox.disk_path()).unwrap(),
+        vec![7u8; 65_536]
+    );
+}
+
+/// A restore that staged files but did not commit keeps the evicted durable
+/// marker in place, and abandoning it removes the partial files and puts the
+/// sparse placeholder back, so a crash or failed link still resumes cold.
+#[tokio::test]
+async fn abandoning_a_staged_restore_keeps_the_evicted_marker_and_cleans_up() {
+    let mut manager = manager().await;
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::objstore::fake::store(true).await;
+    {
+        let mut config = manager.config_mut();
+        config.object_store = Some(store);
+        config.state_eviction = crate::sandbox::StateEvictionPolicy {
+            below_free_bytes: u64::MAX,
+            until_free_bytes: u64::MAX,
+        };
+    }
+    let sandbox = durable_suspended(&manager, "sbx_abandoned", root.path()).await;
+    let disk_bytes = std::fs::metadata(sandbox.disk_path()).unwrap().len();
+    manager
+        .sandboxes
+        .lock()
+        .await
+        .insert(sandbox.id().to_string(), Arc::clone(&sandbox));
+    assert_eq!(manager.evict_once().await.unwrap(), 1);
+    assert!(sandbox.durable.is_evicted());
+
+    let staged = manager.storage.rehydrate(&sandbox).await.unwrap();
+    // The files are staged, but the durable marker on disk is still evicted
+    // until the restore is committed after its links and checks.
+    assert!(sandbox.workdir.join("snapshot.mem").exists());
+    assert!(sandbox.workdir.join("snapshot.vmstate").exists());
+    let marker = crate::durable::load_local(&sandbox.workdir).await.unwrap();
+    assert!(marker.is_evicted);
+    assert!(sandbox.durable.is_evicted());
+    assert!(
+        sandbox
+            .durable
+            .stored
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_evicted
+    );
+
+    manager
+        .storage
+        .abandon_rehydrated(&sandbox, staged)
+        .await
+        .unwrap();
+
+    assert!(sandbox.durable.is_evicted());
+    assert!(sandbox.durable.is_current());
+    assert!(sandbox.memory_chain.lock().await.is_empty());
+    let marker = crate::durable::load_local(&sandbox.workdir).await.unwrap();
+    assert!(marker.is_evicted);
+    assert!(!sandbox.workdir.join("snapshot.mem").exists());
+    assert!(!sandbox.workdir.join("snapshot.vmstate").exists());
+    assert!(
+        sandbox
+            .workdir
+            .join(crate::oci::SANDBOX_ENVIRONMENT)
+            .exists()
+    );
+    let placeholder = sandbox.disk_path();
+    assert_eq!(std::fs::metadata(&placeholder).unwrap().len(), disk_bytes);
+    assert_eq!(crate::rootdisk::provisioned_bytes(&placeholder), disk_bytes);
+    let entries: Vec<_> = std::fs::read_dir(&sandbox.workdir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries.len(), 3, "left {entries:?}");
+}
+
+/// A resume of an evicted suspended sandbox restores the state cold from the
+/// object store and marks it running before it tries to launch a VMM. This
+/// test has no firecracker binary, so the launch itself fails.
+#[tokio::test]
+async fn resuming_an_evicted_sandbox_restores_it_cold_from_the_object_store() {
+    let mut manager = manager().await;
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::objstore::fake::store(true).await;
+    {
+        let mut config = manager.config_mut();
+        config.object_store = Some(store);
+        config.state_eviction = crate::sandbox::StateEvictionPolicy {
+            below_free_bytes: u64::MAX,
+            until_free_bytes: u64::MAX,
+        };
+    }
+    let sandbox = durable_suspended(&manager, "sbx_cold_resume", root.path()).await;
+    manager
+        .sandboxes
+        .lock()
+        .await
+        .insert(sandbox.id().to_string(), Arc::clone(&sandbox));
+    assert_eq!(manager.evict_once().await.unwrap(), 1);
+    assert!(sandbox.durable.is_evicted());
+
+    let err = manager.resume("sbx_cold_resume").await.unwrap_err();
+    assert!(
+        err.message().starts_with("restore failed"),
+        "{}",
+        err.message()
+    );
+
+    assert!(!sandbox.durable.is_evicted());
+    assert_eq!(
+        *sandbox.memory_chain.lock().await,
+        vec!["snapshot.mem".to_string()]
+    );
+    assert!(sandbox.workdir.join("snapshot.vmstate").exists());
+    assert!(sandbox.workdir.join("snapshot.mem").exists());
+    assert_eq!(
+        crate::rootdisk::provisioned_bytes(&sandbox.disk_path()),
+        65_536
+    );
+    // The resume counted as an access even though launching the VMM failed.
+    let stored = sandbox.durable.stored.lock().unwrap().clone().unwrap();
+    assert_eq!(stored.access_count, 1);
+    assert!(!stored.is_evicted);
+}
+
+/// Stopping an evicted suspended sandbox whose resume fails restores its real
+/// disk before discarding the memory and purging the stored state, rather
+/// than leaving a sparse placeholder as the stopped sandbox's disk.
+#[tokio::test]
+async fn stopping_an_evicted_sandbox_keeps_its_real_disk() {
+    let mut manager = manager().await;
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::objstore::fake::store(true).await;
+    {
+        let mut config = manager.config_mut();
+        config.object_store = Some(store);
+        config.state_eviction = crate::sandbox::StateEvictionPolicy {
+            below_free_bytes: u64::MAX,
+            until_free_bytes: u64::MAX,
+        };
+    }
+    let sandbox = durable_suspended(&manager, "sbx_stop_evicted", root.path()).await;
+    manager
+        .sandboxes
+        .lock()
+        .await
+        .insert(sandbox.id().to_string(), Arc::clone(&sandbox));
+    assert_eq!(manager.evict_once().await.unwrap(), 1);
+    assert!(sandbox.durable.is_evicted());
+    // Make the memory unrestorable here so resume fails before it rehydrates
+    // anything: the stop path itself must restore the real disk.
+    sandbox.base_record.lock().unwrap().hypervisor_version = "v1.16.0-burrow.1+00000000".into();
+
+    let record = manager.stop("sbx_stop_evicted").await.unwrap();
+
+    assert_eq!(record.state, common::SandboxState::Stopped as i32);
+    assert!(
+        record.state_reason.contains("saved by firecracker"),
+        "{}",
+        record.state_reason
+    );
+    assert_eq!(
+        std::fs::read(sandbox.disk_path()).unwrap(),
+        vec![7u8; 65_536]
+    );
+    assert!(!sandbox.workdir.join("snapshot.mem").exists());
+    assert!(!sandbox.workdir.join(crate::durable::LOCAL).exists());
+}
+
+/// Recovery keeps an evicted suspended state current in the object store,
+/// fenced as every stored state comes back, and upload does not try to read
+/// the local files that were evicted.
+#[tokio::test]
+async fn recovery_keeps_an_evicted_state_current_without_reuploading() {
+    let mut manager = manager().await;
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::objstore::fake::store(true).await;
+    manager.config_mut().object_store = Some(store);
+    let workdir = root.path().join("sbx_recovered");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let placeholder = std::fs::File::create(workdir.join(crate::rootdisk::ROOT_DISK)).unwrap();
+    placeholder.set_len(65_536).unwrap();
+    drop(placeholder);
+    let local = crate::durable::LocalState {
+        manifest: crate::durable::tests::manifest("node-a", crate::durable::STATE_SUSPENDED),
+        is_published: true,
+        layers: Vec::new(),
+        vmstate: Default::default(),
+        disk: Default::default(),
+        kernel: Default::default(),
+        rootfs: Default::default(),
+        memory: Default::default(),
+        disk_index: Default::default(),
+        logs: Default::default(),
+        store_node: "test".into(),
+        access_count: 4,
+        last_access_unix_ms: 99,
+        is_evicted: true,
+    };
+    crate::durable::save_local(&workdir, &local).await.unwrap();
+    let mut sandbox = sandbox_in(workdir);
+    sandbox.id = "sbx_recovered".into();
+    sandbox.enter_suspended();
+    let sandbox = Arc::new(sandbox);
+
+    manager.storage.recover_durability(&sandbox).await;
+
+    assert!(sandbox.durable.is_evicted());
+    assert!(sandbox.durable.is_current());
+    assert!(sandbox.durable.is_fenced());
+    let stored = sandbox.durable.stored.lock().unwrap().clone().unwrap();
+    assert!(stored.is_evicted_current());
+    assert_eq!((stored.access_count, stored.last_access_unix_ms), (4, 99));
+    assert!(manager.storage.make_durable(&sandbox).await.unwrap());
+}
+
+/// Resuming increments the access counter that LFU eviction orders by, and
+/// the next upload carries it forward.
+#[tokio::test]
+async fn resuming_a_sandbox_increments_its_access_count() {
+    let mut manager = manager().await;
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::objstore::fake::store(true).await;
+    manager.config_mut().object_store = Some(store);
+    let sandbox = durable_suspended(&manager, "sbx_access", root.path()).await;
+    let first = sandbox.durable.stored.lock().unwrap().clone().unwrap();
+    assert_eq!((first.access_count, first.last_access_unix_ms), (0, 0));
+
+    let before = burrow_common::unix_now_ms();
+    manager.storage.mark_running(&sandbox).await.unwrap();
+    let after = sandbox.durable.stored.lock().unwrap().clone().unwrap();
+    assert_eq!(after.manifest.state, crate::durable::STATE_RUNNING);
+    assert_eq!(after.access_count, 1);
+    assert!(after.last_access_unix_ms >= before);
+    let local = crate::durable::load_local(&sandbox.workdir).await.unwrap();
+    assert_eq!(local.access_count, 1);
+    // Marking running again over the same stored manifest does not count as
+    // another resume.
+    manager.storage.mark_running(&sandbox).await.unwrap();
+    assert_eq!(
+        sandbox
+            .durable
+            .stored
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .access_count,
+        1
+    );
+
+    sandbox.enter_suspended();
+    assert!(manager.storage.make_durable(&sandbox).await.unwrap());
+    let suspended = sandbox.durable.stored.lock().unwrap().clone().unwrap();
+    assert_eq!(suspended.manifest.state, crate::durable::STATE_SUSPENDED);
+    assert_eq!(suspended.access_count, 1);
+    assert_eq!(suspended.last_access_unix_ms, after.last_access_unix_ms);
+    assert!(!suspended.is_evicted);
 }
 
 pub(crate) struct ConfigMut<'a>(&'a mut SandboxManager);

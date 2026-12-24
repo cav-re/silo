@@ -309,6 +309,19 @@ pub struct LocalState {
     /// node's own prefix is reused by its next upload; anything else is put
     /// there whole.
     pub store_node: String,
+    /// How many times the sandbox has been resumed from this local state.
+    /// Least-frequently-used eviction orders by this, then by when it was
+    /// last resumed.
+    #[serde(default)]
+    pub access_count: u64,
+    /// Unix milliseconds the sandbox was last resumed, or 0 if it never was.
+    #[serde(default)]
+    pub last_access_unix_ms: i64,
+    /// The local files were removed to reclaim disk space. The published
+    /// state in the object store is still the sandbox's, and a resume restores
+    /// it cold from there.
+    #[serde(default)]
+    pub is_evicted: bool,
 }
 
 /// One command log file as uploaded.
@@ -321,7 +334,8 @@ pub struct LogImage {
 impl LocalState {
     /// Whether the stored state is the sandbox as it sits on disk now.
     pub fn is_current(&self, workdir: &Path, chain: &[String]) -> bool {
-        self.is_published
+        !self.is_evicted
+            && self.is_published
             && self.manifest.state == STATE_SUSPENDED
             && self.layers.len() == chain.len()
             && self
@@ -334,6 +348,12 @@ impl LocalState {
             })
             && Stamp::of(&workdir.join(crate::rootdisk::ROOT_DISK))
                 .is_ok_and(|now| now == self.disk)
+    }
+
+    /// Whether this names a suspended sandbox whose local files were evicted
+    /// and whose published state in the object store is still current.
+    pub fn is_evicted_current(&self) -> bool {
+        self.is_evicted && self.is_published && self.manifest.state == STATE_SUSPENDED
     }
 
     /// Where the index of the memory image this names is.
@@ -390,11 +410,16 @@ pub struct Durability {
     /// Held across an upload, and taken by a resume once it has cancelled
     /// one, so the guest never starts writing a disk that is being read.
     pub upload: tokio::sync::Mutex<()>,
+    /// Held across evicting the local files and restoring them cold, so a
+    /// resume, snapshot, fork or eviction cannot see a half-removed state.
+    pub eviction: tokio::sync::Mutex<()>,
     pub cancel: std::sync::Mutex<tokio_util::sync::CancellationToken>,
     pub stored: std::sync::Mutex<Option<LocalState>>,
-    /// The stored state is the sandbox as it is now. Only ever true while
-    /// suspended.
+    /// The stored state is the sandbox as it is now, whether it is on local
+    /// disk or only in the object store. Only ever true while suspended.
     pub is_current: AtomicBool,
+    /// The local files were evicted; the stored copy is restored cold on use.
+    pub is_evicted: AtomicBool,
     /// Not to be resumed until the orchestrator confirms it still lives here.
     pub is_fenced: AtomicBool,
     /// The base memory image, while it is still arriving from the store.
@@ -404,6 +429,14 @@ pub struct Durability {
 impl Durability {
     pub fn is_current(&self) -> bool {
         self.is_current.load(Ordering::Relaxed)
+    }
+
+    pub fn is_evicted(&self) -> bool {
+        self.is_evicted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_evicted(&self, evicted: bool) {
+        self.is_evicted.store(evicted, Ordering::Relaxed);
     }
 
     pub fn is_fenced(&self) -> bool {
@@ -602,6 +635,9 @@ pub async fn upload(
         disk_index,
         logs,
         store_node: store.node().to_string(),
+        access_count: previous.map_or(0, |p| p.access_count),
+        last_access_unix_ms: previous.map_or(0, |p| p.last_access_unix_ms),
+        is_evicted: false,
     };
     save_local(workdir, &local).await?;
     // A previous upload that never heard back may or may not have landed.
@@ -886,7 +922,8 @@ pub async fn purge(
 }
 
 /// Brings a stored sandbox's state into `dest` for a restore: everything but
-/// memory up front, memory as it is asked for.
+/// memory up front, memory as it is asked for. The durable state is saved
+/// before returning, as an adopted sandbox expects.
 pub async fn stage(
     store: &ObjectStore,
     snapshots: &crate::snapshot::SnapshotStore,
@@ -894,6 +931,28 @@ pub async fn stage(
     dest: &Path,
     logs_dir: &Path,
 ) -> Result<(Vec<String>, Option<Arc<Hydrator>>), Status> {
+    let (local, chain, hydrator) =
+        stage_restorable(store, snapshots, manifest, dest, logs_dir).await?;
+    if let Err(err) = save_local(dest, &local).await {
+        if let (Some(hydrator), Some(layer)) = (hydrator.as_ref(), local.layers.first()) {
+            hydrator.detach(&dest.join(&layer.name));
+        }
+        return Err(err);
+    }
+    Ok((chain, hydrator))
+}
+
+/// Stages a stored sandbox's state without saving its durable state, so the
+/// caller can finish every other link and check before marking it local. On
+/// error nothing is marked; the caller cleans `dest` and keeps the evicted
+/// marker in place.
+pub async fn stage_restorable(
+    store: &ObjectStore,
+    snapshots: &crate::snapshot::SnapshotStore,
+    manifest: &Manifest,
+    dest: &Path,
+    logs_dir: &Path,
+) -> Result<(LocalState, Vec<String>, Option<Arc<Hydrator>>), Status> {
     let id = &manifest.id;
     let generation = manifest.generation;
     let missing =
@@ -975,35 +1034,48 @@ pub async fn stage(
         crate::rootdisk::materialise(store, &disk_index, Some(&image), &disk_path),
         warming
     );
-    let disk_fetched_bytes = fetched_disk?;
     if let Ok(Err(err)) = warmed {
         tracing::warn!(sandbox = %id, %err, "could not fetch the working set ahead of the guest");
     }
-    hydrator.start();
     let fetched_scratch = started.elapsed();
-    // On the disk before the guest runs on it: a manifest marked running with
-    // a disk still in the page cache is a disk a power cut takes back.
-    crate::fsync::tree(dest)
-        .await
-        .map_err(|err| Status::internal(format!("syncing the adopted state: {err}")))?;
-    let logs = stage_logs(store, id, generation, logs_dir).await?;
+    let staged = async {
+        let disk_fetched_bytes = fetched_disk?;
+        // On the disk before the guest runs on it: a manifest marked running
+        // with a disk still in the page cache is a disk a power cut takes back.
+        crate::fsync::tree(dest)
+            .await
+            .map_err(|err| Status::internal(format!("syncing the adopted state: {err}")))?;
+        let logs = stage_logs(store, id, generation, logs_dir).await?;
 
-    let io = |what: &str, err: std::io::Error| Status::internal(format!("{what}: {err}"));
-    let stamp = |file: &str| Stamp::of(&dest.join(file)).map_err(|err| io(file, err));
-    let local = LocalState {
-        manifest: manifest.clone(),
-        is_published: true,
-        layers: vec![LayerId::of(dest, memory_file).map_err(|err| io(memory_file, err))?],
-        vmstate: stamp(vmstate)?,
-        disk: stamp(disk_file)?,
-        kernel: stamp(manifest.boot_file())?,
-        rootfs: stamp(TEMPLATE_ROOTFS)?,
-        memory,
-        disk_index,
-        logs,
-        store_node: store.owner().to_string(),
+        let io = |what: &str, err: std::io::Error| Status::internal(format!("{what}: {err}"));
+        let stamp = |file: &str| Stamp::of(&dest.join(file)).map_err(|err| io(file, err));
+        let local = LocalState {
+            manifest: manifest.clone(),
+            is_published: true,
+            layers: vec![LayerId::of(dest, memory_file).map_err(|err| io(memory_file, err))?],
+            vmstate: stamp(vmstate)?,
+            disk: stamp(disk_file)?,
+            kernel: stamp(manifest.boot_file())?,
+            rootfs: stamp(TEMPLATE_ROOTFS)?,
+            memory,
+            disk_index,
+            logs,
+            store_node: store.owner().to_string(),
+            access_count: 0,
+            last_access_unix_ms: 0,
+            is_evicted: false,
+        };
+        Ok::<_, Status>((local, disk_fetched_bytes))
+    }
+    .await;
+    let (local, disk_fetched_bytes) = match staged {
+        Ok(staged) => staged,
+        Err(err) => {
+            hydrator.detach(&dest.join(memory_file));
+            return Err(err);
+        }
     };
-    save_local(dest, &local).await?;
+    hydrator.start();
     tracing::info!(
         sandbox = %id,
         small_ms = fetched_small.as_millis() as u64,
@@ -1013,7 +1085,7 @@ pub async fn stage(
         rest_ms = (started.elapsed() - fetched_scratch).as_millis() as u64,
         "staged stored state"
     );
-    Ok((vec![memory_file.to_string()], Some(hydrator)))
+    Ok((local, vec![memory_file.to_string()], Some(hydrator)))
 }
 
 const PAGE: u64 = 4096;
@@ -1190,6 +1262,9 @@ pub async fn upload_disk_checkpoint(
         disk_index,
         logs: Default::default(),
         store_node: store.node().to_string(),
+        access_count: previous.map_or(0, |p| p.access_count),
+        last_access_unix_ms: previous.map_or(0, |p| p.last_access_unix_ms),
+        is_evicted: false,
     };
     save_local(workdir, &local).await?;
     let may_create = previous.is_none_or(|previous| !previous.is_published);
@@ -1219,8 +1294,22 @@ pub async fn upload_disk_checkpoint(
 /// Brings a disk checkpoint into `dest` for a boot: the kernel, the image and
 /// the disk, rebuilt from the image and the chunks that differ from it. A
 /// macOS machine's is its disk, rebuilt from its template's where it was
-/// stored as a diff, its auxiliary storage and its identity.
+/// stored as a diff, its auxiliary storage and its identity. The durable
+/// state is saved before returning.
 pub async fn stage_disk(
+    store: &ObjectStore,
+    snapshots: &crate::snapshot::SnapshotStore,
+    manifest: &Manifest,
+    dest: &Path,
+) -> Result<LocalState, Status> {
+    let local = stage_disk_restorable(store, snapshots, manifest, dest).await?;
+    save_local(dest, &local).await?;
+    Ok(local)
+}
+
+/// Stages a disk checkpoint without saving its durable state, for a restore
+/// that finishes linking volumes and the jail before marking it local.
+pub async fn stage_disk_restorable(
     store: &ObjectStore,
     snapshots: &crate::snapshot::SnapshotStore,
     manifest: &Manifest,
@@ -1314,8 +1403,10 @@ pub async fn stage_disk(
         disk_index,
         logs: Default::default(),
         store_node: store.owner().to_string(),
+        access_count: 0,
+        last_access_unix_ms: 0,
+        is_evicted: false,
     };
-    save_local(dest, &local).await?;
     Ok(local)
 }
 
@@ -1657,6 +1748,9 @@ pub(crate) mod tests {
             disk_index: ImageIndex::default(),
             logs: Default::default(),
             store_node: "test".into(),
+            access_count: 0,
+            last_access_unix_ms: 0,
+            is_evicted: false,
         };
         mark_running(&store, &dir, &mut local, "node-a")
             .await
@@ -2109,5 +2203,50 @@ pub(crate) mod tests {
             .unwrap();
         purge(&store, "sbx_1", None).await.unwrap();
         assert!(read_manifest(&store, "sbx_1").await.unwrap().is_none());
+    }
+
+    /// An evicted state is still current in the object store even though its
+    /// local files are gone, and a durable.json written before the LFU and
+    /// eviction fields existed reads with them defaulted.
+    #[test]
+    fn an_evicted_state_is_current_only_in_the_object_store() {
+        let dir = std::env::temp_dir().join(format!("burrow-evicted-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = LocalState {
+            manifest: manifest("node-a", STATE_SUSPENDED),
+            is_published: true,
+            layers: Vec::new(),
+            vmstate: Stamp::default(),
+            disk: Stamp::default(),
+            kernel: Stamp::default(),
+            rootfs: Stamp::default(),
+            memory: ImageIndex::default(),
+            disk_index: ImageIndex::default(),
+            logs: Default::default(),
+            store_node: "node-a".into(),
+            access_count: 7,
+            last_access_unix_ms: 1234,
+            is_evicted: true,
+        };
+        assert!(local.is_evicted_current());
+        assert!(!local.is_current(&dir, &[]));
+        std::fs::write(dir.join(crate::rootdisk::ROOT_DISK), b"disk").unwrap();
+        assert!(!local.is_current(&dir, &[]));
+
+        let mut unpublished = local.clone();
+        unpublished.is_published = false;
+        assert!(!unpublished.is_evicted_current());
+
+        let mut json = serde_json::to_value(&local).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("access_count");
+        object.remove("last_access_unix_ms");
+        object.remove("is_evicted");
+        let old: LocalState = serde_json::from_value(json).unwrap();
+        assert_eq!(old.access_count, 0);
+        assert_eq!(old.last_access_unix_ms, 0);
+        assert!(!old.is_evicted);
+        assert!(!old.is_evicted_current());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

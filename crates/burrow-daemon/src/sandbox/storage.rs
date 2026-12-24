@@ -30,6 +30,23 @@ pub(super) struct Storage {
     announce: Arc<tokio::sync::Notify>,
 }
 
+/// An evicted sandbox's state staged back onto local disk, before its durable
+/// marker, counters and in-memory handles are committed.
+pub(super) struct Rehydrated {
+    pub(super) local: crate::durable::LocalState,
+    pub(super) chain: Vec<String>,
+    pub(super) hydration: Option<Arc<crate::chunks::Hydrator>>,
+}
+
+impl Rehydrated {
+    pub(super) fn detach(&self, workdir: &Path) {
+        if let (Some(hydrator), Some(layer)) = (self.hydration.as_ref(), self.local.layers.first())
+        {
+            hydrator.detach(&workdir.join(&layer.name));
+        }
+    }
+}
+
 impl Storage {
     pub(super) fn new(
         config: &NodeConfig,
@@ -568,6 +585,21 @@ impl Storage {
         if token.is_cancelled() || !sandbox.is_suspended() {
             return Ok(false);
         }
+        if sandbox
+            .durable
+            .stored
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(crate::durable::LocalState::is_evicted_current)
+        {
+            sandbox.durable.set_evicted(true);
+            sandbox
+                .durable
+                .is_current
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(true);
+        }
         let synced = tokio::select! {
             () = token.cancelled() => return Ok(false),
             synced = self.sync_volumes(sandbox) => synced,
@@ -586,6 +618,7 @@ impl Storage {
             .as_ref()
             .is_some_and(|stored| stored.is_current(&sandbox.workdir, &chain))
         {
+            sandbox.durable.set_evicted(false);
             sandbox
                 .durable
                 .is_current
@@ -616,6 +649,7 @@ impl Storage {
             } => uploaded?,
         };
         *sandbox.durable.stored.lock().unwrap() = Some(uploaded);
+        sandbox.durable.set_evicted(false);
         sandbox
             .durable
             .is_current
@@ -783,6 +817,16 @@ impl Storage {
         if stored.manifest.state == crate::durable::STATE_RUNNING {
             return Ok(());
         }
+        if stored.is_evicted {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {}'s local state was evicted; restore it before marking it running",
+                sandbox.id()
+            )));
+        }
+        // LFU eviction counts how often a sandbox resumes, and when it last
+        // did, so the least-used suspended states are the ones evicted first.
+        stored.access_count = stored.access_count.saturating_add(1);
+        stored.last_access_unix_ms = burrow_common::unix_now_ms();
         let node_id = sandbox.record().node_id;
         crate::durable::mark_running(store, &sandbox.workdir, &mut stored, &node_id)
             .await
@@ -805,6 +849,7 @@ impl Storage {
     pub(super) async fn forget_stored(&self, sandbox: &RunningSandbox) {
         let _uploading = sandbox.durable.stop_uploading().await;
         sandbox.durable.invalidate();
+        sandbox.durable.set_evicted(false);
         let Some(store) = &self.config.object_store else {
             return;
         };
@@ -825,15 +870,28 @@ impl Storage {
     /// with stored state comes back fenced: while this node was down another
     /// may have adopted it, and only the orchestrator can say.
     pub(super) async fn recover_durability(self: &Arc<Self>, sandbox: &Arc<RunningSandbox>) {
+        let workdir = &sandbox.workdir;
+        let stored = crate::durable::load_local(workdir).await;
+        let is_evicted = sandbox.is_suspended()
+            && stored
+                .as_ref()
+                .is_some_and(crate::durable::LocalState::is_evicted_current);
+        if is_evicted {
+            // Without an object store an evicted state still must fail closed
+            // when used, rather than reading as a stopped sandbox with a disk.
+            sandbox.durable.set_evicted(true);
+        }
         let Some(store) = &self.config.object_store else {
             return;
         };
-        let workdir = &sandbox.workdir;
         let Some(memory) = sandbox.layout().memory else {
             return;
         };
         let path = workdir.join(memory);
-        let is_filling = crate::chunks::marker_path(&path).exists();
+        // A staged restore leaves a memory marker beside the evicted durable
+        // marker until it commits. That fill is not to be resumed: the state
+        // it was filling was never finished, and the next use stages it fresh.
+        let is_filling = !is_evicted && crate::chunks::marker_path(&path).exists();
         let resumed = match is_filling {
             false => None,
             true => match self.secrets.keys().sandbox_key(sandbox.id()).await {
@@ -844,8 +902,8 @@ impl Storage {
                     Ok(source) => crate::chunks::Hydrator::resume(
                         source.sealed(key),
                         &path,
-                        &crate::durable::load_local(workdir)
-                            .await
+                        &stored
+                            .as_ref()
                             .and_then(|local| local.memory_index_key())
                             .unwrap_or_default(),
                     ),
@@ -864,23 +922,325 @@ impl Storage {
             }
             None => {}
         }
-        let Some(stored) = crate::durable::load_local(workdir).await else {
+        let Some(stored) = stored else {
             if sandbox.is_suspended() {
                 self.spawn_upload(sandbox);
             }
             return;
         };
+        let evicted = sandbox.is_suspended() && stored.is_evicted_current();
         let chain = sandbox.memory_chain.lock().await.clone();
-        let is_current = sandbox.is_suspended() && stored.is_current(workdir, &chain);
+        let is_current = sandbox.is_suspended() && (evicted || stored.is_current(workdir, &chain));
         sandbox
             .durable
             .is_current
             .store(is_current, std::sync::atomic::Ordering::Relaxed);
+        sandbox.durable.set_evicted(evicted);
         sandbox.durable.set_fenced(true);
         *sandbox.durable.stored.lock().unwrap() = Some(stored);
         if sandbox.is_suspended() && !is_current {
             self.spawn_upload(sandbox);
         }
+    }
+
+    /// Restores a suspended evicted sandbox's local state from the object
+    /// store, with its memory image arriving lazily. The caller holds the
+    /// sandbox's `eviction` lock and its upload lock (`stop_uploading`), and
+    /// links its volumes and grants the jail ownership afterwards. Nothing is
+    /// committed here: the evicted marker stays on disk and in memory until
+    /// [`Self::commit_rehydrated`] after every link and check succeeded.
+    pub(super) async fn rehydrate(
+        &self,
+        sandbox: &Arc<RunningSandbox>,
+    ) -> Result<Rehydrated, Status> {
+        let Some(store) = &self.config.object_store else {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {}'s local state was evicted and this node has no object store to \
+                 restore it from",
+                sandbox.id()
+            )));
+        };
+        let stored = sandbox
+            .durable
+            .stored
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(crate::durable::LocalState::is_evicted_current)
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "sandbox {} has no evicted state to restore",
+                    sandbox.id()
+                ))
+            })?;
+        let key = self.secrets.keys().sandbox_key(sandbox.id()).await?;
+        let sealed = store.sealed(key);
+        let source = match stored.store_node == store.node() {
+            true => sealed,
+            false => {
+                sealed
+                    .for_object(burrow_common::datakey::Kind::Sandbox, sandbox.id())
+                    .await?
+            }
+        };
+        detach_hydration(sandbox);
+        clear_workdir(&sandbox.workdir).await?;
+        let (mut local, chain, hydration) = crate::durable::stage_restorable(
+            &source,
+            &self.snapshots,
+            &stored.manifest,
+            &sandbox.workdir,
+            sandbox.logs.dir(),
+        )
+        .await?;
+        local.access_count = stored.access_count;
+        local.last_access_unix_ms = stored.last_access_unix_ms;
+        local.is_evicted = false;
+        let staged = Rehydrated {
+            local,
+            chain,
+            hydration,
+        };
+        if let Err(err) =
+            crate::tpm::take(&sandbox.workdir, &self.config.tpm_dir(sandbox.id())).await
+        {
+            staged.detach(&sandbox.workdir);
+            return Err(err);
+        }
+        Ok(staged)
+    }
+
+    /// Commits a staged cold restore once its volumes, jail ownership and
+    /// kernel check passed: the durable marker goes last, then the handles.
+    pub(super) async fn commit_rehydrated(
+        &self,
+        sandbox: &Arc<RunningSandbox>,
+        staged: Rehydrated,
+    ) -> Result<(), Status> {
+        let Rehydrated {
+            local,
+            chain,
+            hydration,
+        } = staged;
+        if let Err(err) = crate::durable::save_local(&sandbox.workdir, &local).await {
+            if let (Some(hydrator), Some(layer)) = (hydration.as_ref(), local.layers.first()) {
+                hydrator.detach(&sandbox.workdir.join(&layer.name));
+            }
+            return Err(err);
+        }
+        let access_count = local.access_count;
+        *sandbox.memory_chain.lock().await = chain;
+        *sandbox.durable.hydration.lock().unwrap() = hydration;
+        *sandbox.durable.stored.lock().unwrap() = Some(local);
+        sandbox.durable.set_evicted(false);
+        sandbox
+            .durable
+            .is_current
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            sandbox = sandbox.id(),
+            access_count,
+            "restored evicted suspended sandbox state from the object store"
+        );
+        Ok(())
+    }
+
+    /// Abandons a staged restore that failed before committing: the fill stops
+    /// and the workdir goes back to its evicted placeholder.
+    pub(super) async fn abandon_rehydrated(
+        &self,
+        sandbox: &Arc<RunningSandbox>,
+        staged: Rehydrated,
+    ) -> Result<(), Status> {
+        staged.detach(&sandbox.workdir);
+        self.remark_evicted(sandbox).await
+    }
+
+    /// Restores only an evicted suspended sandbox's disk and boot files from
+    /// the object store, for a stop or boot that discards its memory. Nothing
+    /// is marked local until [`Self::commit_restored_disk`].
+    pub(super) async fn restore_disk(
+        &self,
+        sandbox: &Arc<RunningSandbox>,
+    ) -> Result<crate::durable::LocalState, Status> {
+        let Some(store) = &self.config.object_store else {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {}'s local state was evicted and this node has no object store to \
+                 restore its disk from",
+                sandbox.id()
+            )));
+        };
+        let stored = sandbox
+            .durable
+            .stored
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(crate::durable::LocalState::is_evicted_current)
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "sandbox {} has no evicted state to restore",
+                    sandbox.id()
+                ))
+            })?;
+        let key = self.secrets.keys().sandbox_key(sandbox.id()).await?;
+        let sealed = store.sealed(key);
+        let source = match stored.store_node == store.node() {
+            true => sealed,
+            false => {
+                sealed
+                    .for_object(burrow_common::datakey::Kind::Sandbox, sandbox.id())
+                    .await?
+            }
+        };
+        detach_hydration(sandbox);
+        clear_workdir(&sandbox.workdir).await?;
+        let mut local = crate::durable::stage_disk_restorable(
+            &source,
+            &self.snapshots,
+            &stored.manifest,
+            &sandbox.workdir,
+        )
+        .await?;
+        local.access_count = stored.access_count;
+        local.last_access_unix_ms = stored.last_access_unix_ms;
+        local.is_evicted = false;
+        crate::tpm::take(&sandbox.workdir, &self.config.tpm_dir(sandbox.id())).await?;
+        Ok(local)
+    }
+
+    /// Commits a staged disk-only restore: the durable marker goes last.
+    pub(super) async fn commit_restored_disk(
+        &self,
+        sandbox: &Arc<RunningSandbox>,
+        local: crate::durable::LocalState,
+    ) -> Result<(), Status> {
+        crate::durable::save_local(&sandbox.workdir, &local).await?;
+        detach_hydration(sandbox);
+        *sandbox.memory_chain.lock().await = Vec::new();
+        *sandbox.durable.stored.lock().unwrap() = Some(local);
+        sandbox.durable.set_evicted(false);
+        sandbox
+            .durable
+            .is_current
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            sandbox = sandbox.id(),
+            "restored the disk of an evicted suspended sandbox from the object store"
+        );
+        Ok(())
+    }
+
+    /// Evicts a suspended sandbox's local files, keeping durable.json and a
+    /// sparse placeholder for its root disk so admission still charges it.
+    /// The object store copy stays the source, and a resume restores it cold.
+    /// Returns whether the state was evicted; false when it is not eligible.
+    pub(super) async fn evict_state(&self, sandbox: &Arc<RunningSandbox>) -> Result<bool, Status> {
+        let Some(store) = &self.config.object_store else {
+            return Ok(false);
+        };
+        if !self.is_movable(sandbox) {
+            return Ok(false);
+        }
+        let _uploading = sandbox.durable.stop_uploading().await;
+        if sandbox.durable.is_fenced()
+            || sandbox.durable.is_evicted()
+            || !sandbox.is_suspended()
+            || sandbox.durable.arriving().is_some()
+        {
+            return Ok(false);
+        }
+        let chain = sandbox.memory_chain.lock().await.clone();
+        let stored = sandbox.durable.stored.lock().unwrap().clone();
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        let is_eligible = !stored.is_evicted
+            && stored.manifest.state == crate::durable::STATE_SUSPENDED
+            && stored.manifest.checkpoint.is_empty()
+            && !stored.manifest.is_machine()
+            && stored.store_node == store.node()
+            && stored
+                .manifest
+                .hypervisor()
+                .is_ok_and(|hypervisor| hypervisor.layout().memory.is_some())
+            && stored.is_current(&sandbox.workdir, &chain);
+        if !is_eligible {
+            return Ok(false);
+        }
+        let mut marked = stored;
+        marked.is_evicted = true;
+        // Mark first: a crash after removing files then still leaves a state
+        // a resume restores cold, not one recovery reads as lost.
+        crate::durable::save_local(&sandbox.workdir, &marked).await?;
+        let disk_file = super::disk_file(sandbox.guest_os());
+        let (workdir, disk_name, disk_size) = (
+            sandbox.workdir.clone(),
+            disk_file.to_string(),
+            marked.disk.size,
+        );
+        tokio::task::spawn_blocking(move || {
+            evict_workdir_blocking(&workdir, &disk_name, disk_size)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("evicting the sandbox files: {err}")))?
+        .map_err(|err| Status::internal(format!("evicting the sandbox files: {err}")))?;
+        let (access_count, last_access_unix_ms, disk_mib) = (
+            marked.access_count,
+            marked.last_access_unix_ms,
+            marked.disk.size / burrow_common::disk::MIB,
+        );
+        detach_hydration(sandbox);
+        *sandbox.memory_chain.lock().await = Vec::new();
+        *sandbox.durable.stored.lock().unwrap() = Some(marked);
+        sandbox.durable.set_evicted(true);
+        sandbox
+            .durable
+            .is_current
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            sandbox = sandbox.id(),
+            access_count,
+            last_access_unix_ms,
+            disk_mib,
+            "evicted suspended sandbox state from the local disk"
+        );
+        Ok(true)
+    }
+
+    /// Puts a suspended sandbox back into the evicted state after a restore
+    /// that did not finish, so the next use restores it cleanly from the
+    /// object store rather than relying on half-linked local files. The
+    /// original stored state stays as it was; partial staged files are removed
+    /// and the sparse disk placeholder is put back.
+    pub(super) async fn remark_evicted(&self, sandbox: &Arc<RunningSandbox>) -> Result<(), Status> {
+        let Some(mut stored) = sandbox.durable.stored.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        stored.is_evicted = true;
+        stored.manifest.state = crate::durable::STATE_SUSPENDED.to_string();
+        crate::durable::save_local(&sandbox.workdir, &stored).await?;
+        detach_hydration(sandbox);
+        let disk_file = super::disk_file(sandbox.guest_os());
+        let (workdir, disk_name, disk_size) = (
+            sandbox.workdir.clone(),
+            disk_file.to_string(),
+            stored.disk.size,
+        );
+        tokio::task::spawn_blocking(move || {
+            evict_workdir_blocking(&workdir, &disk_name, disk_size)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("evicting the sandbox files: {err}")))?
+        .map_err(|err| Status::internal(format!("evicting the sandbox files: {err}")))?;
+        *sandbox.memory_chain.lock().await = Vec::new();
+        *sandbox.durable.stored.lock().unwrap() = Some(stored);
+        sandbox.durable.set_evicted(true);
+        sandbox
+            .durable
+            .is_current
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// The image a sandbox's disk is stored as a diff against: its own link
@@ -899,6 +1259,87 @@ impl Storage {
             .await
             .unwrap_or(false)
             .then_some(path)
+    }
+}
+
+/// Stops any lazy memory fill for `sandbox` and forgets its marker, so the
+/// file can be removed or replaced without the fill still writing into it.
+fn detach_hydration(sandbox: &RunningSandbox) {
+    let memory = sandbox.layout().memory;
+    if let Some(hydrator) = sandbox.durable.hydration.lock().unwrap().take()
+        && let Some(memory) = memory
+    {
+        hydrator.detach(&sandbox.workdir.join(memory));
+    }
+}
+
+/// Removes everything in a sandbox's working directory except its durable
+/// state and image environment, which a staged restore replaces once it has
+/// the whole state.
+async fn clear_workdir(workdir: &Path) -> Result<(), Status> {
+    let workdir = workdir.to_path_buf();
+    tokio::task::spawn_blocking(move || clear_workdir_blocking(&workdir))
+        .await
+        .map_err(|err| Status::internal(format!("clearing the sandbox directory: {err}")))?
+        .map_err(|err| Status::internal(format!("clearing the sandbox directory: {err}")))
+}
+
+fn clear_workdir_blocking(workdir: &Path) -> std::io::Result<()> {
+    let dir = burrow_vmm::beneath::Dir::open(workdir)?;
+    for name in dir.names()? {
+        if name.as_os_str() == std::ffi::OsStr::new(crate::durable::LOCAL)
+            || name.as_os_str() == std::ffi::OsStr::new(crate::oci::SANDBOX_ENVIRONMENT)
+        {
+            continue;
+        }
+        remove_entry(&dir, &name)?;
+    }
+    Ok(())
+}
+
+/// Replaces a sandbox's root disk with a sparse file of its size and removes
+/// every other local snapshot file except durable.json, whose marker the
+/// caller has already saved, and image.json, which the next restore may need
+/// before it can rewrite it. Memory files are shredded so their blocks do not
+/// linger on disk.
+fn evict_workdir_blocking(workdir: &Path, disk_file: &str, disk_size: u64) -> std::io::Result<()> {
+    let dir = burrow_vmm::beneath::Dir::open(workdir)?;
+    let temp = ".evict-disk.tmp";
+    {
+        let placeholder = dir.create(temp, 0o600)?;
+        placeholder.set_len(disk_size)?;
+        placeholder.sync_all()?;
+    }
+    dir.rename(temp, disk_file)?;
+    for name in dir.names()? {
+        if name.as_os_str() == std::ffi::OsStr::new(crate::durable::LOCAL)
+            || name.as_os_str() == std::ffi::OsStr::new(crate::oci::SANDBOX_ENVIRONMENT)
+            || name.as_os_str() == std::ffi::OsStr::new(disk_file)
+        {
+            continue;
+        }
+        let removed = if burrow_vmm::memfile::is_memory_file(&name.to_string_lossy()) {
+            dir.at(&name)
+                .and_then(|at| burrow_vmm::memfile::shred(at.path()))
+        } else {
+            remove_entry(&dir, &name)
+        };
+        if let Err(err) = removed {
+            tracing::warn!(
+                workdir = %workdir.display(),
+                name = %name.to_string_lossy(),
+                %err,
+                "could not remove an evicted snapshot file"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn remove_entry(dir: &burrow_vmm::beneath::Dir, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    match dir.dir(name) {
+        Ok(_) => dir.remove_dir_all(name),
+        Err(_) => dir.remove_file(name),
     }
 }
 

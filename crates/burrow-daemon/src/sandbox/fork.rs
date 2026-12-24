@@ -106,6 +106,8 @@ impl SandboxManager {
         self.require_settled(sandbox_id)?;
         crate::snapshot::validate_id(&snapshot_id)?;
         let sandbox = self.get(sandbox_id).await?;
+        let _eviction = sandbox.durable.eviction.lock().await;
+        self.ensure_local_locked(&sandbox).await?;
         let is_disk_only = sandbox.guest_os().profile().is_disk_only_snapshot;
         let capture = sandbox.workdir.join(format!(".capture-{snapshot_id}"));
         let is_captured = sandbox.is_running() && !is_disk_only;
@@ -833,6 +835,8 @@ impl SandboxManager {
         ),
         Status,
     > {
+        let _eviction = source.durable.eviction.lock().await;
+        self.ensure_local_locked(source).await?;
         let is_captured = source.is_running();
         if !is_captured
             && source.state.load(std::sync::atomic::Ordering::Relaxed)
