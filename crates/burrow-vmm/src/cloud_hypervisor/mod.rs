@@ -53,9 +53,6 @@ const API_SOCK: &str = "ch.sock";
 const CONSOLE_PIPE: &str = "console.pipe";
 /// Where an interactive console listens, in the working directory.
 const CONSOLE_SOCK: &str = "console.sock";
-/// The VMM's own log. Kept apart from the console, which the VMM opens and
-/// writes itself.
-const VMM_LOG: &str = "vmm.log";
 /// Where a snapshot is written, and where one is unpacked to restore from.
 /// Both are emptied before use and removed after.
 const SNAPSHOT_DIR: &str = "snapshot.ch";
@@ -163,6 +160,8 @@ pub struct ChVm {
     console_in: Option<tokio::net::unix::OwnedWriteHalf>,
     /// Copies the console into its log, until the VM is stopped.
     console: Option<crate::console::Capture>,
+    /// Copies the VMM's own output into its log.
+    vmm_log: crate::console::Capture,
     /// The guest's TPM emulator, stopped with the VMM.
     tpm: Option<crate::TpmSpec>,
     is_display_enabled: bool,
@@ -349,19 +348,26 @@ impl ChVm {
         {
             cgroup.forbid_swap()?;
         }
-        let log = spec.workdir.join(VMM_LOG);
         phases.mark("prespawn");
-        let spawned = crate::child::spawn_logged(
+        let spawned = crate::child::spawn_piped(
             &config.jail.helper,
             &args,
             &spec.workdir,
             cgroup.as_ref().map(Cgroup::path),
-            &log,
         )
-        .await;
+        .await?;
+        let vmm_log = crate::console::capture_to(
+            &spec.workdir,
+            (crate::console::VMM_LOG, crate::console::VMM_ROTATED),
+            vec![
+                tokio::net::unix::pipe::Receiver::from_owned_fd(spawned.stdout)?,
+                tokio::net::unix::pipe::Receiver::from_owned_fd(spawned.stderr)?,
+            ],
+        )?;
         let mut vm = Self {
             api: UnixHttp::new(socket.clone()),
-            process: VmmProcess::new(spawned?, Output::Log(log), cgroup),
+            process: VmmProcess::new(spawned.child, Output::Log(spec.workdir.clone()), cgroup),
+            vmm_log,
             workdir: spec.workdir.clone(),
             vmm_workdir: jail::VMM_WORKDIR.into(),
             jail: config.jail.clone(),
@@ -677,6 +683,7 @@ impl Driver for ChVm {
         if let Some(console) = &self.console {
             console.move_to(&workdir);
         }
+        self.vmm_log.move_to(&workdir);
         self.vmm_workdir = jail::VMM_WORKDIR.into();
         self.workdir = workdir;
         self.seal = seal;
@@ -1291,12 +1298,11 @@ mod tests {
     async fn a_restore_that_never_loads_times_out_with_the_last_error() {
         let dir = std::env::temp_dir().join(format!("burrow-ch-wait-{}", std::process::id()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let log = dir.join(VMM_LOG);
-        let child =
-            crate::child::spawn_logged(Path::new("/bin/sleep"), &["30".into()], &dir, None, &log)
+        let spawned =
+            crate::child::spawn_piped(Path::new("/bin/sleep"), &["30".into()], &dir, None)
                 .await
                 .unwrap();
-        let mut process = VmmProcess::new(child, Output::Log(log), None);
+        let mut process = VmmProcess::new(spawned.child, Output::Log(dir.clone()), None);
         let api = UnixHttp::new(dir.join(API_SOCK));
         let err = wait_until_loaded(&mut process, &api, Duration::from_millis(50))
             .await

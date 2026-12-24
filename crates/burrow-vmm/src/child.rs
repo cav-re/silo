@@ -99,6 +99,19 @@ fn open_above_stdio(path: &Path, write: bool) -> io::Result<OwnedFd> {
     above_stdio(file.into())
 }
 
+/// Runs `program` with `args` in `cwd`, inside the cgroup directory `cgroup`
+/// from its first instruction when one is given, with its standard streams
+/// on pipes.
+#[cfg(target_os = "linux")]
+pub async fn spawn_piped(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    cgroup: Option<&Path>,
+) -> io::Result<Spawned> {
+    spawn(program, args, cwd, cgroup, 0).await
+}
+
 /// Runs `program` with `args` in `cwd` as PID 1 of a new PID namespace, so
 /// it sees no other process and is still this process's to wait for, and
 /// inside the cgroup directory `cgroup` from its first instruction when one
@@ -139,21 +152,6 @@ async fn spawn(
         stdout: stdout_read,
         stderr: stderr_read,
     })
-}
-
-/// Runs `program` with no input and its output written to `log`.
-#[cfg(target_os = "linux")]
-pub async fn spawn_logged(
-    program: &Path,
-    args: &[OsString],
-    cwd: &Path,
-    cgroup: Option<&Path>,
-    log: &Path,
-) -> io::Result<Child> {
-    let null = open_above_stdio(Path::new("/dev/null"), false)?;
-    let log = above_stdio(crate::console::private_log(log)?.into())?;
-    let log_err = log.try_clone()?;
-    start(program, args, cwd, cgroup, [null, log, log_err], 0).await
 }
 
 /// Starts the child with `stdio` as its standard streams, and waits for it to
@@ -355,32 +353,14 @@ pub async fn spawn_isolated(
     })
 }
 
-/// Runs `program` with no input and its output written to `log`.
 #[cfg(not(target_os = "linux"))]
-pub async fn spawn_logged(
+pub async fn spawn_piped(
     program: &Path,
     args: &[OsString],
     cwd: &Path,
     cgroup: Option<&Path>,
-    log: &Path,
-) -> io::Result<Child> {
-    use std::process::Stdio;
-    if cgroup.is_some() {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    let log = std::fs::File::create(log)?;
-    let log_err = log.try_clone()?;
-    let child = std::process::Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(log)
-        .stderr(log_err)
-        .spawn()?;
-    Ok(Child {
-        pid: child.id() as libc::pid_t,
-        status: None,
-    })
+) -> io::Result<Spawned> {
+    spawn_isolated(program, args, cwd, cgroup).await
 }
 
 impl Child {

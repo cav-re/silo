@@ -4,6 +4,12 @@
 //! The VMM's output is copied rather than written straight to a file, so the
 //! log can roll over: a guest printing to its console for weeks holds at most
 //! twice [`MAX_BYTES`] on the node. Each VMM start begins the log afresh.
+//!
+//! The copy is paced by a token bucket of [`BURST_BYTES`] refilled at
+//! [`RATE_BYTES`] a second. Past it the copy stops reading, so a guest
+//! flooding its console stalls on its own output and costs the node bounded
+//! CPU. A VMM's own output, where it is not the console, is copied the same
+//! way into [`VMM_LOG`].
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +19,12 @@ pub const LOG: &str = "console.log";
 /// Where the log rolls over to once it passes [`MAX_BYTES`].
 pub const ROTATED: &str = "console.log.1";
 pub const MAX_BYTES: u64 = 1 << 20;
+/// A VMM's own output, where it is not the console, and its rollover.
+pub const VMM_LOG: &str = "vmm.log";
+pub const VMM_ROTATED: &str = "vmm.log.1";
+/// What a log takes in a second once its burst is spent.
+pub const RATE_BYTES: u64 = 256 << 10;
+pub const BURST_BYTES: u64 = 1 << 20;
 
 /// The tasks copying a VMM's output into its console log.
 pub struct Capture {
@@ -43,14 +55,26 @@ impl Capture {
     }
 }
 
-/// Starts the log in `workdir` over and copies each of `sources` into it
-/// until they all close, rolling it over at [`MAX_BYTES`].
+/// Starts the console log in `workdir` over and copies each of `sources` into
+/// it until they all close, rolling it over at [`MAX_BYTES`].
 pub fn capture<R>(workdir: &Path, sources: Vec<R>) -> std::io::Result<Capture>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let path = workdir.join(LOG);
-    let _ = std::fs::remove_file(workdir.join(ROTATED));
+    capture_to(workdir, (LOG, ROTATED), sources)
+}
+
+/// [`capture`] into the log `names`, current and rotated, in `workdir`.
+pub(crate) fn capture_to<R>(
+    workdir: &Path,
+    (name, rotated): (&'static str, &'static str),
+    sources: Vec<R>,
+) -> std::io::Result<Capture>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let path = workdir.join(name);
+    let _ = std::fs::remove_file(workdir.join(rotated));
     let file = private_log(&path)?;
     let dir = std::sync::Arc::new(std::sync::Mutex::new(workdir.to_path_buf()));
     let (chunks, mut received) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
@@ -71,12 +95,17 @@ where
     tasks.push(tokio::spawn(async move {
         let mut file = tokio::fs::File::from_std(file);
         let mut size = 0u64;
+        let mut bucket = Bucket::new(tokio::time::Instant::now());
         while let Some(chunk) = received.recv().await {
+            let wait = bucket.take(chunk.len() as u64, tokio::time::Instant::now());
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
             if size > 0 && size + chunk.len() as u64 > MAX_BYTES {
                 let _ = file.flush().await;
                 let workdir = rolled.lock().unwrap().clone();
-                let path = workdir.join(LOG);
-                match roll_over(&path, &workdir.join(ROTATED)).await {
+                let path = workdir.join(name);
+                match roll_over(&path, &workdir.join(rotated)).await {
                     Ok(fresh) => (file, size) = (fresh, 0),
                     Err(err) => {
                         tracing::warn!(path = %path.display(), %err, "could not roll the console log over");
@@ -93,6 +122,30 @@ where
         }
     }));
     Ok(Capture { tasks, dir })
+}
+
+/// The bytes a log may take now, refilled at [`RATE_BYTES`] up to
+/// [`BURST_BYTES`].
+struct Bucket {
+    tokens: f64,
+    at: tokio::time::Instant,
+}
+
+impl Bucket {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            tokens: BURST_BYTES as f64,
+            at: now,
+        }
+    }
+
+    /// Takes `bytes`, and returns how long to wait before writing them.
+    fn take(&mut self, bytes: u64, now: tokio::time::Instant) -> std::time::Duration {
+        let refilled = now.duration_since(self.at).as_secs_f64() * RATE_BYTES as f64;
+        self.tokens = (self.tokens + refilled).min(BURST_BYTES as f64) - bytes as f64;
+        self.at = now;
+        std::time::Duration::from_secs_f64((-self.tokens).max(0.0) / RATE_BYTES as f64)
+    }
 }
 
 async fn roll_over(path: &PathBuf, rotated: &PathBuf) -> std::io::Result<tokio::fs::File> {
@@ -114,12 +167,20 @@ pub(crate) fn private_log(path: &Path) -> std::io::Result<std::fs::File> {
 /// The last `max_bytes` the guest wrote to its console, across a rollover,
 /// and whether there was more before them.
 pub async fn tail_bytes(workdir: &Path, max_bytes: u64) -> (String, bool) {
-    let current = read_tail(&workdir.join(LOG), max_bytes).await;
+    tail_bytes_of(workdir, (LOG, ROTATED), max_bytes).await
+}
+
+async fn tail_bytes_of(
+    workdir: &Path,
+    (name, rotated): (&str, &str),
+    max_bytes: u64,
+) -> (String, bool) {
+    let current = read_tail(&workdir.join(name), max_bytes).await;
     let mut bytes = current.0;
     let mut is_truncated = current.1;
     if !is_truncated && (bytes.len() as u64) < max_bytes {
         let (earlier, earlier_truncated) =
-            read_tail(&workdir.join(ROTATED), max_bytes - bytes.len() as u64).await;
+            read_tail(&workdir.join(rotated), max_bytes - bytes.len() as u64).await;
         if !earlier.is_empty() {
             is_truncated = earlier_truncated;
             bytes = [earlier, bytes].concat();
@@ -130,11 +191,20 @@ pub async fn tail_bytes(workdir: &Path, max_bytes: u64) -> (String, bool) {
 
 /// The last `lines` lines of the console; `usize::MAX` reads all of it.
 pub async fn tail(workdir: &Path, lines: usize) -> String {
+    tail_of(workdir, (LOG, ROTATED), lines).await
+}
+
+/// The last `lines` lines of the VMM's own log.
+pub(crate) async fn vmm_tail(workdir: &Path, lines: usize) -> String {
+    tail_of(workdir, (VMM_LOG, VMM_ROTATED), lines).await
+}
+
+async fn tail_of(workdir: &Path, names: (&str, &str), lines: usize) -> String {
     let max_bytes = match lines {
         usize::MAX => 2 * MAX_BYTES,
         _ => 64 * 1024,
     };
-    let (text, _) = tail_bytes(workdir, max_bytes).await;
+    let (text, _) = tail_bytes_of(workdir, names, max_bytes).await;
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
@@ -229,7 +299,7 @@ mod tests {
 
     /// A guest that never stops printing holds at most twice the cap, and
     /// the tail still ends at what it printed last.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_chatty_console_rolls_over_and_stays_bounded() {
         let dir = workdir("chatty");
         let line = vec![b'x'; 1023];
@@ -252,6 +322,34 @@ mod tests {
         let (text, is_truncated) = tail_bytes(&dir, 4096).await;
         assert!(is_truncated);
         assert!(text.ends_with("last line\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_bucket_lets_a_burst_through_and_then_the_rate() {
+        let start = tokio::time::Instant::now();
+        let mut bucket = Bucket::new(start);
+        assert!(bucket.take(BURST_BYTES, start).is_zero());
+        assert_eq!(
+            bucket.take(RATE_BYTES, start),
+            std::time::Duration::from_secs(1)
+        );
+        let later = start + std::time::Duration::from_secs(10);
+        assert!(bucket.take(BURST_BYTES / 2, later).is_zero());
+    }
+
+    /// A source that never stops is copied no faster than the rate once its
+    /// burst is spent.
+    #[tokio::test(start_paused = true)]
+    async fn a_flooding_source_is_held_to_the_rate() {
+        let dir = workdir("flood");
+        let flood = vec![b'x'; (BURST_BYTES + 2 * RATE_BYTES) as usize];
+        let started = tokio::time::Instant::now();
+        capture(&dir, vec![std::io::Cursor::new(flood)])
+            .unwrap()
+            .finished()
+            .await;
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

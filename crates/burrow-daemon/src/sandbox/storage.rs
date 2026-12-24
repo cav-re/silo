@@ -986,6 +986,8 @@ pub(crate) fn own_tree(
         if name == crate::tpm::FILE
             || name == burrow_vmm::console::LOG
             || name == burrow_vmm::console::ROTATED
+            || name == burrow_vmm::console::VMM_LOG
+            || name == burrow_vmm::console::VMM_ROTATED
         {
             dir.own(&entry, Some((0, 0)), 0o600)?;
             continue;

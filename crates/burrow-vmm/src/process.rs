@@ -20,7 +20,7 @@ const SOCKET_SLICE: Duration = Duration::from_millis(20);
 pub(crate) enum Output {
     /// The guest console, which Firecracker's stdout is.
     Console(PathBuf),
-    /// A log file of its own.
+    /// [`crate::console::VMM_LOG`] in this working directory.
     Log(PathBuf),
 }
 
@@ -43,12 +43,7 @@ impl VmmProcess {
     /// Reads the VMM's output from `workdir` from now on.
     pub(crate) fn move_console(&mut self, workdir: &Path) {
         match &mut self.output {
-            Output::Console(dir) => *dir = workdir.to_path_buf(),
-            Output::Log(path) => {
-                if let Some(name) = path.file_name() {
-                    *path = workdir.join(name);
-                }
-            }
+            Output::Console(dir) | Output::Log(dir) => *dir = workdir.to_path_buf(),
         }
     }
 
@@ -100,7 +95,7 @@ impl VmmProcess {
     pub(crate) async fn output_tail(&self, lines: usize) -> String {
         match &self.output {
             Output::Console(workdir) => crate::console::tail(workdir, lines).await,
-            Output::Log(path) => tail(path, lines).await,
+            Output::Log(workdir) => crate::console::vmm_tail(workdir, lines).await,
         }
     }
 
@@ -146,22 +141,6 @@ impl VmmProcess {
     }
 }
 
-/// The last `n` lines of a log.
-pub(crate) async fn tail(path: &Path, n: usize) -> String {
-    let mut text = String::new();
-    let Ok(mut file) = crate::console::open_log(path) else {
-        return String::new();
-    };
-    if tokio::io::AsyncReadExt::read_to_string(&mut file, &mut text)
-        .await
-        .is_err()
-    {
-        return String::new();
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(n)..].join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,12 +166,11 @@ mod tests {
         )
         .unwrap();
         bind(fd.as_raw_fd(), &UnixAddr::new(&path).unwrap()).unwrap();
-        let log = dir.join("vmm.log");
-        let child =
-            crate::child::spawn_logged(Path::new("/bin/sleep"), &["30".into()], &dir, None, &log)
+        let spawned =
+            crate::child::spawn_piped(Path::new("/bin/sleep"), &["30".into()], &dir, None)
                 .await
                 .unwrap();
-        let mut process = VmmProcess::new(child, Output::Log(log), None);
+        let mut process = VmmProcess::new(spawned.child, Output::Log(dir.clone()), None);
 
         let early =
             tokio::time::timeout(Duration::from_millis(100), process.wait_for_socket(&path)).await;
