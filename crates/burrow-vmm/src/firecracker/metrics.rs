@@ -93,17 +93,31 @@ impl MetricsPipe {
     }
 }
 
+/// What one read takes off the FIFO, the longest line kept, and the most
+/// drives counted. The VMM writes the FIFO, and a VMM a guest has taken over
+/// could write without end, without a newline, or under endless drive ids.
+const MAX_READ: usize = 1 << 20;
+const MAX_LINE: usize = 256 << 10;
+const MAX_DRIVES: usize = 64;
+
 impl State {
     fn fold(&mut self) {
         let mut chunk = [0u8; 16 * 1024];
-        loop {
+        let mut read = 0;
+        while read < MAX_READ {
             match self.file.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => self.partial.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    read += n;
+                    self.partial.extend_from_slice(&chunk[..n]);
+                }
             }
         }
         while let Some(end) = self.partial.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = self.partial.drain(..=end).collect();
+            if line.len() > MAX_LINE {
+                continue;
+            }
             let Ok(metrics) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
@@ -112,6 +126,9 @@ impl State {
             self.totals.ingress = self.totals.ingress.saturating_add(added.ingress);
             self.totals.disk = self.totals.disk.saturating_add(added.disk);
             for added in drives(&metrics) {
+                if self.drives.len() >= MAX_DRIVES && !self.drives.contains_key(&added.id) {
+                    continue;
+                }
                 let drive = self
                     .drives
                     .entry(added.id.clone())
@@ -124,6 +141,9 @@ impl State {
                 drive.reads = drive.reads.saturating_add(added.reads);
                 drive.writes = drive.writes.saturating_add(added.writes);
             }
+        }
+        if self.partial.len() > MAX_LINE {
+            self.partial.clear();
         }
     }
 }
@@ -204,6 +224,35 @@ mod tests {
                 disk: 7
             }
         );
+        drop(writer);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A VMM writing without newlines, or under endless drive ids, holds
+    /// bounded memory in burrowd, and well-formed lines after still count.
+    #[test]
+    fn a_flooding_writer_is_held_to_bounds() {
+        let dir = std::env::temp_dir().join(format!("burrow-flood-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pipe = MetricsPipe::create(&dir, None).unwrap();
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(METRICS_FIFO))
+            .unwrap();
+        use std::io::Write as _;
+        for _ in 0..32 {
+            let _ = writer.write_all(&[b'x'; 16 * 1024]);
+            pipe.read();
+        }
+        assert!(pipe.state.lock().unwrap().partial.len() <= MAX_LINE);
+        let mut line = String::from("\n{");
+        for i in 0..2 * MAX_DRIVES {
+            line.push_str(&format!("\"block_d{i}\":{{\"read_count\":1}},"));
+        }
+        line.push_str("\"net\":{\"tx_rate_limiter_throttled\":1}}\n");
+        writer.write_all(line.as_bytes()).unwrap();
+        assert_eq!(pipe.read().egress, 1);
+        assert_eq!(pipe.drives().len(), MAX_DRIVES);
         drop(writer);
         std::fs::remove_dir_all(&dir).unwrap();
     }
