@@ -432,6 +432,7 @@ impl Guest {
                     settles_after_boot: false,
                     is_network_clearable: true,
                     is_disk_only_snapshot: false,
+                    is_restored_whole: false,
                 },
                 // Its root is a partition the host cannot resize, and the
                 // image's own kernel, booted by firmware, brings up only the
@@ -452,6 +453,7 @@ impl Guest {
                     settles_after_boot: false,
                     is_network_clearable: true,
                     is_disk_only_snapshot: false,
+                    is_restored_whole: false,
                 },
             },
             GuestOs::Windows => GuestProfile {
@@ -475,6 +477,7 @@ impl Guest {
                 settles_after_boot: true,
                 is_network_clearable: false,
                 is_disk_only_snapshot: false,
+                is_restored_whole: true,
             },
             // The node's own network stack gives it its address.
             GuestOs::MacOs => GuestProfile {
@@ -492,6 +495,7 @@ impl Guest {
                 settles_after_boot: false,
                 is_network_clearable: false,
                 is_disk_only_snapshot: true,
+                is_restored_whole: false,
             },
         }
     }
@@ -558,6 +562,10 @@ pub struct GuestProfile {
     /// A snapshot holds the disk alone: the guest's memory stays with the
     /// machine.
     pub is_disk_only_snapshot: bool,
+    /// A warm create copies all of the guest's memory in before it runs: it
+    /// touches most of it within seconds of resuming, which faulting it in
+    /// page by page makes slower than the copy.
+    pub is_restored_whole: bool,
 }
 
 /// How memory is plugged into a running guest.

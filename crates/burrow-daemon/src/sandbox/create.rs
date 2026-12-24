@@ -717,6 +717,7 @@ impl SandboxManager {
                 return Err(guard.fail(err).await);
             }
             let mut spec = spec_for(true);
+            spec.restore.memory.is_filled = guest_os.profile().is_restored_whole;
             // Only when the template was profiled.
             if capabilities.is_lazy_memory_supported
                 && tokio::fs::try_exists(workdir.join(crate::warm::PREFETCH_PLAN))

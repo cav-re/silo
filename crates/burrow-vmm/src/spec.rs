@@ -280,6 +280,8 @@ pub struct RestoreMemory {
     /// working set. Only once the chain defines enough memory for that to
     /// beat faulting it back in; ignored while a layer is still arriving,
     /// which is served lazily, and wherever lazy memory is not supported.
+    /// Cloud Hypervisor copies all of memory in rather than restoring it on
+    /// demand.
     pub is_filled: bool,
     /// Memory files to restore from, oldest first: a full base followed by any
     /// diff snapshots layered over it. Empty means the conventional memory

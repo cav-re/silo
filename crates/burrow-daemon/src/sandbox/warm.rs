@@ -1206,6 +1206,10 @@ impl SandboxManager {
                 },
             );
             spec.cpu.template = guest_cpu(environment, hypervisor)?.1;
+            // Restored ahead of its create, a Cloud Hypervisor standby has
+            // time to take all of its memory in now, so the guest the create
+            // resumes takes no fault on its way back to its working set.
+            spec.restore.memory.is_filled = hypervisor == burrow_vmm::Hypervisor::CloudHypervisor;
             if is_lazy
                 && tokio::fs::try_exists(workdir.join(crate::warm::PREFETCH_PLAN))
                     .await

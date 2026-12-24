@@ -257,18 +257,12 @@ impl ChVm {
         }
         let source = Path::new(jail::VMM_WORKDIR).join(&restore_dir);
         let source_url = format!("file://{}", source.display());
-        let spawned = Self::spawn(
-            &spec,
-            &config,
-            read_only,
-            config.is_memory_on_demand,
-            &mut phases,
-        )
-        .await;
+        let is_on_demand = config.is_memory_on_demand && !spec.restore.memory.is_filled;
+        let spawned = Self::spawn(&spec, &config, read_only, is_on_demand, &mut phases).await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
         let loaded = async {
             let tap = spec.devices.net.as_ref().map(|net| net.tap.as_str());
-            vm.restore_with_taps(&source_url, &vm_config, tap, config.is_memory_on_demand)
+            vm.restore_with_taps(&source_url, &vm_config, tap, is_on_demand)
                 .await?;
             vm.wait_until_loaded().await?;
             phases.mark("load");
