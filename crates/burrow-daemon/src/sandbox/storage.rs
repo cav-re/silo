@@ -73,6 +73,7 @@ impl Storage {
             tracing::warn!(sandbox = id, %err, "failed to remove sandbox directory");
         }
         let _ = tokio::fs::remove_dir_all(self.config.tpm_dir(id)).await;
+        crate::tpm::drop_links(&self.config.tpm_root(), id).await;
         let _ = tokio::fs::remove_dir_all(self.config.command_logs_dir(id)).await;
     }
 
@@ -211,6 +212,15 @@ impl Storage {
             };
             while let Ok(Some(entry)) = entries.next_entry().await {
                 if live.contains(&entry.path()) || journaled.contains(&entry.path()) {
+                    continue;
+                }
+                // A taken standby's TPM emulator runs on as long as its VMM
+                // does, on the path that is now a link to its sandbox's.
+                if root == tpm_root
+                    && tokio::fs::read_link(entry.path())
+                        .await
+                        .is_ok_and(|target| live.contains(&root.join(target)))
+                {
                     continue;
                 }
                 // Beside the TPMs' directories are the captures copies of a

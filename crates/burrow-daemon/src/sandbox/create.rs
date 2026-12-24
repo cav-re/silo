@@ -489,7 +489,6 @@ impl SandboxManager {
         let is_standby_fit = capabilities.is_standby_supported
             && lessee.is_empty()
             && !guest_os.os().is_machine()
-            && !environment.tpm
             && crate::volume::block_mounts(&policy.volumes)
                 .next()
                 .is_none();

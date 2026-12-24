@@ -523,7 +523,7 @@ impl NodeConfig {
         self.tpm_root().join(id)
     }
 
-    fn tpm_root(&self) -> PathBuf {
+    pub(crate) fn tpm_root(&self) -> PathBuf {
         match &self.tpm_state_dir {
             Some(root) => root.clone(),
             None => self.data_dir.join("tpm"),

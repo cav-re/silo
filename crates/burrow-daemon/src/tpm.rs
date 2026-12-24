@@ -39,6 +39,52 @@ pub async fn take(workdir: &Path, dir: &Path) -> Result<bool, Status> {
     Ok(true)
 }
 
+/// Hands the TPM state of standby `from`, whose emulator goes on running, to
+/// sandbox `to`, both under `root`: the directory takes `to`'s name, and
+/// `from`'s becomes a link to it, which is the path the emulator was started
+/// on. Returns whether the standby had a TPM.
+pub async fn hand_over(root: &Path, from: &str, to: &str) -> std::io::Result<bool> {
+    let (old, new) = (root.join(from), root.join(to));
+    if !tokio::fs::try_exists(&old).await? {
+        return Ok(false);
+    }
+    let _ = tokio::fs::remove_dir_all(&new).await;
+    tokio::fs::rename(&old, &new).await?;
+    if let Err(err) = tokio::fs::symlink(to, &old).await {
+        let _ = tokio::fs::rename(&new, &old).await;
+        return Err(err);
+    }
+    Ok(true)
+}
+
+/// Gives a sandbox's TPM state back to standby `from`, undoing
+/// [`hand_over`].
+pub async fn hand_back(root: &Path, from: &str, to: &str) {
+    let old = root.join(from);
+    if tokio::fs::symlink_metadata(&old)
+        .await
+        .is_ok_and(|meta| meta.is_symlink())
+    {
+        let _ = tokio::fs::remove_file(&old).await;
+        let _ = tokio::fs::rename(root.join(to), &old).await;
+    }
+}
+
+/// Removes the links [`hand_over`] left to `id`'s TPM state.
+pub async fn drop_links(root: &Path, id: &str) {
+    let Ok(mut entries) = tokio::fs::read_dir(root).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if tokio::fs::read_link(entry.path())
+            .await
+            .is_ok_and(|target| target == Path::new(id))
+        {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
 /// Moves a packed state to `dest`, or copies it across filesystems.
 pub async fn place(packed: &Path, dest: &Path) -> std::io::Result<()> {
     if tokio::fs::rename(packed, dest).await.is_ok() {
@@ -70,6 +116,33 @@ pub fn capture_owner(name: &std::ffi::OsStr) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_standby_hands_its_tpm_to_the_sandbox_that_takes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let standby = root.path().join("standby-a");
+        tokio::fs::create_dir(&standby).await.unwrap();
+        tokio::fs::write(standby.join("tpm2-00.permall"), b"ek")
+            .await
+            .unwrap();
+        assert!(hand_over(root.path(), "standby-a", "sbx_b").await.unwrap());
+        // The emulator, started on the standby's path, still reaches it.
+        assert_eq!(
+            tokio::fs::read(standby.join("tpm2-00.permall"))
+                .await
+                .unwrap(),
+            b"ek"
+        );
+        assert!(root.path().join("sbx_b").is_dir());
+        assert!(!hand_over(root.path(), "standby-c", "sbx_d").await.unwrap());
+
+        hand_back(root.path(), "standby-a", "sbx_b").await;
+        assert!(standby.is_dir() && !root.path().join("sbx_b").exists());
+        hand_over(root.path(), "standby-a", "sbx_b").await.unwrap();
+        drop_links(root.path(), "sbx_b").await;
+        assert!(tokio::fs::symlink_metadata(&standby).await.is_err());
+        assert!(root.path().join("sbx_b").is_dir());
+    }
 
     #[test]
     fn a_capture_is_named_after_its_sandbox_and_disk_capture() {

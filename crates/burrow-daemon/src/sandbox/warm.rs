@@ -1001,9 +1001,22 @@ impl SandboxManager {
             self.config.tree_of(&standby.workdir).to_path_buf(),
             self.config.tree_of(workdir).to_path_buf(),
         );
+        let tpm_root = self.config.tpm_root();
+        let has_tpm = match crate::tpm::hand_over(&tpm_root, &standby.id, id).await {
+            Ok(has_tpm) => has_tpm,
+            Err(err) => {
+                tracing::warn!(sandbox = id, %err, "could not take over a standby's TPM");
+                ipam.transfer(id, &standby.id);
+                self.discard_standby(standby).await;
+                return None;
+            }
+        };
         let _ = tokio::fs::remove_dir_all(&to).await;
         if let Err(err) = tokio::fs::rename(&from, &to).await {
             tracing::warn!(sandbox = id, %err, "could not take over a standby");
+            if has_tpm {
+                crate::tpm::hand_back(&tpm_root, &standby.id, id).await;
+            }
             ipam.transfer(id, &standby.id);
             self.discard_standby(standby).await;
             return None;
@@ -1126,6 +1139,11 @@ impl SandboxManager {
             )
             .await
             .map_err(io)?;
+            // Its own copy of the template's TPM, which the sandbox that
+            // takes it is handed, as a warm create unpacks one for itself.
+            if environment.tpm {
+                crate::tpm::take(&workdir, &self.config.tpm_dir(&id)).await?;
+            }
             self.storage
                 .finish_workdir(&workdir, hypervisor, lease.index, true, &[], &[])
                 .await?;
@@ -1181,7 +1199,7 @@ impl SandboxManager {
                     volumes: &[],
                     systemd: environment.booted_systemd(),
                     is_console_verbose: false,
-                    is_tpm: false,
+                    is_tpm: environment.tpm,
                     display: environment.display,
                     bandwidth: crate::bandwidth::of(None),
                     disk_io: crate::diskio::of(None),
