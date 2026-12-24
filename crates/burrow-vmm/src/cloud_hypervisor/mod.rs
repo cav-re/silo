@@ -209,7 +209,7 @@ impl ChVm {
         if let Some(tpm) = &spec.devices.tpm {
             crate::swtpm::start(tpm, true).await?;
         }
-        let spawned = Self::spawn(&spec, &config, read_only, &mut phases).await;
+        let spawned = Self::spawn(&spec, &config, read_only, false, &mut phases).await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
         let booted = async {
             vm.api.put("/api/v1/vm.create", &vm_config).await?;
@@ -257,7 +257,14 @@ impl ChVm {
         }
         let source = Path::new(jail::VMM_WORKDIR).join(&restore_dir);
         let source_url = format!("file://{}", source.display());
-        let spawned = Self::spawn(&spec, &config, read_only, &mut phases).await;
+        let spawned = Self::spawn(
+            &spec,
+            &config,
+            read_only,
+            config.is_memory_on_demand,
+            &mut phases,
+        )
+        .await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
         let loaded = async {
             vm.restore_with_taps(&source_url, &vm_config, config.is_memory_on_demand)
@@ -303,6 +310,7 @@ impl ChVm {
         spec: &MachineSpec,
         config: &CloudHypervisorConfig,
         read_only: Vec<PathBuf>,
+        is_userfaultfd_needed: bool,
         phases: &mut crate::Phases,
     ) -> Result<Self> {
         if !config.bin.exists() {
@@ -324,6 +332,7 @@ impl ChVm {
             gid: config.jail.gid,
             read_only,
             file_size: crate::rlimit::file_size_limit(spec),
+            is_userfaultfd_needed,
             program: config.bin.clone(),
             args: vmm_args,
         }

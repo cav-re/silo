@@ -9,14 +9,21 @@
 //!   and sees no other process; its NIC is a tap descriptor burrowd opened and
 //!   handed over the API socket, so it needs no network of its own either;
 //! - a root that is a fresh read-only tmpfs mounted over the VM's working
-//!   directory, holding the working directory itself at [`VMM_WORKDIR`], device
-//!   nodes for `/dev/kvm` and, where the host has one, `/dev/userfaultfd`
-//!   (both owned by the jail uid) and `/dev/urandom`, and, read-only at their
+//!   directory, holding the working directory itself at [`VMM_WORKDIR`] (no
+//!   setuid, devices, executables or symlinks followed), device nodes for
+//!   `/dev/kvm` and, for an on-demand restore, `/dev/userfaultfd` (both owned
+//!   by the jail uid) and `/dev/urandom`, and, read-only at their
 //!   own paths, the host files the VM config names absolutely (the UEFI
 //!   firmware). Nothing else of the host's filesystem exists inside;
 //! - every capability dropped, bounding set included, then the jail's uid and
 //!   gid with no supplementary groups, `no_new_privs`, and a parent-death
 //!   signal, so the VMM does not outlive the helper;
+//! - its file size and open file limits;
+//! - a seccomp filter under Cloud Hypervisor's own that refuses a new
+//!   namespace: `clone` with a `CLONE_NEW*` flag, `unshare` and `setns`, and
+//!   `clone3`, whose flags a filter cannot read, as unimplemented, so the
+//!   libc falls back to `clone`. io_uring stays open: Cloud Hypervisor's
+//!   default build serves block I/O through it;
 //! - an empty environment: burrowd's carries the object store's credentials.
 //!
 //! The helper stays as the namespace's parent, reaping the VMM and exiting
@@ -113,6 +120,9 @@ pub(crate) struct Plan {
     pub read_only: Vec<PathBuf>,
     /// The largest file the VMM may write.
     pub file_size: u64,
+    /// Whether `/dev/userfaultfd` is made in the jail, which only a restore
+    /// that fills memory on demand needs.
+    pub is_userfaultfd_needed: bool,
     pub program: PathBuf,
     pub args: Vec<String>,
 }
@@ -341,6 +351,7 @@ mod linux {
             ("urandom", 0o666, None, true),
         ]
         .into_iter()
+        .filter(|(name, ..)| *name != "userfaultfd" || plan.is_userfaultfd_needed)
         .filter_map(|(name, mode, owner, is_required)| {
             match std::fs::metadata(Path::new("/dev").join(name)) {
                 Ok(meta) => Some(Ok((name, meta.rdev(), mode, owner))),
@@ -386,7 +397,12 @@ mod linux {
             None::<&str>,
             &inside(VMM_WORKDIR),
             None::<&str>,
-            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            MsFlags::MS_BIND
+                | MsFlags::MS_REMOUNT
+                | MsFlags::MS_NOSUID
+                | MsFlags::MS_NODEV
+                | MsFlags::MS_NOEXEC
+                | MsFlags::from_bits_retain(libc::MS_NOSYMFOLLOW),
             None::<&str>,
         )?;
         drop(workdir);
@@ -471,6 +487,66 @@ mod linux {
         nix::sys::prctl::set_no_new_privs()?;
         // After the uid change, which clears it.
         nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
+        refuse_namespaces()
+    }
+
+    /// Installs the filter that refuses the VMM a namespace of its own
+    /// making, beneath the one Cloud Hypervisor installs.
+    pub(super) fn refuse_namespaces() -> std::io::Result<()> {
+        use std::collections::BTreeMap;
+
+        use seccompiler::{
+            BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
+            SeccompFilter, SeccompRule,
+        };
+
+        let arch = std::env::consts::ARCH
+            .try_into()
+            .map_err(std::io::Error::other)?;
+        let namespaces = [
+            libc::CLONE_NEWNS,
+            libc::CLONE_NEWCGROUP,
+            libc::CLONE_NEWUTS,
+            libc::CLONE_NEWIPC,
+            libc::CLONE_NEWUSER,
+            libc::CLONE_NEWPID,
+            libc::CLONE_NEWNET,
+        ]
+        .into_iter()
+        .map(|flag| {
+            let flag = flag as u64;
+            SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Qword,
+                SeccompCmpOp::MaskedEq(flag),
+                flag,
+            )
+            .and_then(|condition| SeccompRule::new(vec![condition]))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(std::io::Error::other)?;
+        let refused = SeccompFilter::new(
+            BTreeMap::from([
+                (libc::SYS_clone, namespaces),
+                (libc::SYS_unshare, Vec::new()),
+                (libc::SYS_setns, Vec::new()),
+            ]),
+            SeccompAction::Allow,
+            SeccompAction::Errno(libc::EPERM as u32),
+            arch,
+        )
+        .map_err(std::io::Error::other)?;
+        let unimplemented = SeccompFilter::new(
+            BTreeMap::from([(libc::SYS_clone3, Vec::new())]),
+            SeccompAction::Allow,
+            SeccompAction::Errno(libc::ENOSYS as u32),
+            arch,
+        )
+        .map_err(std::io::Error::other)?;
+        for filter in [refused, unimplemented] {
+            let program = BpfProgram::try_from(filter).map_err(std::io::Error::other)?;
+            seccompiler::apply_filter(&program).map_err(std::io::Error::other)?;
+        }
         Ok(())
     }
 }
@@ -510,6 +586,7 @@ mod tests {
             gid: 65534,
             read_only: vec!["/usr/local/share/cloud-hypervisor/CLOUDHV_EFI.fd".into()],
             file_size: 3 << 30,
+            is_userfaultfd_needed: false,
             program: "/usr/local/bin/cloud-hypervisor".into(),
             args: vec!["--api-socket".into(), "path=ch.sock".into()],
         };
@@ -559,5 +636,41 @@ mod tests {
             vm["net"],
             json!([{ "id": "net0", "fds": [-1, -1], "mac": "06:00:0a:00:00:0e", "num_queues": 4 }])
         );
+    }
+
+    /// A process under the filter can thread and fork, but cannot make or
+    /// join a namespace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_jailed_vmm_makes_no_namespace() {
+        // SAFETY: the child makes only raw syscalls before it exits.
+        unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || linux::refuse_namespaces().is_err()
+                {
+                    libc::_exit(2);
+                }
+                let refused = libc::unshare(libc::CLONE_NEWNET) < 0
+                    && *libc::__errno_location() == libc::EPERM
+                    && libc::syscall(libc::SYS_clone3, 0, 0) < 0
+                    && *libc::__errno_location() == libc::ENOSYS;
+                let forked = libc::fork();
+                if forked == 0 {
+                    libc::_exit(0);
+                }
+                let mut status = 0;
+                libc::waitpid(forked, &mut status, 0);
+                libc::_exit(if refused && forked > 0 && status == 0 {
+                    0
+                } else {
+                    1
+                });
+            }
+            let mut status = 0;
+            libc::waitpid(pid, &mut status, 0);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        }
     }
 }
