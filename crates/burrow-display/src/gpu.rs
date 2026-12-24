@@ -29,6 +29,10 @@ pub const MAX_RESOURCE_DIM: u32 = 8192;
 pub const MAX_RESOURCES: usize = 64;
 pub const MAX_RESOURCE_BYTES: u64 = 256 << 20;
 pub const MAX_BACKING_ENTRIES: usize = 1 << 18;
+/// The largest shadow the device keeps of a scanned-out resource: a frame of
+/// the largest mode, which is what a display's memory allowance covers. A
+/// resource larger than that is not shown.
+pub const MAX_SHADOW_BYTES: u64 = crate::MAX_WIDTH as u64 * crate::MAX_HEIGHT as u64 * BPP as u64;
 /// The longest request read off the control queue. An attach of the most
 /// entries one request may carry fits.
 pub const MAX_REQUEST: usize = HDR + 8 + (1 << 16) * 16;
@@ -300,22 +304,33 @@ impl<S: Surface> Gpu<S> {
         if state.version != STATE_VERSION {
             return Err(StateError::Version(state.version));
         }
+        if !crate::is_valid_mode(state.width, state.height) || state.resources.len() > MAX_RESOURCES
+        {
+            return Err(StateError::Invalid);
+        }
         let mut gpu = Self::new(state.width, state.height);
-        for resource in state.resources.values() {
+        for (id, resource) in &state.resources {
+            let is_valid = *id != 0
+                && (1..=MAX_RESOURCE_DIM).contains(&resource.width)
+                && (1..=MAX_RESOURCE_DIM).contains(&resource.height)
+                && resource
+                    .backing
+                    .iter()
+                    .all(|&(addr, len)| len != 0 && addr.checked_add(u64::from(len)).is_some());
+            if !is_valid {
+                return Err(StateError::Invalid);
+            }
             gpu.resource_bytes += resource_bytes(resource.width, resource.height);
             gpu.backing_entries += resource.backing.len();
         }
-        if gpu.resource_bytes > MAX_RESOURCE_BYTES
-            || gpu.backing_entries > MAX_BACKING_ENTRIES
-            || state.resources.len() > MAX_RESOURCES
-        {
+        if gpu.resource_bytes > MAX_RESOURCE_BYTES || gpu.backing_entries > MAX_BACKING_ENTRIES {
             return Err(StateError::Invalid);
         }
         if let Some(scanout) = &state.scanout {
             let fits = state
                 .resources
                 .get(&scanout.resource_id)
-                .is_some_and(|r| scanout.rect.fits(r.width, r.height));
+                .is_some_and(|r| !scanout.rect.is_empty() && scanout.rect.fits(r.width, r.height));
             if !fits {
                 return Err(StateError::Invalid);
             }
@@ -793,13 +808,17 @@ impl<S: Surface> Gpu<S> {
             offset: scanout.rect.y * stride + scanout.rect.x * BPP,
             format: resource.format,
         };
-        let len = (u64::from(stride) * u64::from(resource.height)) as usize;
+        let bytes = u64::from(stride) * u64::from(resource.height);
+        let len = bytes as usize;
         let is_reusable = self
             .shadow
             .as_mut()
             .is_some_and(|(s, m)| *m == mode && s.pixels().len() == len);
         if !is_reusable {
-            self.shadow = S::alloc(len).ok().map(|surface| (surface, mode));
+            self.shadow = None;
+            if bytes <= MAX_SHADOW_BYTES {
+                self.shadow = S::alloc(len).ok().map(|surface| (surface, mode));
+            }
         }
         self.changed.clear();
         if let Some((surface, _)) = self.shadow.as_mut() {
@@ -1373,6 +1392,61 @@ mod tests {
             Gpu::<HeapSurface>::restore(state).err(),
             Some(StateError::Invalid)
         );
+    }
+
+    /// A restored state is held to every bound a live request is: the mode,
+    /// each resource's size and id, and each backing entry.
+    #[test]
+    fn a_restored_state_is_held_to_the_live_bounds() {
+        let mem = memory();
+        let valid = scanned_out(&mem).state();
+        let forgeries: [fn(&mut GpuState); 7] = [
+            |s| s.width = 65_536,
+            |s| s.height = 0,
+            |s| s.resources.get_mut(&1).unwrap().width = MAX_RESOURCE_DIM + 1,
+            |s| s.resources.get_mut(&1).unwrap().height = 0,
+            |s| s.resources.get_mut(&1).unwrap().backing[0] = (u64::MAX, 16),
+            |s| s.resources.get_mut(&1).unwrap().backing[0].1 = 0,
+            |s| {
+                let resource = s.resources.remove(&1).unwrap();
+                s.resources.insert(0, resource);
+                s.scanout = None;
+            },
+        ];
+        for (i, forge) in forgeries.into_iter().enumerate() {
+            let mut state = valid.clone();
+            forge(&mut state);
+            assert_eq!(
+                Gpu::<HeapSurface>::restore(state).err(),
+                Some(StateError::Invalid),
+                "forgery {i}"
+            );
+        }
+    }
+
+    /// The shadow never outgrows a frame of the largest mode, which is what
+    /// a display's memory allowance covers.
+    #[test]
+    fn a_resource_larger_than_the_largest_mode_gets_no_shadow() {
+        let mem = memory();
+        let mut gpu = Gpu::new(1024, 768);
+        let request = req(
+            cmd::RESOURCE_CREATE_2D,
+            &[1, 2, MAX_RESOURCE_DIM, MAX_RESOURCE_DIM],
+        );
+        assert_eq!(code(&mut gpu, &mem, &request), resp::OK_NODATA);
+        assert_eq!(
+            code(&mut gpu, &mem, &attach_req(1, &[(BASE, 16)])),
+            resp::OK_NODATA
+        );
+        gpu.request_subscribe();
+        gpu.service(&mem);
+        assert_eq!(
+            code(&mut gpu, &mem, &req(cmd::SET_SCANOUT, &[0, 0, 4, 2, 0, 1])),
+            resp::OK_NODATA
+        );
+        assert!(gpu.surface().is_none());
+        assert!(gpu.take_notices().contains(&Notice::Disabled));
     }
 
     #[test]

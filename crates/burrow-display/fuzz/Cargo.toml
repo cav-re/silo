@@ -1,0 +1,38 @@
+[package]
+name = "burrow-display-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+burrow-display = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "gpu_process"
+path = "fuzz_targets/gpu_process.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpu_restore"
+path = "fuzz_targets/gpu_restore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "input"
+path = "fuzz_targets/input.rs"
+test = false
+doc = false
+bench = false
