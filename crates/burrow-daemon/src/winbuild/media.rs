@@ -141,10 +141,16 @@ pub fn image_index(info: &str, wanted: &str) -> Result<u32, String> {
     let mut images = Vec::new();
     let mut index = None;
     for line in info.lines() {
+        let field = |prefix: &str| {
+            line.strip_prefix(prefix)
+                .map(|value| value.trim().to_string())
+        };
         if let Some(value) = line.strip_prefix("Index:") {
             index = value.trim().parse::<u32>().ok();
-        } else if let (Some(value), Some(at)) = (line.strip_prefix("Name:"), index) {
-            images.push((at, value.trim().to_string()));
+        } else if let (Some(name), Some(at)) = (field("Name:"), index) {
+            images.push((at, name));
+        } else if let (Some(name), Some(at)) = (field("Display Name:"), index) {
+            images.push((at, name));
         }
     }
     images
@@ -497,6 +503,21 @@ mod tests {
                     Index:                  3\nName:                   Windows Server 2022 Datacenter Evaluation\n\n\
                     Index:                  4\nName:                   Windows Server 2022 Datacenter Evaluation (Desktop Experience)\n";
         assert_eq!(image_index(info, "Desktop Experience"), Ok(2));
+        // Microsoft's evaluation media name each image by its edition ID and
+        // describe it in its display name.
+        let media = "Index:                  1\nName:                   Windows Server 2022 SERVERSTANDARDCORE\n\
+                    Display Name:           Windows Server 2022 Standard Evaluation\n\n\
+                    Index:                  2\nName:                   Windows Server 2022 SERVERSTANDARD\n\
+                    Display Name:           Windows Server 2022 Standard Evaluation (Desktop Experience)\n";
+        assert_eq!(image_index(media, "Desktop Experience"), Ok(2));
+        assert_eq!(
+            image_index(media, "Windows Server 2022 SERVERSTANDARD"),
+            Ok(2)
+        );
+        assert_eq!(
+            image_index(media, "Windows Server 2022 Standard Evaluation"),
+            Ok(1)
+        );
         assert_eq!(
             image_index(info, "Windows Server 2022 Datacenter Evaluation"),
             Ok(3)
