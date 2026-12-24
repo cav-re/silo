@@ -387,7 +387,181 @@ fn boot_vcpus(spec: &MachineSpec) -> u32 {
     }
 }
 
+/// What a config Burrow wrote never holds: devices that name host files,
+/// sockets or descriptors of their own.
+const NEVER_SET: [&str; 9] = [
+    "generic_vhost_user",
+    "fs",
+    "pmem",
+    "devices",
+    "user_devices",
+    "vdpa",
+    "ivshmem",
+    "preserved_fds",
+    "gdb",
+];
+
+fn is_unset(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => true,
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
+    }
+}
+
+fn items(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Refuses a snapshot's config that differs from what this VM's own spec
+/// describes. The VMM writes the config, so a guest that escaped into the
+/// VMM controls it, and burrowd acts on it as root: it opens the taps its
+/// NICs ask for and binds the host files its payload names into the next
+/// jail. Every NIC, disk, boot file and socket in it has to be the spec's,
+/// and every device that could name another host path has to be absent.
+///
+/// A NIC's queues are bounded rather than matched: a Linux guest's NIC has a
+/// pair per vCPU it booted with, which the spec no longer records once the
+/// vCPUs are resized.
+fn verify(snapshot: &Value, spec: &MachineSpec) -> Result<()> {
+    let refuse = |what: String| Err(Error::Snapshot(format!("the snapshot's config {what}")));
+    if let Some(key) = NEVER_SET.iter().find(|key| !is_unset(&snapshot[**key])) {
+        return refuse(format!("has {key}, which this VM never has"));
+    }
+    if !is_unset(&snapshot["memory"]["zones"]) {
+        return refuse("has memory zones, which this VM never has".into());
+    }
+    let ceiling = spec.cpu.ceiling();
+    if snapshot["cpus"]["max_vcpus"].as_u64() != Some(u64::from(ceiling)) {
+        return refuse(format!(
+            "goes up to {} vcpus and this VM to {ceiling}",
+            snapshot["cpus"]["max_vcpus"]
+        ));
+    }
+
+    let crate::Backend::CloudHypervisor(config) = &spec.backend else {
+        return refuse("is Cloud Hypervisor's and this VM is not".into());
+    };
+    let (kernel, firmware) = match (spec.guest.boot(), &spec.boot) {
+        (BootMethod::Firmware, boot) => (None, Some(self::firmware(boot, config))),
+        (_, Boot::Kernel { kernel, .. }) => (Some(kernel.clone()), None),
+        _ => (None, None),
+    };
+    let payload = &snapshot["payload"];
+    if payload["kernel"].as_str() != kernel.as_deref()
+        || payload["firmware"].as_str() != firmware.as_deref()
+    {
+        return refuse(format!(
+            "boots kernel {} and firmware {}, not this VM's",
+            payload["kernel"], payload["firmware"]
+        ));
+    }
+    if ["igvm", "host_data", "fw_cfg_config"]
+        .iter()
+        .any(|key| !is_unset(&payload[*key]))
+    {
+        return refuse("names boot files this VM does not have".into());
+    }
+
+    if !matches!(snapshot["rng"]["src"].as_str(), None | Some("/dev/urandom")) {
+        return refuse(format!("reads entropy from {}", snapshot["rng"]["src"]));
+    }
+    if !matches!(
+        snapshot["debug_console"]["mode"].as_str(),
+        None | Some("Off")
+    ) {
+        return refuse("has a debug console".into());
+    }
+    for device in ["serial", "console"] {
+        let socket = snapshot[device]["socket"]
+            .as_str()
+            .map(std::path::Path::new);
+        let is_ours = match snapshot[device]["mode"].as_str() {
+            None | Some("Off" | "Null" | "File") => true,
+            Some("Socket") => socket.is_some_and(|socket| socket.ends_with(super::CONSOLE_SOCK)),
+            Some(_) => false,
+        };
+        if !is_ours {
+            return refuse(format!("puts its {device} on {}", snapshot[device]));
+        }
+    }
+
+    match (spec.devices.is_vsock_enabled, &snapshot["vsock"]) {
+        (false, vsock) if is_unset(vsock) => {}
+        (true, vsock) if vsock["socket"] == VSOCK_UDS && vsock["cid"] == GUEST_CID => {}
+        (_, vsock) => return refuse(format!("has vsock {vsock}, not this VM's")),
+    }
+    if !is_unset(&snapshot["display"]) && snapshot["display"]["socket"] != crate::DISPLAY_UDS {
+        return refuse(format!(
+            "serves its display on {}",
+            snapshot["display"]["socket"]
+        ));
+    }
+
+    let nics = items(&snapshot["net"]);
+    match (&spec.devices.net, nics) {
+        (None, []) => {}
+        (Some(_), [nic]) => {
+            if nic["id"] != NET_ID {
+                return refuse(format!("names its NIC {}, not {NET_ID}", nic["id"]));
+            }
+            if ["tap", "vhost_user", "vhost_socket"]
+                .iter()
+                .any(|key| !is_unset(&nic[*key]))
+            {
+                return refuse("attaches its NIC by name or to a vhost-user backend".into());
+            }
+            let pairs = match spec.guest.os() {
+                GuestOs::Linux => ceiling,
+                GuestOs::Windows | GuestOs::MacOs => 1,
+            };
+            let queues = nic["num_queues"].as_u64().unwrap_or(0);
+            if queues < 2 || queues % 2 != 0 || queues > 2 * u64::from(pairs) {
+                return refuse(format!(
+                    "gives its NIC {queues} queues, not 2 to {}",
+                    2 * pairs
+                ));
+            }
+        }
+        (net, nics) => {
+            return refuse(format!(
+                "has {} NICs and this VM {}",
+                nics.len(),
+                u8::from(net.is_some())
+            ));
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for disk in items(&snapshot["disks"]) {
+        let id = disk["id"].as_str().unwrap_or_default();
+        let Some(drive) = spec.devices.drives.iter().find(|drive| drive.id == id) else {
+            return refuse(format!("has a disk {id:?} this VM does not"));
+        };
+        if !seen.insert(id) {
+            return refuse(format!("has disk {id:?} twice"));
+        }
+        let is_read_only = disk["readonly"].as_bool().unwrap_or(false);
+        if disk["path"] != drive.path.as_str() || is_read_only != drive.is_read_only {
+            return refuse(format!(
+                "opens disk {id:?} as {} (read-only {is_read_only}), not as this VM does",
+                disk["path"]
+            ));
+        }
+        if disk["image_type"] != "Raw"
+            || ["vhost_user", "vhost_socket", "backing_files"]
+                .iter()
+                .any(|key| !is_unset(&disk[*key]))
+        {
+            return refuse(format!("opens disk {id:?} as other than a raw image"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn retarget(snapshot: &mut Value, spec: &MachineSpec) -> Result<()> {
+    verify(snapshot, spec)?;
     let vcpus = snapshot["cpus"]["boot_vcpus"].as_u64().unwrap_or(0);
     let memory = snapshot["memory"]["size"].as_u64().unwrap_or(0) / MIB;
     let region = snapshot["memory"]["hotplug_size"].as_u64().unwrap_or(0) / MIB;
@@ -459,8 +633,7 @@ pub(crate) fn retarget(snapshot: &mut Value, spec: &MachineSpec) -> Result<()> {
         )));
     }
     if let (Some(net), Some(nics)) = (&spec.devices.net, snapshot["net"].as_array_mut()) {
-        for nic in nics.iter_mut().filter(|nic| nic["id"] == NET_ID) {
-            nic["tap"] = json!(net.tap);
+        for nic in nics.iter_mut() {
             limit(nic, &net.bandwidth);
         }
     }
@@ -529,6 +702,16 @@ mod tests {
         spec
     }
 
+    /// The config a VM booted from `spec` records: its NIC was handed its
+    /// tap as descriptors, so it names none.
+    fn taken(spec: &MachineSpec, config: &CloudHypervisorConfig, arch: &str) -> Result<Value> {
+        let mut vm = vm_config(spec, config, arch)?;
+        for nic in vm["net"].as_array_mut().into_iter().flatten() {
+            nic.as_object_mut().unwrap().remove("tap");
+        }
+        Ok(vm)
+    }
+
     #[test]
     fn the_machine_is_the_spec_with_relative_paths() {
         let vm = vm_config(&spec(), &config(), "aarch64").unwrap();
@@ -584,7 +767,7 @@ mod tests {
                 "hotplug_size": 15 * 1024 * MIB,
             })
         );
-        let mut snapshot = vm.clone();
+        let mut snapshot = taken(&grown, &config(), "aarch64").unwrap();
         retarget(&mut snapshot, &grown).unwrap();
         assert!(retarget(&mut snapshot, &spec()).is_err());
     }
@@ -804,7 +987,7 @@ mod tests {
         );
         let mut nested = spec();
         nested.is_nested_virt_enabled = true;
-        let mut snapshot = vm_config(&nested, &config(), "x86_64").unwrap();
+        let mut snapshot = taken(&nested, &config(), "x86_64").unwrap();
         assert_eq!(snapshot["cpus"]["nested"], true);
         assert!(vm_config(&nested, &config(), "aarch64").is_err());
         retarget(&mut snapshot, &nested).unwrap();
@@ -812,7 +995,7 @@ mod tests {
             retarget(&mut snapshot, &spec()),
             Err(Error::Snapshot(_))
         ));
-        let mut plain = vm_config(&spec(), &config(), "x86_64").unwrap();
+        let mut plain = taken(&spec(), &config(), "x86_64").unwrap();
         assert!(retarget(&mut plain, &nested).is_err());
     }
 
@@ -852,22 +1035,22 @@ mod tests {
             initramfs: Some("initramfs.cpio".into()),
             cmdline: "console=ttyS0".into(),
         };
-        let mut snapshot = vm_config(&booted, &config(), "aarch64").unwrap();
+        let mut snapshot = taken(&booted, &config(), "aarch64").unwrap();
         retarget(&mut snapshot, &booted).unwrap();
         assert_eq!(snapshot["payload"].get("initramfs"), None);
         assert_eq!(snapshot["payload"]["kernel"], "vmlinux");
     }
 
     /// A warm snapshot is restored by every sandbox of its template, each on
-    /// its own tap.
+    /// its own tap, which the restore hands over and the config never names.
     #[test]
-    fn a_restore_takes_its_own_tap_and_refuses_another_shape() {
-        let mut snapshot = vm_config(&spec(), &config(), "aarch64").unwrap();
-        snapshot["net"][0]["tap"] = json!("btwarm");
+    fn a_restore_names_no_tap_and_refuses_another_shape() {
+        let mut snapshot = taken(&spec(), &config(), "aarch64").unwrap();
         let mut mine = spec();
         mine.devices.net.as_mut().unwrap().tap = "bt12".into();
+        mine.devices.net.as_mut().unwrap().guest_mac = Some("06:00:0a:00:00:2a".into());
         retarget(&mut snapshot, &mine).unwrap();
-        assert_eq!(snapshot["net"][0]["tap"], "bt12");
+        assert_eq!(snapshot["net"][0].get("tap"), None);
         // The guest keeps the MAC it was snapshotted with.
         assert_eq!(snapshot["net"][0]["mac"], "06:00:0a:00:00:1e");
 
@@ -876,6 +1059,77 @@ mod tests {
             retarget(&mut snapshot, &mine),
             Err(Error::Snapshot(_))
         ));
+    }
+
+    /// A config the VMM wrote is refused wherever it names anything this
+    /// VM's spec does not: another tap, NIC or queue count, a path to open or
+    /// bind, an image format, or a device of another kind.
+    #[test]
+    fn a_forged_config_is_refused() {
+        let mut firmware = spec();
+        firmware.guest = Guest::WINDOWS;
+        firmware.cpu.vcpus = 2;
+        firmware.memory.mib = 4096;
+        type Forge = fn(&mut Value);
+        let forgeries: [(&MachineSpec, Forge); 21] = [
+            (&spec(), |vm| vm["net"][0]["tap"] = json!("bt3")),
+            (&spec(), |vm| vm["net"][0]["id"] = json!("net1")),
+            (&spec(), |vm| {
+                let mut extra = vm["net"][0].clone();
+                extra["id"] = json!("net1");
+                vm["net"].as_array_mut().unwrap().push(extra);
+            }),
+            (&spec(), |vm| vm["net"][0]["num_queues"] = json!(1 << 20)),
+            (&spec(), |vm| vm["net"][0]["num_queues"] = json!(3)),
+            (&spec(), |vm| {
+                vm["net"][0]["vhost_socket"] = json!("/run/x.sock")
+            }),
+            (&spec(), |vm| vm["payload"]["kernel"] = json!("/etc/shadow")),
+            (&spec(), |vm| {
+                vm["payload"]["firmware"] = json!("/etc/shadow")
+            }),
+            (&firmware, |vm| {
+                vm["payload"]["firmware"] = json!("/root/key")
+            }),
+            (&spec(), |vm| vm["payload"]["igvm"] = json!("/etc/shadow")),
+            (&spec(), |vm| vm["disks"][0]["path"] = json!("/etc/shadow")),
+            (&spec(), |vm| vm["disks"][0]["readonly"] = json!(false)),
+            (&spec(), |vm| vm["disks"][0]["image_type"] = json!("Qcow2")),
+            (&spec(), |vm| vm["disks"][1]["backing_files"] = json!(true)),
+            (&spec(), |vm| vm["disks"][1]["id"] = json!("rootfs")),
+            (&spec(), |vm| vm["pmem"] = json!([{ "file": "/dev/sda" }])),
+            (&spec(), |vm| {
+                vm["fs"] = json!([{ "socket": "/run/fs.sock" }])
+            }),
+            (&spec(), |vm| vm["rng"]["src"] = json!("/dev/sda")),
+            (&spec(), |vm| {
+                vm["vsock"]["socket"] = json!("/run/other.sock")
+            }),
+            (&spec(), |vm| vm["serial"] = json!({ "mode": "Tty" })),
+            (&spec(), |vm| vm["cpus"]["max_vcpus"] = json!(64)),
+        ];
+        for (i, (spec, forge)) in forgeries.into_iter().enumerate() {
+            let mut snapshot = taken(spec, &config(), "x86_64").unwrap();
+            retarget(&mut snapshot.clone(), spec).unwrap();
+            forge(&mut snapshot);
+            assert!(
+                matches!(retarget(&mut snapshot, spec), Err(Error::Snapshot(_))),
+                "forgery {i} was let through"
+            );
+        }
+    }
+
+    /// A NIC keeps the queue pairs it booted with, one per vCPU then, which
+    /// may be fewer than the guest has since been given.
+    #[test]
+    fn a_nic_may_have_fewer_queue_pairs_than_vcpus_now() {
+        let mut snapshot = taken(&spec(), &config(), "x86_64").unwrap();
+        let mut grown = spec();
+        grown.cpu.max_vcpus = 4;
+        grown.cpu.vcpus = 4;
+        snapshot["cpus"]["max_vcpus"] = json!(4);
+        snapshot["cpus"]["boot_vcpus"] = json!(4);
+        retarget(&mut snapshot, &grown).unwrap();
     }
 
     fn limited() -> burrow_common::bandwidth::Bandwidth {
@@ -915,7 +1169,7 @@ mod tests {
     /// while it runs.
     #[test]
     fn a_restore_takes_its_own_limits() {
-        let mut snapshot = vm_config(&spec(), &config(), "aarch64").unwrap();
+        let mut snapshot = taken(&spec(), &config(), "aarch64").unwrap();
         let mut mine = spec();
         mine.devices.net.as_mut().unwrap().bandwidth = limited();
         retarget(&mut snapshot, &mine).unwrap();
@@ -946,7 +1200,7 @@ mod tests {
     fn each_disk_is_limited_apart() {
         let mut limited_spec = spec();
         limited_spec.devices.disk_io = disk_limited();
-        let mut snapshot = vm_config(&limited_spec, &config(), "aarch64").unwrap();
+        let mut snapshot = taken(&limited_spec, &config(), "aarch64").unwrap();
         for disk in snapshot["disks"].as_array().unwrap() {
             assert_eq!(
                 disk["rate_limiter_config"],
@@ -969,7 +1223,7 @@ mod tests {
     /// VMM cannot open.
     #[test]
     fn a_restore_refuses_a_console_written_to_a_file() {
-        let mut snapshot = vm_config(&spec(), &config(), "x86_64").unwrap();
+        let mut snapshot = taken(&spec(), &config(), "x86_64").unwrap();
         snapshot["serial"]["file"] = json!("console.log");
         assert!(matches!(
             retarget(&mut snapshot, &spec()),
@@ -986,7 +1240,7 @@ mod tests {
         windows.cpu.vcpus = 2;
         windows.memory.mib = 4096;
         windows.memory.hotplug_mib = 4096;
-        let mut snapshot = vm_config(&windows, &config(), "x86_64").unwrap();
+        let mut snapshot = taken(&windows, &config(), "x86_64").unwrap();
         assert_eq!(snapshot["memory"]["hotplug_method"], "Acpi");
         assert_eq!(snapshot["memory"]["hotplug_size"], 4096 * MIB);
         snapshot["memory"]["size"] = json!(6144 * MIB);
@@ -1009,7 +1263,7 @@ mod tests {
         windows.cpu.vcpus = 2;
         windows.memory.mib = 4096;
         windows.devices.tpm = Some(tpm("/var/lib/burrow/tpm/sbx_a"));
-        let mut snapshot = vm_config(&windows, &config(), "x86_64").unwrap();
+        let mut snapshot = taken(&windows, &config(), "x86_64").unwrap();
         windows.devices.tpm = Some(tpm("/var/lib/burrow/tpm/sbx_b"));
         retarget(&mut snapshot, &windows).unwrap();
         assert_eq!(
@@ -1018,7 +1272,7 @@ mod tests {
         );
         windows.devices.tpm = None;
         assert!(retarget(&mut snapshot.clone(), &windows).is_err());
-        let mut plain = vm_config(&windows, &config(), "x86_64").unwrap();
+        let mut plain = taken(&windows, &config(), "x86_64").unwrap();
         windows.devices.tpm = Some(tpm("/var/lib/burrow/tpm/sbx_b"));
         assert!(retarget(&mut plain, &windows).is_err());
     }
@@ -1042,7 +1296,7 @@ mod tests {
             width: 1280,
             height: 800,
         });
-        let mut snapshot = vm_config(&windows, &config(), "x86_64").unwrap();
+        let mut snapshot = taken(&windows, &config(), "x86_64").unwrap();
         assert_eq!(
             snapshot["display"],
             json!({ "width": 1280, "height": 800, "socket": "display.sock" })
@@ -1054,7 +1308,7 @@ mod tests {
             retarget(&mut snapshot.clone(), &headless),
             Err(Error::Snapshot(_))
         ));
-        let mut plain = vm_config(&headless, &config(), "x86_64").unwrap();
+        let mut plain = taken(&headless, &config(), "x86_64").unwrap();
         assert!(retarget(&mut plain, &windows).is_err());
     }
 

@@ -10,8 +10,9 @@
 //! A snapshot is Cloud Hypervisor's own (`config.json`, `state.json` and
 //! `memory-ranges`), packed into the two files of its [`crate::Layout`]: the
 //! config and device state together as the state half, guest memory as the
-//! other. A restore unpacks them into a directory of their own, points the
-//! config at this sandbox's tap and restores into a fresh VMM over the API.
+//! other. A restore unpacks them into a directory of their own, refuses a
+//! config that differs from this sandbox's spec, and restores into a fresh
+//! VMM over the API, handing it this sandbox's tap.
 //! Where [`CloudHypervisorConfig::is_memory_on_demand`], the VMM fills guest
 //! memory from the memory file as the guest touches it and in the background,
 //! through a userfaultfd, and the guest runs before all of it is in;
@@ -266,7 +267,8 @@ impl ChVm {
         .await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
         let loaded = async {
-            vm.restore_with_taps(&source_url, &vm_config, config.is_memory_on_demand)
+            let tap = spec.devices.net.as_ref().map(|net| net.tap.as_str());
+            vm.restore_with_taps(&source_url, &vm_config, tap, config.is_memory_on_demand)
                 .await?;
             vm.wait_until_loaded().await?;
             phases.mark("load");
@@ -449,20 +451,24 @@ impl ChVm {
             .await
     }
 
-    /// Restores into a fresh VMM, handing it the taps the unpacked config's
-    /// NICs name.
+    /// Restores into a fresh VMM, handing its one NIC this sandbox's `tap`,
+    /// a descriptor per queue pair the checked config gives it.
     #[cfg(target_os = "linux")]
     async fn restore_with_taps(
         &self,
         source_url: &str,
         vm_config: &Value,
+        tap: Option<&str>,
         is_memory_on_demand: bool,
     ) -> Result<()> {
         use std::os::fd::AsRawFd as _;
-        let nics: Vec<(String, Vec<std::os::fd::OwnedFd>)> = taps(vm_config)
-            .into_iter()
-            .map(|(id, tap, pairs)| jail::open_tap(&tap, pairs).map(|fds| (id, fds)))
-            .collect::<std::io::Result<_>>()?;
+        let nics: Vec<(&str, Vec<std::os::fd::OwnedFd>)> = match tap {
+            Some(tap) => vec![(
+                config::NET_ID,
+                jail::open_tap(tap, queue_pairs(&vm_config["net"][0]))?,
+            )],
+            None => Vec::new(),
+        };
         let body = json!({
             "source_url": source_url,
             "memory_restore_mode": memory_restore_mode(is_memory_on_demand),
@@ -493,6 +499,7 @@ impl ChVm {
         &self,
         _source_url: &str,
         _vm_config: &Value,
+        _tap: Option<&str>,
         _is_memory_on_demand: bool,
     ) -> Result<()> {
         self.add_net(Value::Null).await
@@ -620,8 +627,8 @@ impl Driver for ChVm {
             // What the VMM wrote is read beneath the directory it wrote it to.
             let dumped = workdir.dir(&relative)?;
             let packed = Packed {
-                config: serde_json::from_slice(&dumped.read("config.json")?)?,
-                state: serde_json::from_slice(&dumped.read("state.json")?)?,
+                config: serde_json::from_slice(&read_capped(&dumped, "config.json")?)?,
+                state: serde_json::from_slice(&read_capped(&dumped, "state.json")?)?,
                 last_host_port: crate::vsock::highest_port(&self.workdir.join(VSOCK_UDS)),
             };
             let state = format!("{STATE_FILE}.next");
@@ -865,7 +872,7 @@ async fn unpack(
     jail: &ChJail,
 ) -> Result<(String, Value, u32, Option<crate::acl::Grant>)> {
     let workdir = crate::beneath::Dir::open(&spec.workdir)?;
-    let packed: Packed = serde_json::from_slice(&workdir.read(STATE_FILE)?)?;
+    let packed: Packed = serde_json::from_slice(&read_capped(&workdir, STATE_FILE)?)?;
     let last_host_port = last_host_port(&packed);
     let mut state = packed.state;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -1033,23 +1040,6 @@ fn vsock_connections(state: &Value) -> Vec<(u32, u32)> {
         .unwrap_or_default()
 }
 
-/// Each NIC's id, the tap it names and its queue pairs.
-#[cfg(target_os = "linux")]
-fn taps(vm_config: &Value) -> Vec<(String, String, usize)> {
-    vm_config["net"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|nic| {
-            Some((
-                nic["id"].as_str()?.to_string(),
-                nic["tap"].as_str()?.to_string(),
-                queue_pairs(nic),
-            ))
-        })
-        .collect()
-}
-
 /// The queue pairs a NIC's config asks for, each of which takes a descriptor
 /// of its tap.
 #[cfg(target_os = "linux")]
@@ -1106,6 +1096,26 @@ async fn wait_until_loaded(
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// The most a VM's config or device state may take, which the VMM writes
+/// and burrowd reads into memory.
+const MAX_STATE_BYTES: u64 = 64 << 20;
+
+/// `name` beneath `dir`, refused past [`MAX_STATE_BYTES`].
+fn read_capped(dir: &crate::beneath::Dir, name: &str) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    dir.file(name)?
+        .take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(Error::Snapshot(format!(
+            "{name} is larger than {} MiB",
+            MAX_STATE_BYTES >> 20
+        )));
+    }
+    Ok(bytes)
 }
 
 async fn remove_if_present(path: &Path) -> Result<()> {
