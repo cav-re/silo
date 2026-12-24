@@ -34,6 +34,13 @@ use tonic::{Status, Streaming};
 use burrow_proto::guest::v1 as guestpb;
 use burrow_proto::guest::v1::exec_output::Output;
 
+/// How long an exited command's open pipes may stay quiet before its exit is
+/// reported without waiting for them to close.
+const DRAIN_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long after the exit output from what the command left running is still
+/// waited for, however steadily it arrives.
+pub(crate) const DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Output held for the host before the oldest is dropped.
 const FEED_BYTES: usize = 16 * 1024 * 1024;
 /// What an exit costs in the feed's budget, so a run of them is bounded too.
@@ -381,6 +388,62 @@ impl Handle {
         entry.input = None;
         entry.emit(Frame::Exit { code, signal });
         entry.exited.send_replace(true);
+    }
+}
+
+/// The pipes of one command still being read.
+#[derive(Clone, Default)]
+pub(crate) struct Pipes(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Pipes {
+    /// Counts one more pipe as open until the guard is dropped, at its end.
+    pub(crate) fn open(&self) -> OpenPipe {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        OpenPipe(Arc::clone(&self.0))
+    }
+
+    fn is_any_open(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// One pipe of a command, counted as open while this lives.
+pub(crate) struct OpenPipe(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for OpenPipe {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits for an exited command's output to be in, so its exit is the last
+/// thing recorded. A process the command left running can hold a pipe open,
+/// so while one is open the wait also ends once output stops arriving, or
+/// [`DRAIN_MAX`] after the exit while it keeps arriving. Once every pipe has
+/// ended, all that was read is sent first, however slowly the stream takes
+/// it.
+pub(crate) async fn await_output(
+    pumps: Vec<tokio::task::JoinHandle<()>>,
+    pipes: &Pipes,
+    tx: &mpsc::Sender<Result<guestpb::ExecOutput, Status>>,
+    handle: &Handle,
+) {
+    let mut drained = futures::future::join_all(pumps);
+    let deadline = tokio::time::Instant::now() + DRAIN_MAX;
+    loop {
+        let before = handle.produced();
+        tokio::select! {
+            _ = &mut drained => return,
+            // A full channel is a stream not yet read, behind which a pump
+            // holds output it has yet to send.
+            () = tokio::time::sleep(DRAIN_IDLE) => {
+                let is_quiet = handle.produced() == before
+                    || tokio::time::Instant::now() >= deadline;
+                if pipes.is_any_open() && is_quiet && tx.capacity() > 0 {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -735,6 +798,75 @@ mod tests {
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// An exited command whose pipes have ended has all it printed sent
+    /// ahead of its exit, however much it was and however slowly the stream
+    /// takes it, here in bursts as a transport's flow control lets it:
+    /// several MiB of binary output, compared byte for byte.
+    #[tokio::test]
+    async fn an_exit_waits_for_all_its_ended_pipes_gave() {
+        let handle = register(
+            vec!["type".into()],
+            String::new(),
+            -1,
+            None,
+            Rotation::default(),
+        );
+        let mut bytes = vec![0u8; 3 << 20];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in &mut bytes {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *byte = seed as u8;
+        }
+        let pipes = Pipes::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        // What a reader has already taken from a pipe that has since ended.
+        let read = pipes.open();
+        let chunks: Vec<Vec<u8>> = bytes.chunks(32 << 10).map(<[u8]>::to_vec).collect();
+        drop(read);
+        let pump = tokio::spawn({
+            let (tx, handle) = (tx.clone(), handle.clone());
+            async move {
+                for chunk in chunks {
+                    handle.record(Frame::Stdout(chunk.clone()));
+                    let output = Some(Output::Stdout(chunk));
+                    if tx.send(Ok(guestpb::ExecOutput { output })).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let exit = tokio::spawn(async move {
+            await_output(vec![pump], &pipes, &tx, &handle).await;
+            handle.finish(0, 0);
+            let output = Some(Output::ExitCode(0));
+            let _ = tx.send(Ok(guestpb::ExecOutput { output })).await;
+        });
+        let (mut stdout, mut is_exited) = (Vec::new(), false);
+        while let Some(message) = rx.recv().await {
+            let mut burst = vec![message];
+            while let Ok(message) = rx.try_recv() {
+                burst.push(message);
+            }
+            for message in burst {
+                match message.unwrap().output.unwrap() {
+                    Output::Stdout(chunk) => {
+                        assert!(!is_exited, "output after the exit");
+                        stdout.extend(chunk);
+                    }
+                    Output::ExitCode(0) => is_exited = true,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        exit.await.unwrap();
+        assert!(is_exited);
+        assert_eq!(stdout.len(), bytes.len());
+        assert!(stdout == bytes, "the output differs from what was printed");
     }
 
     fn pending_for(id: &str) -> Vec<Pending> {

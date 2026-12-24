@@ -30,12 +30,6 @@ use crate::unix::{pty, reaper, signals};
 /// memory; back-pressure propagates to the child through the pipe.
 const CHANNEL_CAPACITY: usize = 64;
 const READ_CHUNK: usize = 32 * 1024;
-/// How long an exited command's pipes may stay quiet before its exit is
-/// reported without waiting for them to close.
-const DRAIN_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
-/// How long after the exit output from what the command left running is still
-/// waited for, however steadily it arrives.
-const DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 type OutputTx = mpsc::Sender<Result<guestpb::ExecOutput, Status>>;
 type OutputRx = mpsc::Receiver<Result<guestpb::ExecOutput, Status>>;
@@ -248,10 +242,12 @@ fn run_pipes(
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
     announce(&tx, handle.id());
     tokio::spawn(control_pipes(feed(inbound, &handle), stdin, pid));
+    let pipes = commands::Pipes::default();
     let mut pumps = Vec::new();
     if let Some(pipe) = stdout {
         pumps.push(tokio::spawn(pump(
             pipe,
+            pipes.open(),
             tx.clone(),
             handle.clone(),
             Frame::Stdout,
@@ -260,12 +256,13 @@ fn run_pipes(
     if let Some(pipe) = stderr {
         pumps.push(tokio::spawn(pump(
             pipe,
+            pipes.open(),
             tx.clone(),
             handle.clone(),
             Frame::Stderr,
         )));
     }
-    tokio::spawn(report_exit(exit, pumps, tx, handle));
+    tokio::spawn(report_exit(exit, pumps, pipes, tx, handle));
     Ok(rx)
 }
 
@@ -358,13 +355,15 @@ fn run_pty(
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
     announce(&tx, handle.id());
     tokio::spawn(control_pty(feed(inbound, &handle), pty.writer, pid));
+    let pipes = commands::Pipes::default();
     let pumps = vec![tokio::spawn(pump(
         pty.reader,
+        pipes.open(),
         tx.clone(),
         handle.clone(),
         Frame::Stdout,
     ))];
-    tokio::spawn(report_exit(exit, pumps, tx, handle));
+    tokio::spawn(report_exit(exit, pumps, pipes, tx, handle));
     Ok(rx)
 }
 
@@ -447,36 +446,19 @@ async fn control_pty(
     }
 }
 
-/// Reports the exit once the command's output is in, so it is the last thing
-/// recorded. A child the command left running can hold its pipes open, so
-/// the wait also ends once output stops arriving, or [`DRAIN_MAX`] after the
-/// exit while it keeps arriving. The stream ends with the exit, as the pumps
-/// let go of it then; see [`pump`].
+/// Reports the exit once the command's output is in, as
+/// [`commands::await_output`] waits for it. The stream ends with the exit, as
+/// the pumps let go of it then; see [`pump`].
 async fn report_exit(
     exit: tokio::sync::oneshot::Receiver<reaper::Exit>,
     pumps: Vec<tokio::task::JoinHandle<()>>,
+    pipes: commands::Pipes,
     tx: OutputTx,
     handle: Handle,
 ) {
     let messages = match exit.await {
         Ok(exit) => {
-            let mut drained = futures::future::join_all(pumps);
-            let deadline = tokio::time::Instant::now() + DRAIN_MAX;
-            loop {
-                let before = handle.produced();
-                tokio::select! {
-                    _ = &mut drained => break,
-                    // A full channel is a stream not yet read, behind which
-                    // a pump holds output it has yet to send.
-                    () = tokio::time::sleep(DRAIN_IDLE) => {
-                        let is_quiet = handle.produced() == before
-                            || tokio::time::Instant::now() >= deadline;
-                        if is_quiet && tx.capacity() > 0 {
-                            break;
-                        }
-                    }
-                }
-            }
+            commands::await_output(pumps, &pipes, &tx, &handle).await;
             handle.finish(exit.code, exit.signal);
             Frame::Exit {
                 code: exit.code,
@@ -510,8 +492,13 @@ async fn report_exit(
 /// The stream is let go of once the exit is recorded, so it ends with the
 /// exit even while a child the command left running, a daemon say, holds the
 /// pipe open. What that child writes afterwards is drained and dropped.
-async fn pump<R>(mut pipe: R, tx: OutputTx, handle: Handle, wrap: fn(Vec<u8>) -> Frame)
-where
+async fn pump<R>(
+    mut pipe: R,
+    _open: commands::OpenPipe,
+    tx: OutputTx,
+    handle: Handle,
+    wrap: fn(Vec<u8>) -> Frame,
+) where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut buf = vec![0u8; READ_CHUNK];
@@ -593,6 +580,11 @@ mod tests {
     /// standing in for the reaper, and returns what its stream carried and
     /// how long the stream took to end.
     async fn exec(script: &str) -> (Vec<Output>, Duration) {
+        exec_read_at(script, Duration::ZERO).await
+    }
+
+    /// [`exec`], read by a client that takes `pause` over each message.
+    async fn exec_read_at(script: &str, pause: Duration) -> (Vec<Output>, Duration) {
         let mut child = std::process::Command::new("sh")
             .args(["-c", script])
             .stdin(Stdio::null())
@@ -622,15 +614,29 @@ mod tests {
 
         let started = Instant::now();
         let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let pipes = commands::Pipes::default();
         let pumps = vec![
-            tokio::spawn(pump(stdout, tx.clone(), handle.clone(), Frame::Stdout)),
-            tokio::spawn(pump(stderr, tx.clone(), handle.clone(), Frame::Stderr)),
+            tokio::spawn(pump(
+                stdout,
+                pipes.open(),
+                tx.clone(),
+                handle.clone(),
+                Frame::Stdout,
+            )),
+            tokio::spawn(pump(
+                stderr,
+                pipes.open(),
+                tx.clone(),
+                handle.clone(),
+                Frame::Stderr,
+            )),
         ];
-        tokio::spawn(report_exit(exit, pumps, tx, handle));
+        tokio::spawn(report_exit(exit, pumps, pipes, tx, handle));
         let mut outputs = Vec::new();
-        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+        let ended = tokio::time::timeout(Duration::from_secs(60), async {
             while let Some(msg) = rx.recv().await {
                 outputs.push(msg.unwrap().output.unwrap());
+                tokio::time::sleep(pause).await;
             }
         })
         .await;
@@ -677,6 +683,40 @@ mod tests {
         );
     }
 
+    /// Binary output of several MiB arrives whole and in order, ahead of the
+    /// exit, even to a client that reads it slower than the command wrote it.
+    #[tokio::test]
+    async fn large_binary_output_reaches_a_slow_client_whole() {
+        let file = std::env::temp_dir().join(format!("burrow-exec-blob-{}", std::process::id()));
+        let mut bytes = vec![0u8; 6 << 20];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in &mut bytes {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *byte = seed as u8;
+        }
+        std::fs::write(&file, &bytes).unwrap();
+        let (outputs, _) = exec_read_at(
+            &format!("cat '{}'", file.display()),
+            Duration::from_millis(40),
+        )
+        .await;
+        let _ = std::fs::remove_file(&file);
+        let stdout: Vec<u8> = outputs
+            .iter()
+            .filter_map(|output| match output {
+                Output::Stdout(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(stdout.len(), bytes.len());
+        assert!(stdout == bytes, "the output differs from the file");
+        assert_eq!(outputs.last(), Some(&Output::ExitCode(0)));
+    }
+
     /// A child that never stops printing holds the exit back only so long.
     #[tokio::test]
     async fn a_chatty_child_holds_the_exit_only_so_long() {
@@ -692,6 +732,9 @@ mod tests {
             .collect();
         assert!(String::from_utf8(stdout).unwrap().contains("started\n"));
         assert_eq!(outputs.last(), Some(&Output::ExitCode(0)));
-        assert!(took < DRAIN_MAX + Duration::from_secs(3), "took {took:?}");
+        assert!(
+            took < commands::DRAIN_MAX + Duration::from_secs(3),
+            "took {took:?}"
+        );
     }
 }

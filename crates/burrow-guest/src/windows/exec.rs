@@ -27,12 +27,6 @@ use crate::windows::{cmdline, process, token, users, win};
 
 const CHANNEL_CAPACITY: usize = 64;
 const READ_CHUNK: usize = 32 * 1024;
-/// How long an exited command's pipes may stay quiet before its exit is
-/// reported without waiting for them to close, as on Linux.
-const DRAIN_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
-/// How long after the exit output from what the command left running is still
-/// waited for, however steadily it arrives.
-const DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The variables a process cannot do without on Windows, kept even for a
 /// command that asked for an empty environment: without `SystemRoot`,
@@ -204,9 +198,10 @@ pub async fn run(mut inbound: Streaming<guestpb::ExecInput>) -> Result<OutputRx,
         is_pty,
     ));
     let mut pumps = Vec::new();
+    let pipes = commands::Pipes::default();
     if let Some(out) = stdout {
         pumps.push(tokio::spawn(pump(
-            read_in_thread(out),
+            read_in_thread(out, pipes.open()),
             tx.clone(),
             handle.clone(),
             Frame::Stdout,
@@ -214,7 +209,7 @@ pub async fn run(mut inbound: Streaming<guestpb::ExecInput>) -> Result<OutputRx,
     }
     if let Some(err) = stderr {
         pumps.push(tokio::spawn(pump(
-            read_in_thread(err),
+            read_in_thread(err, pipes.open()),
             tx.clone(),
             handle.clone(),
             Frame::Stderr,
@@ -240,7 +235,7 @@ pub async fn run(mut inbound: Streaming<guestpb::ExecInput>) -> Result<OutputRx,
         match waited {
             Ok(code) => {
                 let (code, signal) = tree.exit_status(code);
-                report_exit(code, signal, pumps, tx, handle).await;
+                report_exit(code, signal, pumps, &pipes, tx, handle).await;
             }
             Err(_) => {
                 let _ = tx
@@ -349,13 +344,15 @@ fn prepare_and_spawn(start: &guestpb::ExecStart) -> Result<Prepared, Status> {
     })
 }
 
-/// Reads a pipe to its end on a thread of its own, as chunks. Bounded, so a
-/// chatty command is held up by its pipe rather than by the agent's memory.
-fn read_in_thread(mut file: File) -> mpsc::Receiver<Vec<u8>> {
+/// Reads a pipe to its end on a thread of its own, as chunks, holding `open`
+/// until it ends. Bounded, so a chatty command is held up by its pipe rather
+/// than by the agent's memory.
+fn read_in_thread(mut file: File, open: commands::OpenPipe) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
     let _ = std::thread::Builder::new()
         .name("exec-output".into())
         .spawn(move || {
+            let _open = open;
             let mut buf = vec![0u8; READ_CHUNK];
             // Broken pipe is how a pipe's end reads on Windows.
             while let Ok(n) = file.read(&mut buf) {
@@ -440,33 +437,18 @@ async fn control(
     }
 }
 
-/// Reports the exit once the command's output is in, so it is the last thing
-/// recorded; a process the command left running can hold its pipes open, so
-/// the wait also ends once output stops arriving, or [`DRAIN_MAX`] after the
-/// exit while it keeps arriving. The stream ends with the exit, as the pumps
-/// let go of it then; see [`pump`].
+/// Reports the exit once the command's output is in, as
+/// [`commands::await_output`] waits for it. The stream ends with the exit, as
+/// the pumps let go of it then; see [`pump`].
 async fn report_exit(
     code: i32,
     signal: i32,
     pumps: Vec<tokio::task::JoinHandle<()>>,
+    pipes: &commands::Pipes,
     tx: OutputTx,
     handle: Handle,
 ) {
-    let mut drained = futures::future::join_all(pumps);
-    let deadline = tokio::time::Instant::now() + DRAIN_MAX;
-    loop {
-        let before = handle.produced();
-        tokio::select! {
-            _ = &mut drained => break,
-            () = tokio::time::sleep(DRAIN_IDLE) => {
-                let is_quiet = handle.produced() == before
-                    || tokio::time::Instant::now() >= deadline;
-                if is_quiet && tx.capacity() > 0 {
-                    break;
-                }
-            }
-        }
-    }
+    commands::await_output(pumps, pipes, &tx, &handle).await;
     handle.finish(code, signal);
     for output in (Frame::Exit { code, signal }).outputs() {
         if tx.send(chunk(output)).await.is_err() {
