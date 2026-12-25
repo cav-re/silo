@@ -3167,7 +3167,7 @@ impl SandboxManager {
     }
 
     /// Refuses to restore `what`, saved by `hypervisor` reporting `written`,
-    /// unless this node's VMM is the build that restores it.
+    /// unless this node's VMM reads its snapshot format.
     fn require_restorable(
         &self,
         what: &str,
@@ -3182,7 +3182,7 @@ impl SandboxManager {
             ))),
             false => Err(Status::failed_precondition(format!(
                 "{what} was saved by {hypervisor} {written}, and this node runs {hypervisor} \
-                 {running}; saved memory restores only under the build that wrote it"
+                 {running}; saved memory restores only under a build of its snapshot format"
             ))),
         }
     }

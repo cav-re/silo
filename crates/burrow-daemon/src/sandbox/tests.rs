@@ -77,30 +77,35 @@ fn cpu_admission_allows_the_overcommitted_capacity() {
     );
 }
 
-/// Memory another VMM build saved is refused by name, and memory saved
-/// with no version, as Burrow 0.1 left it, is refused.
+/// Memory saved in another snapshot format is refused by name, memory saved
+/// with no version, as Burrow 0.1 left it, is refused, and memory another
+/// build of the same format saved restores.
 #[tokio::test]
-async fn memory_restores_only_under_the_build_that_wrote_it() {
+async fn memory_restores_only_under_a_build_of_its_format() {
     let mut manager = manager().await;
     let fc = Hypervisor::Firecracker;
-    manager.config_mut().firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
+    let running = "v1.16.2-burrow.20+4567cdef.snapshot.2";
+    manager.config_mut().firecracker_version = running.into();
+    assert!(manager.require_restorable("it", fc, running).is_ok());
     assert!(
         manager
-            .require_restorable("it", fc, "v1.16.2-burrow.1+4567cdef")
+            .require_restorable("it", fc, "v1.16.2-burrow.19+0123abcd.snapshot.2")
             .is_ok()
     );
     let err = manager.require_restorable("it", fc, "").unwrap_err();
     assert!(err.message().contains("Burrow 0.1"), "{}", err.message());
     let err = manager
-        .require_restorable("sandbox sbx_1's memory", fc, "v1.16.1-burrow.1+0123abcd")
+        .require_restorable(
+            "sandbox sbx_1's memory",
+            fc,
+            "v1.16.2-burrow.21+0123abcd.snapshot.1",
+        )
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
     assert!(
         err.message()
-            .contains("firecracker v1.16.1-burrow.1+0123abcd")
-            && err
-                .message()
-                .contains("firecracker v1.16.2-burrow.1+4567cdef"),
+            .contains("firecracker v1.16.2-burrow.21+0123abcd.snapshot.1")
+            && err.message().contains(&format!("firecracker {running}")),
         "{}",
         err.message()
     );

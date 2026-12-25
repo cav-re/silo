@@ -3,6 +3,8 @@
 //! carry these names, so one definition serves them all. Which of them a
 //! node can actually run is the node's to say.
 
+mod migrate_0_4;
+
 /// A hypervisor burrow can run a guest under.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Hypervisor {
@@ -49,13 +51,32 @@ impl Hypervisor {
 /// two macOS virtual machines per Mac.
 pub const VZ_MAX_SANDBOXES: u32 = 2;
 
+/// The snapshot format a VMM version names. Burrow builds each VMM from a
+/// tag of its cav-re fork, an upstream release with a series of commits on
+/// top, which reports `<release>-burrow.<commits>+<commit>.snapshot.<n>`:
+/// `n` is the format of the saved state the build writes and reads, which the
+/// fork raises with every change to it. Firecracker's devices on MMIO add
+/// `.mmio` (`burrow_vmm::firecracker::transport_version`), as state from one
+/// transport does not restore on the other. The format is everything after
+/// the commit.
+pub fn snapshot_format(version: &str) -> Option<&str> {
+    let (_, build) = version.rsplit_once('+')?;
+    let (_, format) = build.split_once('.')?;
+    format.starts_with("snapshot.").then_some(format)
+}
+
 /// Whether a VMM reporting version `running` restores a snapshot that one
-/// reporting `written` took. Burrow builds each VMM from a tag of its cav-re
-/// fork, an upstream release with a series of commits on top,
-/// `<release>-burrow.<commits>+<commit>`, and only the build that wrote a
-/// snapshot is known to read it back.
+/// reporting `written` took: the same version, or one of the same snapshot
+/// format.
 pub fn restores_under(written: &str, running: &str) -> bool {
-    written == running
+    if written == running {
+        return true;
+    }
+    let written = migrate_0_4::with_format(written);
+    matches!(
+        (snapshot_format(&written), snapshot_format(running)),
+        (Some(written), Some(running)) if written == running
+    )
 }
 
 /// Host page tables over guest memory, per GiB of guest: KVM's stage-2
@@ -593,12 +614,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_build_that_wrote_a_snapshot_restores_it() {
-        let built = "v54.1.0-burrow.6+0123abcd";
+    fn a_snapshot_restores_under_every_build_of_its_format() {
+        let built = "v54.2.0-burrow.36+0123abcd.snapshot.1";
+        assert_eq!(snapshot_format(built), Some("snapshot.1"));
         assert!(restores_under(built, built));
-        assert!(!restores_under(built, "v54.1.0-burrow.6+4567cdef"));
-        assert!(!restores_under(built, "v54.1.0-burrow.7+0123abcd"));
-        assert!(!restores_under("v54.1.0", built));
+        assert!(restores_under(
+            built,
+            "v54.2.0-burrow.37+4567cdef.snapshot.1"
+        ));
+        assert!(restores_under(
+            built,
+            "v55.0.0-burrow.40+89abcdef.snapshot.1"
+        ));
+        assert!(!restores_under(
+            built,
+            "v54.2.0-burrow.38+4567cdef.snapshot.2"
+        ));
+        assert!(!restores_under("v54.2.0", built));
+        assert!(!restores_under("v54.2.0-burrow.35+0123abcd", built));
+        assert!(restores_under("26.1", "26.1"));
+        assert!(!restores_under("26.1", "26.2"));
+    }
+
+    #[test]
+    fn a_firecracker_snapshot_restores_only_on_its_transport() {
+        let pci = "v1.16.2-burrow.20+0123abcd.snapshot.2";
+        let mmio = "v1.16.2-burrow.20+0123abcd.snapshot.2.mmio";
+        assert_eq!(snapshot_format(mmio), Some("snapshot.2.mmio"));
+        assert!(restores_under(
+            mmio,
+            "v1.16.2-burrow.21+4567cdef.snapshot.2.mmio"
+        ));
+        assert!(!restores_under(mmio, pci));
+        assert!(!restores_under(pci, mmio));
     }
 
     #[test]

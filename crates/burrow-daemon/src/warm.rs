@@ -121,8 +121,8 @@ fn agent() -> Option<&'static Agents> {
     AGENTS.get()
 }
 
-/// The version of the VMM that took a warm snapshot. One taken by another
-/// build than the node runs is stale: it may not restore, and is rebuilt.
+/// The version of the VMM that took a warm snapshot. One whose snapshot
+/// format the node's build does not read is stale, and is rebuilt.
 const VMM_VERSION_FILE: &str = "vmm_version";
 
 /// What each VMM on the node reports, set once at startup.
@@ -569,7 +569,7 @@ fn read_any_cpu(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
     if let Some(running) = VMM_VERSIONS
         .get()
         .and_then(|versions| versions.get(&hypervisor))
-        && read(VMM_VERSION_FILE)?.trim() != running
+        && !burrow_common::hypervisor::restores_under(read(VMM_VERSION_FILE)?.trim(), running)
     {
         return None;
     }

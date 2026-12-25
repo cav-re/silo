@@ -846,12 +846,13 @@ impl ServeArgs {
 }
 
 /// The last word of what `<vmm> --version` prints on its first line, e.g.
-/// `v1.16.2-burrow.1+8d6e0c16` from Burrow's Firecracker and
-/// `v54.1.0-burrow.6+8d04b7e1` from its Cloud Hypervisor: the upstream release,
-/// the number of commits in the cav-re fork's series and the tagged commit.
+/// `v1.16.2-burrow.20+8d6e0c16.snapshot.2` from Burrow's Firecracker and
+/// `v54.2.0-burrow.37+8d04b7e1.snapshot.1` from its Cloud Hypervisor: the
+/// upstream release, the number of commits in the cav-re fork's series, the
+/// tagged commit and the snapshot format the build writes and reads.
 ///
 /// Recorded on snapshots and reported to the orchestrator, because a snapshot
-/// only restores under the VMM that wrote it, and placement of one fetched
+/// only restores under a VMM of its format, and placement of one fetched
 /// from the object store has to know that before it sends the create.
 async fn vmm_version(bin: &std::path::Path) -> String {
     let output = tokio::process::Command::new(bin)
