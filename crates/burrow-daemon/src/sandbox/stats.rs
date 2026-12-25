@@ -474,7 +474,11 @@ mod tests {
     async fn a_reading_without_the_vm_keeps_the_drive_totals() {
         let manager = super::super::tests::manager().await;
         let sandbox = super::super::tests::running("sbx_asleep");
-        sandbox.usage.lock().unwrap().advance_drives(vec![rootfs(30)]);
+        sandbox
+            .usage
+            .lock()
+            .unwrap()
+            .advance_drives(vec![rootfs(30)]);
         sandbox.state.store(
             burrow_proto::common::v1::SandboxState::Suspended as i32,
             std::sync::atomic::Ordering::Relaxed,
