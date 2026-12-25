@@ -364,8 +364,8 @@ pub struct ServeArgs {
     /// keeps a guest's vCPUs busy until its agent accepts, so under
     /// `--cpu-overcommit` a burst of boots can take every host CPU. Creates,
     /// starts and warm snapshot builds are counted until the guest's agent
-    /// accepts a connection. Restores from a warm snapshot, the helper VM a
-    /// disk shrink boots and a macOS template's first boot are not. Unset is
+    /// accepts a connection. Restores from a warm snapshot and a macOS
+    /// template's first boot are not. Unset is
     /// one per host CPU, and 0 is unlimited.
     #[arg(long, env = "BURROWD_COLD_BOOTS")]
     pub cold_boots: Option<usize>,

@@ -3,8 +3,8 @@
 //! Btrfs. A disk booted on the node's kernel is never written to; the node's
 //! initramfs delivers the agent at each boot. A disk booted by its own
 //! firmware gets the agent installed into an ext4 root as a systemd service,
-//! edited with debugfs at the partition's offset, so nothing is mounted. A
-//! Windows disk gets the node's Windows agent as a service from a confined
+//! edited with debugfs, in its jail, at the partition's offset, so nothing is
+//! mounted. A Windows disk gets the node's Windows agent as a service from a confined
 //! installer ([`install_windows`]).
 
 use std::path::Path;
@@ -184,55 +184,43 @@ pub async fn install(image: &Path, agent: &Path, scratch: &Path) -> Result<(), S
             root.filesystem.as_str()
         )));
     }
+    use burrow_diskread::e2fs;
     let offset = root.partition.offset;
     tokio::fs::create_dir_all(scratch).await.map_err(io)?;
     let (unit, empty) = (scratch.join("unit"), scratch.join("empty"));
     for (path, text) in [(&unit, UNIT), (&empty, "")] {
         tokio::fs::write(path, text).await.map_err(io)?;
     }
-    let device = format!("{}?offset={offset}", argument(image)?);
-    let put = |dir: &str, name: &str, from: &Path, mode: &str| {
-        Ok::<_, Status>(format!(
+    let put = |dir: &str, name: &str, from: usize, mode: &str| {
+        format!(
             "{}cd {dir}\nrm {name}\nwrite {} {name}\nsif {name} mode {mode}\n\
              sif {name} uid 0\nsif {name} gid 0\n",
             mkdirs(dir),
-            argument(from)?
-        ))
+            e2fs::input(from)
+        )
     };
     let wants = "/etc/systemd/system/multi-user.target.wants";
     let commands = [
-        put("/usr/local/bin", "burrow-guest", agent, "0100755")?,
-        put(
-            "/etc/systemd/system",
-            "burrow-guest.service",
-            &unit,
-            "0100644",
-        )?,
+        put("/usr/local/bin", "burrow-guest", 0, "0100755"),
+        put("/etc/systemd/system", "burrow-guest.service", 1, "0100644"),
         format!(
             "{}cd {wants}\nrm burrow-guest.service\n\
              symlink burrow-guest.service /etc/systemd/system/burrow-guest.service\n",
             mkdirs(wants)
         ),
-        put("/etc/cloud", "cloud-init.disabled", &empty, "0100644")?,
+        put("/etc/cloud", "cloud-init.disabled", 2, "0100644"),
     ]
     .concat();
-    debugfs(&["-w", "-f", "-", &device], Some(commands))
+    let exe = Path::new("/proc/self/exe");
+    e2fs::debugfs(exe, image, offset, commands, &[agent, &unit, &empty])
         .await
-        .map_err(io)?;
+        .map_err(|err| Status::internal(format!("installing the agent: {err}")))?;
     for (at, expected) in [
-        (AGENT.to_string(), agent.to_path_buf()),
-        ("/etc/systemd/system/burrow-guest.service".into(), unit),
+        (AGENT, tokio::fs::read(agent).await.map_err(io)?),
+        ("/etc/systemd/system/burrow-guest.service", UNIT.as_bytes().to_vec()),
     ] {
-        let back = scratch.join("back");
-        let dumped = debugfs(
-            &["-R", &format!("dump {at} {}", argument(&back)?), &device],
-            None,
-        )
-        .await;
-        let is_same = dumped.is_ok()
-            && tokio::fs::read(&back).await.map_err(io)?
-                == tokio::fs::read(&expected).await.map_err(io)?;
-        if !is_same {
+        let back = e2fs::cat(exe, image, offset, at, expected.len()).await;
+        if back.as_ref().ok() != Some(&expected) {
             return Err(refuse(format!("{at} does not read back as written")));
         }
     }
@@ -358,32 +346,6 @@ async fn read_at(path: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8
     let mut buf = vec![0; len];
     file.read_exact(&mut buf).await?;
     Ok(buf)
-}
-
-/// debugfs splits its commands' arguments on whitespace.
-fn argument(path: &Path) -> Result<String, Status> {
-    path.to_str()
-        .filter(|path| !path.contains(char::is_whitespace))
-        .map(str::to_owned)
-        .ok_or_else(|| Status::internal(format!("debugfs cannot name {}", path.display())))
-}
-
-async fn debugfs(args: &[&str], commands: Option<String>) -> std::io::Result<()> {
-    let mut child = tokio::process::Command::new("debugfs")
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    if let Some(commands) = commands {
-        tokio::io::AsyncWriteExt::write_all(&mut stdin, commands.as_bytes()).await?;
-    }
-    drop(stdin);
-    match child.wait().await? {
-        status if status.success() => Ok(()),
-        status => Err(std::io::Error::other(format!("debugfs {status}"))),
-    }
 }
 
 #[cfg(test)]
@@ -674,37 +636,5 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{tool}");
         }
-    }
-
-    /// Against a real ext4 partition where the node's tools are installed.
-    #[tokio::test]
-    async fn the_agent_and_its_unit_go_into_an_ext4_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let Some(root) = mkfs(dir.path(), "mkfs.ext4", &["-q", "-F"], 8) else {
-            return;
-        };
-        let path = dir.path().join("disk.raw");
-        let mut image = gpt(&[
-            (ESP, 2048, 2048 + 8191),
-            (LINUX_DATA, 2048 + 8192, 2048 + 8192 + 16383),
-        ]);
-        image.resize((2048 + 8192) * 512, 0);
-        image.extend(std::fs::read(&root).unwrap());
-        image.resize(image.len() + 34 * 512, 0);
-        std::fs::write(&path, &image).unwrap();
-        let agent = dir.path().join("agent");
-        std::fs::write(&agent, b"#!/bin/sh\n").unwrap();
-        let found = root_partition(&path).await.unwrap();
-        assert_eq!(found.filesystem, Filesystem::Ext4);
-        assert_eq!(found.partition.offset, (2048 + 8192) * 512);
-        install(&path, &agent, &dir.path().join("scratch"))
-            .await
-            .unwrap();
-        let listing = std::process::Command::new("debugfs")
-            .args(["-R", "ls -l /usr/local/bin"])
-            .arg(format!("{}?offset={}", path.display(), (2048 + 8192) * 512))
-            .output()
-            .unwrap();
-        assert!(String::from_utf8_lossy(&listing.stdout).contains("burrow-guest"));
     }
 }

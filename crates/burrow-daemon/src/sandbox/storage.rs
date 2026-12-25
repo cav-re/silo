@@ -171,10 +171,10 @@ impl Storage {
         crate::staged::Cache::new(&self.config.data_dir).prune();
         crate::template::sweep_pending(&self.config.data_dir).await;
         crate::winbuild::sweep(&self.config.data_dir).await;
+        super::migrate_0_4::remove_resize_helper(&self.config.data_dir, workdirs).await;
         let mut copies = 0;
         for workdir in workdirs {
             copies += crate::rootdisk::sweep_shrink_copies(workdir).await;
-            let _ = tokio::fs::remove_file(workdir.join(crate::resizer::HELPER_IMAGE)).await;
         }
         if copies > 0 {
             tracing::info!(

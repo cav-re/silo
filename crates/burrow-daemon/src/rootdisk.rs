@@ -9,8 +9,9 @@
 //! was cloned from.
 //!
 //! The host kernel never mounts a disk. A disk no guest has booted yet, a
-//! clone of its template's image, is edited with e2fsprogs: `resize2fs` fills
-//! it to its size and `debugfs` puts the node's agent in it. Once a guest has
+//! clone of its template's image, is edited with e2fsprogs, each run in a
+//! jail that holds nothing but the tool and the disk: `resize2fs` fills it to
+//! its size and `debugfs` puts the node's agent in it. Once a guest has
 //! run on a disk, it grows as a file and the guest grows its filesystem from
 //! inside.
 
@@ -436,43 +437,14 @@ async fn extend(path: &Path, mib: u32, is_synced: bool) -> Result<bool, Status> 
 /// Grows the filesystem on a disk no guest has booted yet to fill it, here
 /// rather than in the guest: offline it is a few writes, where the guest's
 /// online resize ends in a journal flush that held a cold boot's handshake
-/// for a fifth of a second. A filesystem resize2fs will not touch unchecked,
-/// or a node without it, leaves the guest to grow it on its first boot as
-/// before.
+/// for a fifth of a second. The image came from a template build a guest
+/// ran, so resize2fs runs in its jail ([`burrow_diskread::e2fs`]). A
+/// filesystem resize2fs will not touch unchecked, or a node without it,
+/// leaves the guest to grow it on its first boot.
 pub async fn fill(path: &Path) {
-    // Named for resize2fs through this process's descriptor, so it resizes
-    // the disk opened and nothing a link in its place points at.
-    let disk = match burrow_vmm::beneath::open(path) {
-        Ok(disk) => disk,
-        Err(err) => {
-            tracing::debug!(disk = %path.display(), %err, "could not open the disk to grow");
-            return;
-        }
-    };
-    #[cfg(target_os = "linux")]
-    let named = PathBuf::from(format!(
-        "/proc/{}/fd/{}",
-        std::process::id(),
-        std::os::fd::AsRawFd::as_raw_fd(&disk)
-    ));
-    #[cfg(not(target_os = "linux"))]
-    let named = path.to_path_buf();
-    let resized = tokio::process::Command::new("resize2fs")
-        .arg(&named)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await;
-    match resized {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => tracing::debug!(
-            disk = %path.display(),
-            err = %String::from_utf8_lossy(&output.stderr).trim(),
-            "resize2fs left the disk for the guest to grow"
-        ),
-        Err(err) => tracing::debug!(%err, "no resize2fs; the guest grows its disk"),
+    if let Err(err) = burrow_diskread::e2fs::fill(Path::new("/proc/self/exe"), path).await {
+        tracing::debug!(disk = %path.display(), %err, "resize2fs left the disk for the guest to grow");
     }
-    drop(disk);
 }
 
 /// Grows a disk no guest has booted yet to `mib` and, for an ext4 one,
@@ -1038,57 +1010,29 @@ impl Spares {
 }
 
 /// Replaces `/usr/bin/burrow-guest` in an image no guest has booted with
-/// `agent`, by debugfs, which edits the filesystem without mounting it, and
-/// reads it back to be sure.
+/// `agent`, by debugfs in its jail, which edits the filesystem without
+/// mounting it, and reads it back to be sure.
 async fn install_agent(image: &Path, agent: &Path) -> std::io::Result<()> {
+    use burrow_diskread::e2fs;
     const AT: &str = "/usr/bin/burrow-guest";
-    let debugfs = |args: &[&str], commands: Option<String>| {
-        let mut command = tokio::process::Command::new("debugfs");
-        command
-            .args(args)
-            .arg(image)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        async move {
-            let mut child = command.spawn()?;
-            let mut stdin = child.stdin.take().expect("piped");
-            if let Some(commands) = commands {
-                tokio::io::AsyncWriteExt::write_all(&mut stdin, commands.as_bytes()).await?;
-            }
-            drop(stdin);
-            match child.wait().await? {
-                status if status.success() => Ok(()),
-                status => Err(std::io::Error::other(format!("debugfs {status}"))),
-            }
-        }
-    };
-    // debugfs splits its commands' arguments on whitespace.
-    let argument = |path: &Path| {
-        path.to_str()
-            .filter(|path| !path.contains(char::is_whitespace))
-            .map(str::to_owned)
-            .ok_or_else(|| std::io::Error::other(format!("debugfs cannot name {}", path.display())))
-    };
-    debugfs(
-        &["-w", "-f", "-"],
-        Some(format!(
+    let exe = Path::new("/proc/self/exe");
+    let expected = tokio::fs::read(agent).await?;
+    e2fs::debugfs(
+        exe,
+        image,
+        0,
+        format!(
             "cd /usr/bin\nrm burrow-guest\nwrite {} burrow-guest\n\
              sif burrow-guest mode 0100755\nsif burrow-guest uid 0\nsif burrow-guest gid 0\n",
-            argument(agent)?
-        )),
+            e2fs::input(0)
+        ),
+        &[agent],
     )
-    .await?;
-    let back = image.with_extension("agent");
-    let dumped = debugfs(&["-R", &format!("dump {AT} {}", argument(&back)?)], None).await;
-    let same = match dumped {
-        Ok(()) => tokio::fs::read(&back).await? == tokio::fs::read(agent).await?,
-        Err(_) => false,
-    };
-    let _ = tokio::fs::remove_file(&back).await;
-    match same {
-        true => Ok(()),
-        false => Err(std::io::Error::other(format!(
+    .await
+    .map_err(std::io::Error::other)?;
+    match e2fs::cat(exe, image, 0, AT, expected.len()).await {
+        Ok(back) if back == expected => Ok(()),
+        _ => Err(std::io::Error::other(format!(
             "{AT} does not read back as the node's agent"
         ))),
     }

@@ -2389,7 +2389,6 @@ pub struct SandboxManager {
     /// Held across a CPU admission, so two cannot both fit the last slot.
     cpu_admission: Arc<Mutex<()>>,
     standbys: Arc<crate::standby::Standbys>,
-    resizer: Arc<crate::resizer::Resizer>,
     /// Ids claimed by a create that has not finished provisioning. Held so a
     /// duplicate create is refused during the seconds a VM takes to build,
     /// rather than only before and after.
@@ -2782,7 +2781,6 @@ impl SandboxManager {
                 &config.data_dir,
             )),
             standbys: Default::default(),
-            resizer: Default::default(),
             cold_boots: Arc::new(crate::coldboot::ColdBoots::new(
                 config.cold_boots,
                 config.cold_boot_wait,

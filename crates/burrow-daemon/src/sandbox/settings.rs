@@ -991,10 +991,10 @@ impl SandboxManager {
     /// Growing: under a hypervisor that can announce it, a running guest is
     /// told at once and grows its filesystem online; a stopped sandbox's disk
     /// grows on the host, and its guest fills it on its next boot. Shrinking:
-    /// only a stopped sandbox, through a helper VM ([`crate::resizer`]), whose
-    /// tools are ext4's, so never a Windows guest's NTFS. A suspended guest
-    /// holds its disk's size in memory, so its disk is not touched either
-    /// way. A macOS guest's disk is resized in two halves; see
+    /// only a stopped sandbox, by e2fsprogs in a jail on the host
+    /// ([`burrow_diskread::e2fs`]), so never a Windows guest's NTFS. A
+    /// suspended guest holds its disk's size in memory, so its disk is not
+    /// touched either way. A macOS guest's disk is resized in two halves; see
     /// [`Self::resize_mac_disk`].
     pub(super) async fn resize_disk(
         &self,
@@ -1209,31 +1209,20 @@ impl SandboxManager {
                      (`burrow stop {id}`), resize it, and start it"
                 )));
             }
-            let Some(upgrade) = self.config.upgrade_for(burrow_vmm::GuestOs::Linux) else {
-                return Err(Status::failed_precondition(
-                    "this node has no guest agent to boot a resize helper with",
-                ));
-            };
-            let spec = sandbox.spec.lock().unwrap().clone();
-            let overhead_mib = self.config.vmm_overhead_mib(spec.hypervisor());
             let shrunk = crate::rootdisk::shrink_by_copy(
                 &path,
                 bytes,
                 self.config.disk.reserve_mib,
                 |copy| async move {
-                    let name = copy.file_name().unwrap_or_default().to_string_lossy();
-                    let shrunk = self
-                        .resizer
-                        .shrink(
-                            &self.config.data_dir,
-                            &upgrade.path,
-                            spec,
-                            &name,
-                            bytes,
-                            overhead_mib,
-                            sandbox.agent_timeout,
-                        )
-                        .await?;
+                    use burrow_diskread::e2fs;
+                    let shrunk = e2fs::shrink(std::path::Path::new("/proc/self/exe"), &copy, bytes)
+                        .await
+                        .map_err(|err| match err {
+                            e2fs::ShrinkError::Unrepaired(why) => Status::failed_precondition(why),
+                            e2fs::ShrinkError::Failed(why) => {
+                                Status::internal(format!("shrinking the disk: {why}"))
+                            }
+                        })?;
                     if shrunk.size_bytes > bytes {
                         return Err(Status::failed_precondition(format!(
                             "sandbox {id}'s filesystem needs at least {} MiB; {mib} MiB was \

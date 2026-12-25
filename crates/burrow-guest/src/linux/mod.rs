@@ -123,19 +123,10 @@ pub async fn scroll(_events: tonic::Streaming<guestpb::ScrollEvent>) -> Result<(
 pub async fn root_disk(req: guestpb::RootDiskRequest) -> Result<guestpb::RootDiskResponse, Status> {
     use guestpb::root_disk_request::Op;
     let op = Op::try_from(req.op).unwrap_or(Op::Unspecified);
-    let is_helper = rootdisk::is_helper();
-    if op == Op::Shrink || is_helper {
-        if op != Op::Shrink || !is_helper {
-            return Err(Status::failed_precondition(
-                "a filesystem shrinks only offline, in a resize helper, and a resize helper only \
-                 shrinks",
-            ));
-        }
-        let (size_bytes, minimum_bytes) = rootdisk::shrink(req.size_bytes).await?;
-        return Ok(guestpb::RootDiskResponse {
-            size_bytes,
-            minimum_bytes,
-        });
+    if op == Op::Shrink {
+        return Err(Status::failed_precondition(
+            "a Linux guest's filesystem shrinks offline, on the host",
+        ));
     }
     let expected = req.size_bytes;
     let paths = req.paths;
@@ -561,18 +552,6 @@ pub async fn main() {
         )
         .init();
 
-    if is_init && rootdisk::is_helper() {
-        // A resize helper boots read-only from the node's own small image and
-        // serves the one call that shrinks the disk it was given.
-        if let Err(err) = init::mount_essentials() {
-            tracing::error!(%err, "failed to mount essential filesystems");
-        }
-        reaper::spawn();
-        if let Err(err) = serve().await {
-            tracing::error!(%err, "agent server exited");
-        }
-        std::future::pending::<()>().await;
-    }
     if is_init && !is_reexec {
         if let Err(err) = init::mount_essentials() {
             tracing::error!(%err, "failed to mount essential filesystems");

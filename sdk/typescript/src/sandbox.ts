@@ -1877,7 +1877,7 @@ export class Sandbox {
    * create. A guest unplugs only memory it can empty, so a shrink can come
    * back `partial`, its `value` being where it stopped. A stopped one
    * ({@link stop}) takes everything: vCPUs and memory on its next start, and
-   * its disk at once, shrunk by a helper VM that checks the filesystem first.
+   * its disk at once, shrunk on the host, which checks the filesystem first.
    * A suspended sandbox takes none of it unless `start` is set. A sandbox
    * that is not running is resized only if the new shape fits its node, and
    * otherwise throws `resource_exhausted` with nothing changed. The host
@@ -1917,7 +1917,7 @@ export class Sandbox {
         blkioWeight: options.blkioWeight,
         boot: options.start,
       },
-      // A shrink boots a helper VM that checks the filesystem first.
+      // A shrink checks the filesystem first.
       { ...options, timeoutMs: options.timeoutMs ?? 600_000 },
     );
     if (raw.sandbox) this.info = toSandboxInfo(raw.sandbox);

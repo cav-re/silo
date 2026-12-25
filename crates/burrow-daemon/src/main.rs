@@ -50,7 +50,6 @@ mod opreport;
 mod packs;
 mod publicip;
 mod record;
-mod resizer;
 mod rfb;
 mod rootdisk;
 mod sandbox;

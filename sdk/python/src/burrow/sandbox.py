@@ -1431,7 +1431,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         memory like a create. A guest unplugs only memory it can empty, so a
         shrink can come back "partial", its `value` being where it stopped. A
         stopped one (`stop`) takes everything: vCPUs and memory on its next
-        start, and its disk at once, shrunk by a helper VM that checks the
+        start, and its disk at once, shrunk on the host, which checks the
         filesystem first. A suspended sandbox takes none of it unless `start`
         is set. A sandbox that is not running is resized only if the new
         shape fits its node, and otherwise raises `resource_exhausted` with
@@ -1476,7 +1476,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
                 blkio_weight=blkio_weight,
                 boot=start,
             ),
-            # A shrink boots a helper VM that checks the filesystem first.
+            # A shrink checks the filesystem first.
             600.0,
         )
         if raw.HasField("sandbox"):

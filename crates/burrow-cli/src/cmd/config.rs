@@ -301,7 +301,7 @@ pub enum ConfigCommand {
     /// booted with and its max memory (`create --max-mem-mib`); a shrink stops
     /// short when the guest cannot empty enough memory, and says how far it
     /// got. A stopped one (`burrow stop`) takes everything: vCPUs and memory
-    /// on its next `start`, and its disk at once, shrunk by a helper VM that
+    /// on its next `start`, and its disk at once, shrunk on the host, which
     /// checks the filesystem first and refuses a size below what it needs. A
     /// suspended sandbox takes none of it without `--start`. A macOS
     /// sandbox's disk grows while it is stopped and shrinks while it runs,

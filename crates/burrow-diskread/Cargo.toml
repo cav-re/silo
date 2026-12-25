@@ -24,3 +24,7 @@ flate2 = { workspace = true }
 [[test]]
 name = "confined"
 harness = false
+
+[[test]]
+name = "jailed"
+harness = false

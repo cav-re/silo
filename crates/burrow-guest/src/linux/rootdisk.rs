@@ -316,22 +316,6 @@ pub fn grow(expected: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The disk a resize helper is given, after its own root.
-const HELPER_DISK: &str = "/dev/vdb";
-/// Where the node puts the e2fsprogs tools in a resize helper's root.
-const E2FSCK: &str = "/usr/sbin/e2fsck";
-const RESIZE2FS: &str = "/usr/sbin/resize2fs";
-
-/// Whether the host booted this agent as a resize helper rather than a
-/// sandbox's guest.
-pub fn is_helper() -> bool {
-    std::fs::read_to_string("/proc/cmdline").is_ok_and(|cmdline| {
-        cmdline
-            .split_whitespace()
-            .any(|arg| arg == "burrow.mode=resize-disk")
-    })
-}
-
 /// The block size and the filesystem's size in bytes, from an ext4
 /// superblock.
 fn superblock_size(superblock: &[u8; 1024]) -> std::io::Result<(u64, u64)> {
@@ -347,69 +331,6 @@ fn superblock_size(superblock: &[u8; 1024]) -> std::io::Result<(u64, u64)> {
         blocks |= u64::from(u32_at(0x150)) << 32;
     }
     Ok((block, blocks * block))
-}
-
-fn helper_size() -> std::io::Result<(u64, u64)> {
-    use std::os::unix::fs::FileExt as _;
-    let mut superblock = [0u8; 1024];
-    std::fs::File::open(HELPER_DISK)?.read_exact_at(&mut superblock, 1024)?;
-    superblock_size(&superblock)
-}
-
-/// e2fsck's exit codes 0 and 1 are a clean filesystem and one it fixed.
-async fn check(args: &[&str]) -> Result<(), tonic::Status> {
-    let (code, output) = crate::linux::users::run(std::path::Path::new(E2FSCK), args).await?;
-    match code {
-        0 | 1 => Ok(()),
-        code => Err(tonic::Status::failed_precondition(format!(
-            "e2fsck exited {code}; the filesystem needs repair before it can shrink: {}",
-            output.trim()
-        ))),
-    }
-}
-
-/// Shrinks the unmounted filesystem on the helper's disk to `target` bytes:
-/// a forced check, the filesystem's own estimate of its minimum, the shrink,
-/// and a read-only check after. Returns its size and the minimum; a target
-/// below the minimum changes nothing.
-pub async fn shrink(target: u64) -> Result<(u64, u64), tonic::Status> {
-    let internal = |err: std::io::Error| tonic::Status::internal(format!("{HELPER_DISK}: {err}"));
-    check(&["-f", "-p", HELPER_DISK]).await?;
-    let (code, output) =
-        crate::linux::users::run(std::path::Path::new(RESIZE2FS), &["-P", HELPER_DISK]).await?;
-    let estimate = output
-        .lines()
-        .find_map(|line| line.strip_prefix("Estimated minimum size of the filesystem: "))
-        .and_then(|blocks| blocks.trim().parse::<u64>().ok());
-    let Some(estimate) = estimate.filter(|_| code == 0) else {
-        return Err(tonic::Status::internal(format!(
-            "resize2fs -P exited {code}: {}",
-            output.trim()
-        )));
-    };
-    let (block, size) = helper_size().map_err(internal)?;
-    let minimum = crate::unix::rootdisk::minimum(estimate * block);
-    if target < minimum || target >= size {
-        return Ok((size, minimum));
-    }
-    let blocks = (target / block).to_string();
-    let (code, output) =
-        crate::linux::users::run(std::path::Path::new(RESIZE2FS), &[HELPER_DISK, &blocks]).await?;
-    if code != 0 {
-        return Err(tonic::Status::internal(format!(
-            "resize2fs exited {code}: {}",
-            output.trim()
-        )));
-    }
-    check(&["-f", "-n", HELPER_DISK]).await?;
-    sync();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(HELPER_DISK)
-        .and_then(|disk| disk.sync_all())
-        .map_err(internal)?;
-    let (_, size) = helper_size().map_err(internal)?;
-    Ok((size, minimum))
 }
 
 #[cfg(test)]

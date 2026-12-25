@@ -148,7 +148,7 @@ async fn write<T: serde::de::DeserializeOwned>(
 }
 
 /// Has `command`'s child find `file` at the image's descriptor.
-fn hand_over(command: &mut tokio::process::Command, file: &std::fs::File) {
+pub(crate) fn hand_over(command: &mut tokio::process::Command, file: &std::fs::File) {
     let fd = file.as_raw_fd();
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {

@@ -1087,28 +1087,17 @@ mod ondisk {
             && u32::from_be_bytes(header[4..8].try_into().unwrap()) & UNMOUNTED == 0
     }
 
-    /// `e2fsck -E journal_only`: replays the journal and checks nothing
-    /// else. Exit 1 is "corrected", which a replay is.
+    /// `e2fsck -E journal_only` in its jail ([`burrow_diskread::e2fs`]):
+    /// replays the journal and checks nothing else.
     #[cfg(not(target_os = "macos"))]
     pub async fn run(image: &Path) -> Result<(), String> {
-        let output = tokio::process::Command::new("e2fsck")
-            .args(["-p", "-E", "journal_only"])
-            .arg(image)
-            .output()
-            .await
-            .map_err(|err| format!("e2fsck: {err}"))?;
-        match output.status.code() {
-            Some(0 | 1) => Ok(()),
-            _ => Err(format!(
-                "e2fsck {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )),
-        }
+        burrow_diskread::e2fs::replay_journal(Path::new("/proc/self/exe"), image).await
     }
 
     /// `fsck_hfs -p`, which on a journaled volume replays the journal and
-    /// checks nothing else, on the image attached without mounting it.
+    /// checks nothing else, on the image attached without mounting it, in a
+    /// sandbox that lets it read its own code and the volume's device and
+    /// nothing else.
     #[cfg(target_os = "macos")]
     pub async fn run(image: &Path) -> Result<(), String> {
         let output = tokio::process::Command::new("/usr/bin/hdiutil")
@@ -1137,8 +1126,11 @@ mod ondisk {
         let checked = match attached_hfs(&listing) {
             Some(partition) => {
                 let raw = partition.replacen("/dev/disk", "/dev/rdisk", 1);
-                let output = tokio::process::Command::new("/sbin/fsck_hfs")
-                    .args(["-p", &raw])
+                let output = tokio::process::Command::new("/usr/bin/sandbox-exec")
+                    .arg("-p")
+                    .arg(fsck_profile(&partition)?)
+                    .args([FSCK_HFS, "-p", &raw])
+                    .env_clear()
                     .output()
                     .await
                     .map_err(|err| format!("fsck_hfs: {err}"))?;
@@ -1158,6 +1150,35 @@ mod ondisk {
             .output()
             .await;
         checked
+    }
+
+    #[cfg(target_os = "macos")]
+    const FSCK_HFS: &str = "/System/Library/Filesystems/hfs.fs/Contents/Resources/fsck_hfs";
+
+    /// The sandbox profile `fsck_hfs` runs under on `partition`, a
+    /// `/dev/diskNsM` that `hdiutil` attached: no network, no other file,
+    /// no IPC.
+    #[cfg(target_os = "macos")]
+    pub(super) fn fsck_profile(partition: &str) -> Result<String, String> {
+        let is_device = partition.strip_prefix("/dev/disk").is_some_and(|rest| {
+            rest.split_once('s').is_some_and(|(disk, slice)| {
+                [disk, slice]
+                    .iter()
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+        });
+        if !is_device {
+            return Err(format!("hdiutil attached {partition:?}, which is not a disk slice"));
+        }
+        let raw = partition.replacen("/dev/disk", "/dev/rdisk", 1);
+        Ok(format!(
+            "(version 1)(deny default)\
+             (allow process-exec (literal \"{FSCK_HFS}\"))\
+             (allow file-read* (literal \"/\") (subpath \"/System\") (subpath \"/usr/lib\") \
+             (subpath \"/private/var/db/dyld\"))\
+             (allow sysctl-read)\
+             (allow file-read* file-write* file-ioctl (literal \"{partition}\") (literal \"{raw}\"))"
+        ))
     }
 
     /// The HFS+ partition in what `hdiutil attach` printed.
@@ -1376,6 +1397,17 @@ pub fn agent_mounts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fsck_hfs_is_given_only_the_slice_hdiutil_attached() {
+        let profile = ondisk::fsck_profile("/dev/disk4s2").unwrap();
+        assert!(profile.contains(r#"(literal "/dev/rdisk4s2")"#));
+        assert!(profile.contains("(deny default)"));
+        for bad in ["/dev/disk4", "/dev/disk4s", "/dev/disk4s2\")", "/etc/passwd"] {
+            assert!(ondisk::fsck_profile(bad).is_err(), "{bad}");
+        }
+    }
 
     fn mount(volume: &str, path: &str, read_only: bool) -> common::VolumeMount {
         common::VolumeMount {

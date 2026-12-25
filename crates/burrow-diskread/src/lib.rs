@@ -20,13 +20,20 @@
 //! ([`name_windows`]), and the agent, put on its volume as a service when
 //! the disk is imported ([`install_windows_agent`]). Each writer is confined
 //! the same way, and may write only to the image it is handed.
+//!
+//! An ext4 disk's journal replay, growth, shrink and the agent put in it run
+//! e2fsprogs, each tool in a jail of its own namespaces that holds nothing
+//! but the tool and the disk ([`e2fs`]).
 
 mod client;
+pub mod e2fs;
 #[cfg(target_os = "linux")]
 mod confine;
 mod gpt;
 mod hive;
 mod image;
+#[cfg(target_os = "linux")]
+mod jail;
 mod ntfsput;
 pub mod protocol;
 mod server;
@@ -51,6 +58,9 @@ pub const NAMER: &str = "disk-namer";
 /// disk.
 pub const AGENT_INSTALLER: &str = "disk-agent";
 
+/// The argument burrowd is started with to run an e2fsprogs tool in a jail.
+pub const TOOL: &str = "disk-tool";
+
 /// Becomes a reader and never returns when this process was started as one.
 /// Called first thing in `main`, before any thread exists: the seccomp
 /// filter a reader installs holds only the thread that installs it.
@@ -60,6 +70,8 @@ pub fn run_if_reader() {
         Some(SUBCOMMAND) => server::serve(&args[2..]),
         Some(NAMER) => server::name(&args[2..]),
         Some(AGENT_INSTALLER) => server::install(&args[2..]),
+        #[cfg(target_os = "linux")]
+        Some(TOOL) => jail::run(&args[2..]),
         _ => {}
     }
 }

@@ -15,6 +15,10 @@
 //! 0.4 could run Firecracker and Cloud Hypervisor unjailed, with a sandbox's
 //! files under `sandboxes/`; 0.5 jails every one. Such a sandbox's files are
 //! moved into its jail and given to its uid as it is recovered.
+//!
+//! 0.4 shrank a disk in a helper VM booted from an image it kept in the data
+//! directory and linked into the sandbox's; 0.5 runs e2fsprogs in a jail on
+//! the host, and the image is removed.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -405,6 +409,17 @@ async fn upgrade_idle(
     Err(Status::deadline_exceeded(
         "the upgraded agent did not answer",
     ))
+}
+
+/// Removes the image 0.4 booted its disk resize helper from, and the links
+/// to it a shrink cut short left in sandboxes' directories.
+pub(super) async fn remove_resize_helper(data_dir: &Path, workdirs: &[PathBuf]) {
+    const HELPER_IMAGE: &str = "resize.ext4";
+    let _ = tokio::fs::remove_file(data_dir.join(HELPER_IMAGE)).await;
+    let _ = tokio::fs::remove_dir_all(data_dir.join("resize-helper")).await;
+    for workdir in workdirs {
+        let _ = tokio::fs::remove_file(workdir.join(HELPER_IMAGE)).await;
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ pub mod files;
 pub mod fs;
 pub mod pty;
 pub mod reaper;
+#[cfg(target_os = "macos")]
 pub mod rootdisk;
 pub mod signals;
 pub mod untar;
