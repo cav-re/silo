@@ -726,6 +726,7 @@ impl Storage {
             cpu_usage_usec: record.cpu_usage_usec,
             rx_bytes: record.rx_bytes,
             tx_bytes: record.tx_bytes,
+            drives: sandbox.totals().drives,
             secrets,
             inspection_root: burrow_common::build::key_form(&record.inspection_root_digest)
                 .to_string(),

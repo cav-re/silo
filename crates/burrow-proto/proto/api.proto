@@ -2654,8 +2654,9 @@ message SandboxStats {
   double rx_bytes_per_sec = 14;
   double tx_bytes_per_sec = 15;
 
-  // Each drive's I/O since the VM started, as its VMM counts it. Empty on a
-  // macOS node, whose hypervisor does not count it.
+  // Each drive's I/O, as on the sandbox's record, and its rates over the
+  // interval. Kept while the VM is not running. Empty on a macOS node, whose
+  // hypervisor does not count it.
   repeated DriveStats drives = 16;
 }
 

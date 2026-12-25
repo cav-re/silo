@@ -404,7 +404,7 @@ impl SandboxManager {
             durable: Default::default(),
             last_activity: std::sync::atomic::AtomicI64::new(burrow_common::unix_now()),
             suspended_at: std::sync::atomic::AtomicI64::new(0),
-            usage: std::sync::Mutex::new(*old.usage.lock().unwrap()),
+            usage: std::sync::Mutex::new(old.totals()),
             session: std::sync::Mutex::new(None),
             workdir,
             logs: Arc::clone(&old.logs),

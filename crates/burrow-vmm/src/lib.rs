@@ -232,7 +232,7 @@ impl Restoring {
 pub use burrow_common::hypervisor::{BootMethod, Guest, GuestOs, Hypervisor, TemplateKind};
 
 /// One drive's I/O as its VMM counted it, since the VM started.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DriveIo {
     pub id: String,
     pub read_bytes: u64,

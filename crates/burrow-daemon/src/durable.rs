@@ -169,6 +169,8 @@ pub struct Manifest {
     pub cpu_usage_usec: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    #[serde(default)]
+    pub drives: Vec<burrow_vmm::DriveIo>,
     /// The sandbox's brokered credentials, sealed under the fleet's store key
     /// and keyed by where each sits in its record. The orchestrator only ever
     /// sees them redacted, so this is the one place an adopting node can get
@@ -1898,6 +1900,7 @@ pub(crate) mod tests {
             cpu_usage_usec: 0,
             rx_bytes: 0,
             tx_bytes: 0,
+            drives: Vec::new(),
             secrets: Default::default(),
             inspection_root: String::new(),
             checkpoint: String::new(),

@@ -32,6 +32,34 @@ fn throttled_of(record: &common::Sandbox) -> burrow_vmm::Throttled {
     }
 }
 
+/// Each drive's totals on `record`, raised to `saved`'s where those are the
+/// higher.
+fn drives_of(record: &common::Sandbox, saved: &[burrow_vmm::DriveIo]) -> Vec<burrow_vmm::DriveIo> {
+    let mut drives: Vec<_> = record
+        .drives
+        .iter()
+        .map(|drive| burrow_vmm::DriveIo {
+            id: drive.id.clone(),
+            read_bytes: drive.read_bytes,
+            write_bytes: drive.write_bytes,
+            reads: drive.reads,
+            writes: drive.writes,
+        })
+        .collect();
+    for saved in saved {
+        match drives.iter_mut().find(|drive| drive.id == saved.id) {
+            Some(drive) => {
+                drive.read_bytes = drive.read_bytes.max(saved.read_bytes);
+                drive.write_bytes = drive.write_bytes.max(saved.write_bytes);
+                drive.reads = drive.reads.max(saved.reads);
+                drive.writes = drive.writes.max(saved.writes);
+            }
+            None => drives.push(saved.clone()),
+        }
+    }
+    drives
+}
+
 impl SandboxManager {
     /// Reattaches to sandboxes recorded by a previous run of this daemon.
     ///
@@ -252,6 +280,7 @@ impl SandboxManager {
             rx_bytes: record.rx_bytes,
             tx_bytes: record.tx_bytes,
             throttled: throttled_of(&record),
+            drives: drives_of(&record, &[]),
             ..Default::default()
         };
         let environment =
@@ -644,7 +673,7 @@ impl SandboxManager {
 
         let shape = (sandbox.vcpus(), sandbox.mem_mib());
         self.log_event(
-            &with_totals(sandbox.record(), totals),
+            &with_totals(sandbox.record(), totals.clone()),
             shape,
             EVENT_MOVED,
             &from,
@@ -730,6 +759,7 @@ impl SandboxManager {
             rx_bytes: record.rx_bytes.max(manifest.rx_bytes),
             tx_bytes: record.tx_bytes.max(manifest.tx_bytes),
             throttled: throttled_of(&record),
+            drives: drives_of(&record, &manifest.drives),
             ..Default::default()
         };
         Ok((sandbox, from, disk))
@@ -948,6 +978,7 @@ impl SandboxManager {
                 rx_bytes: record.rx_bytes.max(manifest.rx_bytes),
                 tx_bytes: record.tx_bytes.max(manifest.tx_bytes),
                 throttled: throttled_of(&record),
+                drives: drives_of(&record, &manifest.drives),
                 ..Default::default()
             }),
             session: std::sync::Mutex::new(None),

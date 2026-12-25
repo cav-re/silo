@@ -41,13 +41,15 @@ impl RunningSandbox {
         // Read rather than stored, for the same reason `state` is: it belongs
         // to the VM running now, and a create returns while it is still true.
         record.is_agent_unconfirmed = *self.handshake.borrow() != Handshake::Done;
-        let usage = *self.usage.lock().unwrap();
+        let usage = self.usage.lock().unwrap();
         record.cpu_usage_usec = usage.cpu_usec;
         record.rx_bytes = usage.rx_bytes;
         record.tx_bytes = usage.tx_bytes;
         record.egress_throttled = usage.throttled.egress;
         record.ingress_throttled = usage.throttled.ingress;
         record.disk_throttled = usage.throttled.disk;
+        record.drives = usage.drive_usage();
+        drop(usage);
         record.is_durable = self.durable.is_current();
         record.checkpoint_at_unix_ms = 0;
         record.checkpoint_kind = common::CheckpointKind::Unspecified as i32;
@@ -102,13 +104,22 @@ impl RunningSandbox {
         }
     }
 
-    /// The last [`Self::absorb_cpu`] of a VM about to be killed. The next VM's
-    /// counter (a new cgroup, a new vz service process) starts at zero, so it
-    /// is counted from zero rather than from this one's last reading.
-    fn retire_cpu(&self, vm: &Vm) {
+    /// Folds this VM's drive counts into the sandbox's drive totals.
+    pub(super) async fn absorb_drives(&self, vm: &Vm) {
+        if let Some(drives) = vm.drive_io().await {
+            self.usage.lock().unwrap().advance_drives(drives);
+        }
+    }
+
+    /// The last [`Self::absorb_cpu`] and [`Self::absorb_drives`] of a VM about
+    /// to be killed. The next VM's counters (a new cgroup, a new vz service
+    /// process, a new VMM's drive counts) start at zero, so they are counted
+    /// from zero rather than from this one's last reading.
+    async fn retire_usage(&self, vm: &Vm) {
+        self.absorb_drives(vm).await;
         let mut usage = self.usage.lock().unwrap();
         usage.advance(vm.cpu_usage_usec(), None);
-        usage.last_cpu = 0;
+        usage.retire();
     }
 
     /// Folds a reading of this sandbox's byte counters into its totals.
@@ -123,7 +134,7 @@ impl RunningSandbox {
     /// The totals as they stand, for an event that has to be bounded by a
     /// reading taken before the VM it reports on started.
     pub(super) fn totals(&self) -> Usage {
-        *self.usage.lock().unwrap()
+        self.usage.lock().unwrap().clone()
     }
 
     pub fn id(&self) -> &str {
@@ -489,7 +500,7 @@ impl RunningSandbox {
                 sandbox = self.id(),
                 "cleared a VMM handle the sandbox's state says it should not have"
             );
-            self.retire_cpu(&vm);
+            self.retire_usage(&vm).await;
             let _ = vm.kill().await;
         }
         Ok(slot)
@@ -807,7 +818,7 @@ impl RunningSandbox {
 
         // The cgroup goes with the VMM, so this is the last chance to read what
         // it spent.
-        self.retire_cpu(&vm);
+        self.retire_usage(&vm).await;
         tracing::info!(
             sandbox = self.id(),
             took_ms = began.elapsed().as_millis() as u64,
@@ -1156,7 +1167,7 @@ impl RunningSandbox {
         self.forget_agent().await;
         let mut slot = self.vm.lock().await;
         if let Some(vm) = slot.take() {
-            self.retire_cpu(&vm);
+            self.retire_usage(&vm).await;
             if let Err(err) = vm.kill().await {
                 tracing::error!(sandbox = self.id(), %err, "vmm did not stop");
             }
@@ -1199,7 +1210,7 @@ impl RunningSandbox {
             None => (ENDED_FAILED, REASON_VMM_EXITED.to_string()),
         };
         if let Some(vm) = slot.take() {
-            self.retire_cpu(&vm);
+            self.retire_usage(&vm).await;
             // Reaps the exited process and removes its cgroup.
             let _ = vm.kill().await;
         }
@@ -1544,7 +1555,7 @@ impl RunningSandbox {
             let vm = slot.take().expect("the vm was present a moment ago");
             self.forget_agent().await;
             self.enter_suspended();
-            self.retire_cpu(&vm);
+            self.retire_usage(&vm).await;
             if let Err(err) = vm.kill().await {
                 tracing::error!(sandbox = self.id(), %err, "vmm did not stop after a failed resume");
             }
@@ -1576,7 +1587,7 @@ impl RunningSandbox {
         paused: std::time::Instant,
     ) -> Result<std::time::Duration, Status> {
         let vm = slot.take().expect("the vm was present a moment ago");
-        self.retire_cpu(&vm);
+        self.retire_usage(&vm).await;
         if let Err(err) = vm.kill().await {
             tracing::error!(sandbox = self.id(), %err, "vmm did not stop for a TPM capture");
         }
@@ -1685,7 +1696,7 @@ impl RunningSandbox {
         tracing::debug!(sandbox = self.id(), %phases, "captured a running macOS machine");
         if let Err(err) = resumed {
             let vm = slot.take().expect("the vm was present a moment ago");
-            self.retire_cpu(&vm);
+            self.retire_usage(&vm).await;
             if let Err(err) = vm.kill().await {
                 tracing::error!(sandbox = self.id(), %err, "vmm did not stop");
             }

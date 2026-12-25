@@ -601,6 +601,9 @@ message Sandbox {
   // accumulated the same way. Firecracker counts them; under Cloud
   // Hypervisor it stays 0.
   uint64 disk_throttled = 52;
+  // Each drive's I/O, accumulated the same way. Counted by the VMM, so it is
+  // empty on a macOS node, whose hypervisor does not count it.
+  repeated DriveUsage drives = 63;
   // The VM is running but its guest agent has not answered yet, or never did.
   //
   // A warm create returns as soon as the VM is restored and the firewall is in
@@ -733,6 +736,17 @@ message Sandbox {
   // `is_access_issued`, in that create's response only: never stored,
   // listed or sent again.
   AccessGrant access = 60;
+}
+
+// One drive's I/O over every VM the sandbox has run. `id` is "rootfs" for
+// the root disk; a volume's is "burrow-volume" and its position among the
+// sandbox's volumes.
+message DriveUsage {
+  string id = 1;
+  uint64 read_bytes = 2;
+  uint64 write_bytes = 3;
+  uint64 reads = 4;
+  uint64 writes = 5;
 }
 
 // A display's resolution in pixels, from 640x480 to 3840x2160.

@@ -236,7 +236,6 @@ impl SandboxManager {
         }
         let mut is_live = false;
         let mut resident_bytes = previous.map_or(0, |prev| prev.resident_bytes);
-        let mut drives = previous.map(|prev| prev.drives.clone()).unwrap_or_default();
         // `try_lock`, as the reaper's sample does: a suspend holds the slot
         // for as long as it writes memory, and a reading must not wait on it.
         match sandbox.vm.try_lock() {
@@ -245,16 +244,9 @@ impl SandboxManager {
                     is_live = true;
                     sandbox.absorb_cpu(vm);
                     resident_bytes = vm.resident_bytes().unwrap_or(0);
-                    drives = tokio::time::timeout(DRIVE_TIMEOUT, vm.drive_io())
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
+                    let _ = tokio::time::timeout(DRIVE_TIMEOUT, sandbox.absorb_drives(vm)).await;
                 }
-                _ => {
-                    resident_bytes = 0;
-                    drives.clear();
-                }
+                _ => resident_bytes = 0,
             },
             Err(_) => is_live = is_running && previous.is_some_and(|prev| prev.is_live),
         }
@@ -270,7 +262,7 @@ impl SandboxManager {
             rx_bytes: totals.rx_bytes,
             tx_bytes: totals.tx_bytes,
             resident_bytes,
-            drives,
+            drives: totals.drives,
             stats: api::SandboxStats {
                 sandbox_id: sandbox.id().to_string(),
                 state: sandbox.state.load(std::sync::atomic::Ordering::Relaxed),
@@ -466,6 +458,61 @@ mod tests {
         rates(&prev, &now, &mut stats);
         assert_eq!((stats.interval_ms, stats.cpu_percent), (0, 0.0));
         assert!(!is_complete(&now));
+    }
+
+    fn rootfs(reads: u64) -> burrow_vmm::DriveIo {
+        burrow_vmm::DriveIo {
+            id: "rootfs".into(),
+            reads,
+            read_bytes: reads * 4096,
+            ..Default::default()
+        }
+    }
+
+    /// A sleeping sandbox keeps its drives' totals, with no rates.
+    #[tokio::test]
+    async fn a_reading_without_the_vm_keeps_the_drive_totals() {
+        let manager = super::super::tests::manager().await;
+        let sandbox = super::super::tests::running("sbx_asleep");
+        sandbox.usage.lock().unwrap().advance_drives(vec![rootfs(30)]);
+        sandbox.state.store(
+            burrow_proto::common::v1::SandboxState::Suspended as i32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let prev = raw(Instant::now() - Duration::from_secs(1), 0, 0, 30);
+
+        let now = manager
+            .read_raw(&sandbox, Some(&prev), &HashMap::new())
+            .await;
+
+        assert!(!now.is_live);
+        assert_eq!(now.stats.interval_ms, 0);
+        let drive = &now.stats.drives[0];
+        assert_eq!((drive.reads, drive.read_bytes), (30, 30 * 4096));
+        assert_eq!((drive.reads_per_sec, drive.read_bytes_per_sec), (0.0, 0.0));
+    }
+
+    /// A new VMM counts its drives from zero; the totals and the rates over
+    /// them carry on from where the last one left off.
+    #[test]
+    fn drive_totals_grow_across_a_new_vmm() {
+        let mut usage = super::super::Usage::default();
+        usage.advance_drives(vec![rootfs(10)]);
+        usage.advance_drives(vec![rootfs(25)]);
+        usage.retire();
+        let start = Instant::now();
+        let prev = raw(start, 0, 0, usage.drives[0].reads);
+
+        usage.advance_drives(vec![rootfs(4)]);
+        let now = raw(start + Duration::from_secs(1), 0, 0, usage.drives[0].reads);
+        let mut stats = now.stats.clone();
+        rates(&prev, &now, &mut stats);
+
+        assert_eq!(usage.drives, vec![rootfs(29)]);
+        assert_eq!(stats.drives[0].reads_per_sec, 4.0);
+
+        usage.advance_drives(vec![rootfs(2)]);
+        assert_eq!(usage.drives, vec![rootfs(31)]);
     }
 
     #[test]

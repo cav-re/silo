@@ -649,9 +649,9 @@ async fn discover_memory_chain(workdir: &std::path::Path, layout: Layout) -> Vec
 /// grow a table for as long as it lives.
 const MAX_SESSIONS: usize = 64;
 
-/// How long a usage sample waits on one VMM's limiter counts. The counts are
-/// totals, so one missed is caught up on the next sample.
-const THROTTLED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a usage sample waits on one VMM's limiter or drive counts. The
+/// counts are totals, so one missed is caught up on the next sample.
+const COUNTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How a VM started, as recorded on the session it opens.
 const STARTED_BOOT: common::SessionStart = common::SessionStart::Boot;
@@ -1350,6 +1350,7 @@ fn with_totals(mut record: common::Sandbox, usage: Option<Usage>) -> common::San
         record.egress_throttled = usage.throttled.egress;
         record.ingress_throttled = usage.throttled.ingress;
         record.disk_throttled = usage.throttled.disk;
+        record.drives = usage.drive_usage();
     }
     record
 }
@@ -1360,7 +1361,7 @@ fn with_totals(mut record: common::Sandbox, usage: Option<Usage>) -> common::San
 /// a resume builds a fresh cgroup and a firewall re-render rebuilds the byte
 /// counters. Keeping both is what turns a series of counters that restart at
 /// zero into one figure that only goes up.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Usage {
     cpu_usec: u64,
     rx_bytes: u64,
@@ -1372,6 +1373,9 @@ struct Usage {
     /// running VM's own count as last read.
     throttled: burrow_vmm::Throttled,
     last_throttled: burrow_vmm::Throttled,
+    /// Each drive's I/O, and the running VM's own counts as last read.
+    drives: Vec<burrow_vmm::DriveIo>,
+    last_drives: Vec<burrow_vmm::DriveIo>,
 }
 
 impl Usage {
@@ -1417,6 +1421,59 @@ impl Usage {
             .disk
             .saturating_add(delta(raw.disk, self.last_throttled.disk));
         self.last_throttled = raw;
+    }
+
+    /// Folds a VM's drive counts into the totals. A count below the last one
+    /// is a new VM's, counted from zero.
+    fn advance_drives(&mut self, raw: Vec<burrow_vmm::DriveIo>) {
+        let delta = |raw: u64, last: u64| if raw >= last { raw - last } else { raw };
+        for now in &raw {
+            let last = self
+                .last_drives
+                .iter()
+                .find(|last| last.id == now.id)
+                .cloned()
+                .unwrap_or_default();
+            let total = match self.drives.iter_mut().find(|total| total.id == now.id) {
+                Some(total) => total,
+                None => {
+                    self.drives.push(burrow_vmm::DriveIo {
+                        id: now.id.clone(),
+                        ..Default::default()
+                    });
+                    self.drives.last_mut().unwrap()
+                }
+            };
+            total.read_bytes = total
+                .read_bytes
+                .saturating_add(delta(now.read_bytes, last.read_bytes));
+            total.write_bytes = total
+                .write_bytes
+                .saturating_add(delta(now.write_bytes, last.write_bytes));
+            total.reads = total.reads.saturating_add(delta(now.reads, last.reads));
+            total.writes = total.writes.saturating_add(delta(now.writes, last.writes));
+        }
+        self.last_drives = raw;
+    }
+
+    /// Counts the next VM's CPU and drive counters from zero.
+    fn retire(&mut self) {
+        self.last_cpu = 0;
+        self.last_drives.clear();
+    }
+
+    /// The drive totals as a record carries them.
+    fn drive_usage(&self) -> Vec<common::DriveUsage> {
+        self.drives
+            .iter()
+            .map(|drive| common::DriveUsage {
+                id: drive.id.clone(),
+                read_bytes: drive.read_bytes,
+                write_bytes: drive.write_bytes,
+                reads: drive.reads,
+                writes: drive.writes,
+            })
+            .collect()
     }
 
     /// Takes a reading as the new baseline without counting it: bytes that
@@ -3347,10 +3404,11 @@ impl SandboxManager {
                 if let Some(vm) = slot.as_ref() {
                     sandbox.absorb_cpu(vm);
                     let _ = tokio::time::timeout(
-                        THROTTLED_TIMEOUT,
+                        COUNTS_TIMEOUT,
                         sandbox.absorb_throttled(vm, self.net.usernets.throttled(sandbox.id())),
                     )
                     .await;
+                    let _ = tokio::time::timeout(COUNTS_TIMEOUT, sandbox.absorb_drives(vm)).await;
                 }
             }
             sandbox.ensure_feed();
