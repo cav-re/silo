@@ -240,8 +240,8 @@ mod tests {
             .open(dir.join(METRICS_FIFO))
             .unwrap();
         use std::io::Write as _;
-        for _ in 0..32 {
-            let _ = writer.write_all(&[b'x'; 16 * 1024]);
+        for _ in 0..128 {
+            let _ = writer.write_all(&[b'x'; 4 * 1024]);
             pipe.read();
         }
         assert!(pipe.state.lock().unwrap().partial.len() <= MAX_LINE);
