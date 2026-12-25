@@ -259,7 +259,7 @@ pub async fn inspect(mut client: Client, args: InspectArgs) -> anyhow::Result<()
                 .into_inner();
             match json {
                 true => println!("{}", timing::json(&response)),
-                false => print!("{}", timing::text(&response)),
+                false => print!("{}", crate::safe::out(&timing::text(&response))),
             }
         }
         InspectArgs {
@@ -905,7 +905,7 @@ async fn list_sessions(client: &mut Client, id: String) -> anyhow::Result<()> {
 /// they arrive: this is a read API, and the guest's credentials stay on the
 /// host.
 pub fn print_config(sandbox: &common::Sandbox) {
-    let field = |name: &str, value: &str| println!("{name:<16}{value}");
+    let field = |name: &str, value: &str| println!("{name:<16}{}", crate::safe::out(value));
     field("sandbox", &sandbox.id);
     field("state", sandbox.display_state());
     if !sandbox.state_reason.is_empty() {
@@ -1000,7 +1000,10 @@ pub fn print_config(sandbox: &common::Sandbox) {
         };
         field(
             "activation",
-            &format!("{state} via {source}: {}", activation.status),
+            &format!(
+                "{state} via {source}: {} (as the guest reported it)",
+                activation.status
+            ),
         );
     }
     let policy = sandbox.policy.clone().unwrap_or_default();

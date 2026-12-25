@@ -1,4 +1,4 @@
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 
 use burrow_proto::api::v1 as api;
 use burrow_proto::common::v1 as common;
@@ -137,7 +137,7 @@ pub async fn logs(mut client: Client, args: LogsArgs) -> anyhow::Result<()> {
             if log.is_truncated {
                 eprintln!("(earlier console output not shown; raise --tail-bytes for more)");
             }
-            print!("{}", log.text);
+            print!("{}", crate::safe::out(&log.text));
         }
         LogsArgs { id, command_id, .. } => {
             // Naming that a command is needed beats picking one and calling it
@@ -475,20 +475,14 @@ async fn run_exec(
     };
 
     let mut stream = client.exec(ReceiverStream::new(rx)).await?.into_inner();
-    let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+    let (mut stdout, mut stderr) = sinks(!interactive);
     // `None` until the guest says how the command ended: defaulting to 0 would
     // report a command whose stream was cut as a success.
     let mut code = None;
     while let Some(msg) = stream.next().await {
         match msg?.output {
-            Some(api::exec_output::Output::Stdout(b)) => {
-                stdout.write_all(&b)?;
-                stdout.flush()?;
-            }
-            Some(api::exec_output::Output::Stderr(b)) => {
-                stderr.write_all(&b)?;
-                stderr.flush()?;
-            }
+            Some(api::exec_output::Output::Stdout(b)) => stdout.write(&b)?,
+            Some(api::exec_output::Output::Stderr(b)) => stderr.write(&b)?,
             Some(api::exec_output::Output::ExitCode(c)) => code = Some(c),
             // Not printed: it would land in the middle of the command's own
             // output. `burrow ps` is where a command's id is read.
@@ -498,6 +492,8 @@ async fn run_exec(
             | None => {}
         }
     }
+    stdout.finish()?;
+    stderr.finish()?;
     code.ok_or_else(|| {
         anyhow::anyhow!(
             "the exec stream ended without an exit status; `burrow top` lists \
@@ -599,19 +595,13 @@ async fn attach_command(client: &Client, id: &str, command_id: &str) -> anyhow::
         .await?
         .into_inner();
 
-    let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+    let (mut stdout, mut stderr) = sinks(true);
     // As in `run_exec`: no status on the stream is not the same as an exit 0.
     let mut code = None;
     while let Some(msg) = stream.next().await {
         match msg?.output {
-            Some(api::exec_output::Output::Stdout(b)) => {
-                stdout.write_all(&b)?;
-                stdout.flush()?;
-            }
-            Some(api::exec_output::Output::Stderr(b)) => {
-                stderr.write_all(&b)?;
-                stderr.flush()?;
-            }
+            Some(api::exec_output::Output::Stdout(b)) => stdout.write(&b)?,
+            Some(api::exec_output::Output::Stderr(b)) => stderr.write(&b)?,
             Some(api::exec_output::Output::ExitCode(c)) => code = Some(c),
             // Said on stderr, where it does not land in the output itself.
             Some(api::exec_output::Output::LostBytes(lost)) => {
@@ -622,6 +612,8 @@ async fn attach_command(client: &Client, id: &str, command_id: &str) -> anyhow::
             | None => {}
         }
     }
+    stdout.finish()?;
+    stderr.finish()?;
     code.ok_or_else(|| {
         anyhow::anyhow!(
             "the log stream ended without an exit status; `burrow top` shows \
@@ -695,6 +687,24 @@ async fn forward_resizes(tx: tokio::sync::mpsc::Sender<api::ExecInput>) {
     }
 }
 
+/// Where a command's stdout and stderr go: filtered for a terminal
+/// ([`crate::safe`]) unless `may_filter` is false, as for an interactive
+/// session the user asked to drive.
+fn sinks(
+    may_filter: bool,
+) -> (
+    crate::safe::Sink<std::io::Stdout>,
+    crate::safe::Sink<std::io::Stderr>,
+) {
+    let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
+    let out = may_filter && crate::safe::is_filtered(&stdout);
+    let err = may_filter && crate::safe::is_filtered(&stderr);
+    (
+        crate::safe::Sink::new(stdout, out),
+        crate::safe::Sink::new(stderr, err),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,3 +764,4 @@ mod tests {
         assert!(Args::try_parse_from(["burrow", "run", "--rm", "--suspend", "--", "sh"]).is_err());
     }
 }
+

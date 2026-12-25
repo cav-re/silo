@@ -2,6 +2,7 @@ use burrow_proto::api::v1 as api;
 use clap::{Args as ClapArgs, Subcommand};
 
 use crate::client::Client;
+use crate::safe;
 
 #[derive(ClapArgs)]
 pub struct PasswdArgs {
@@ -46,9 +47,9 @@ pub async fn passwd(
         .into_inner();
     let created = if resp.is_created { " (created)" } else { "" };
     match resp.password.as_str() {
-        "" => println!("set the password of {}{created}", resp.username),
+        "" => println!("set the password of {}{created}", safe::out(&resp.username)),
         password => {
-            eprintln!("password of {}{created}, shown once:", resp.username);
+            eprintln!("password of {}{created}, shown once:", safe::err(&resp.username));
             println!("{password}");
         }
     }
@@ -67,7 +68,10 @@ pub async fn user(mut client: Client, command: UserCommand) -> anyhow::Result<()
                 .into_inner();
             println!(
                 "{} uid={} gid={} home={}",
-                resp.username, resp.uid, resp.gid, resp.home
+                safe::out(&resp.username),
+                resp.uid,
+                resp.gid,
+                safe::out(&resp.home)
             );
         }
         UserCommand::Delete {
@@ -85,8 +89,8 @@ pub async fn user(mut client: Client, command: UserCommand) -> anyhow::Result<()
                 .into_inner();
             match (resp.home.as_str(), resp.is_home_removed) {
                 ("", _) => println!("deleted {name}"),
-                (home, true) => println!("deleted {name}, removed {home}"),
-                (home, false) => println!("deleted {name}, kept {home}"),
+                (home, true) => println!("deleted {name}, removed {}", safe::out(home)),
+                (home, false) => println!("deleted {name}, kept {}", safe::out(home)),
             }
         }
     }
@@ -105,7 +109,9 @@ pub async fn group(mut client: Client, command: GroupCommand) -> anyhow::Result<
                 .into_inner();
             println!(
                 "{} gid={} dir={}",
-                resp.groupname, resp.gid, resp.shared_dir
+                safe::out(&resp.groupname),
+                resp.gid,
+                safe::out(&resp.shared_dir)
             );
         }
         GroupCommand::Add { id, user, group } => {
@@ -143,8 +149,8 @@ pub async fn group(mut client: Client, command: GroupCommand) -> anyhow::Result<
                 .into_inner();
             match (resp.shared_dir.as_str(), resp.is_shared_dir_removed) {
                 ("", _) => println!("deleted {name}"),
-                (dir, true) => println!("deleted {name}, removed {dir}"),
-                (dir, false) => println!("deleted {name}, kept {dir}"),
+                (dir, true) => println!("deleted {name}, removed {}", safe::out(dir)),
+                (dir, false) => println!("deleted {name}, kept {}", safe::out(dir)),
             }
         }
     }

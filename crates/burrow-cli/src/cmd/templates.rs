@@ -791,7 +791,7 @@ async fn show_template(client: &mut Client, name: String) -> anyhow::Result<()> 
             or_dash(&nodes),
         );
         if !build.error.is_empty() {
-            println!("    failed: {}", build.error);
+            println!("    failed: {}", crate::safe::out(&build.error));
         }
         for shape in &build.warm_shapes {
             let resources = shape.resources.clone().unwrap_or_default();
@@ -801,7 +801,7 @@ async fn show_template(client: &mut Client, name: String) -> anyhow::Result<()> 
             };
             let error = match shape.error.is_empty() {
                 true => String::new(),
-                false => format!(": {}", shape.error),
+                false => format!(": {}", crate::safe::out(&shape.error)),
             };
             println!(
                 "    {what} on {} at {}x{}{error}",
@@ -875,7 +875,7 @@ async fn list_warm_shapes(client: &mut Client) -> anyhow::Result<()> {
             if shape.is_pinned { "yes" } else { "no" },
         );
         if !shape.error.is_empty() {
-            println!("    {}", shape.error);
+            println!("    {}", crate::safe::out(&shape.error));
         }
     }
     Ok(())
@@ -920,13 +920,16 @@ pub async fn build_template(
     let started = std::time::Instant::now();
     let mut stream = client.build_template(request).await?.into_inner();
     let mut template = None;
+    let stdout = std::io::stdout();
+    let is_filtered = crate::safe::is_filtered(&stdout);
+    let mut output = crate::safe::Sink::new(stdout, is_filtered);
     while let Some(log) = stream.message().await? {
         match log.event {
-            Some(api::build_log::Event::Step(step)) => println!("==> {step}"),
-            Some(api::build_log::Event::Stdout(bytes))
-            | Some(api::build_log::Event::Stderr(bytes)) => {
-                print!("{}", String::from_utf8_lossy(&bytes));
+            Some(api::build_log::Event::Step(step)) => {
+                println!("==> {}", crate::safe::out(&step))
             }
+            Some(api::build_log::Event::Stdout(bytes))
+            | Some(api::build_log::Event::Stderr(bytes)) => output.write(&bytes)?,
             Some(api::build_log::Event::Layer(layer)) => println!("==> kept {}", layer.digest),
             Some(api::build_log::Event::Done(done)) => {
                 println!(

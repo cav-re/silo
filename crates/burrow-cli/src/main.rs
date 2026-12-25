@@ -22,6 +22,7 @@ mod exit;
 mod format;
 mod migrate;
 mod parse;
+mod safe;
 mod term;
 mod timing;
 
@@ -79,6 +80,13 @@ struct Args {
     /// command after it took.
     #[arg(long = "timing", global = true, env = "BURROW_TIMING")]
     is_timed: bool,
+    /// Print what a sandbox's guest wrote, command output, consoles, logs
+    /// and names it reported, exactly as written. Without it, such output
+    /// shown on a terminal has its escape sequences and control characters
+    /// removed; output to a pipe or a file, and an interactive session, are
+    /// always exact.
+    #[arg(long = "raw", global = true, env = "BURROW_RAW")]
+    is_raw: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -250,19 +258,29 @@ enum Command {
 /// The command line is parsed before the runtime exists, so `--help` and a
 /// mistyped flag start none, and the runtime has one thread: a command waits
 /// on a call or two, and a worker per core cost more to start than anything
-/// here does.
-fn main() -> anyhow::Result<()> {
+/// here does. An error can carry what a guest wrote, so it is shown as guest
+/// output is ([`safe`]).
+fn main() -> std::process::ExitCode {
     let args = Args::parse();
-    tokio::runtime::Builder::new_current_thread()
+    let ran = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(run(args))
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|runtime| runtime.block_on(run(args)));
+    match ran {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {}", safe::err(&format!("{err:?}")));
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
     let api_key = load_api_key(args.api_key.as_deref(), args.api_key_file.as_deref())?;
     let _ = INSECURE.set(args.is_insecure);
     let _ = RELAYED.set(args.route == "orchestrator");
+    let _ = safe::RAW.set(args.is_raw);
     let begun = std::time::Instant::now();
     let channel = connect(&args.orchestrator, args.is_insecure).await?;
     let connected = std::time::Instant::now();
