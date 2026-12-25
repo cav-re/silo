@@ -52,6 +52,9 @@ pub struct CommandLogs {
     live: broadcast::Sender<Live>,
     /// The task draining the guest's feed into these logs, while one runs.
     feed: Mutex<Option<tokio::task::AbortHandle>>,
+    /// The user each command was started as, by the execs this node ran,
+    /// for an attach to check against rather than the guest's word.
+    owners: Mutex<HashMap<String, String>>,
     /// How far the logs reached when the guest's memory was last saved while
     /// it went on running. A copy for a fork or a snapshot stops there: what
     /// came after, the restored guest produces again for itself. `None` once
@@ -95,8 +98,23 @@ impl CommandLogs {
             state: Mutex::default(),
             live: broadcast::channel(LIVE_BACKLOG).0,
             feed: Mutex::default(),
+            owners: Mutex::default(),
             checkpoint: Mutex::default(),
         }
+    }
+
+    /// Records that command `id` was started as `user`.
+    pub fn own(&self, id: &str, user: &str) {
+        let mut owners = self.owners.lock().unwrap();
+        if owners.len() >= MAX_LOGS && !owners.contains_key(id) {
+            return;
+        }
+        owners.insert(id.to_string(), user.to_string());
+    }
+
+    /// The user command `id` was started as, where this node started it.
+    pub fn owner(&self, id: &str) -> Option<String> {
+        self.owners.lock().unwrap().get(id).cloned()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -255,6 +273,10 @@ impl CommandLogs {
             .sum();
         state.used = state.used.saturating_sub(freed);
         state.is_full = false;
+        let mut owners = self.owners.lock().unwrap();
+        for id in ids {
+            owners.remove(id);
+        }
         freed
     }
 
@@ -267,6 +289,7 @@ impl CommandLogs {
         }
         state.used = 0;
         state.is_full = false;
+        self.owners.lock().unwrap().clear();
     }
 
     /// Stops writing for good: the sandbox is leaving this node.

@@ -260,7 +260,9 @@ impl NodeApi {
             })
             .await?
             .into_inner();
-        if !user.is_empty() && info.user != user {
+        // Whose a command is comes from the exec that started it here, never
+        // from the guest's account of it.
+        if !user.is_empty() && sandbox.logs.owner(&command_id).as_deref() != Some(user.as_str()) {
             return Err(Status::permission_denied(format!(
                 "command {command_id} is not {user}'s"
             )));
@@ -508,6 +510,7 @@ impl NodeApi {
             check_exec_user(&user)?;
         }
         audited.user = user.clone();
+        let owner = (sandbox.logs.clone(), user.clone());
 
         let agent_start = guestpb::ExecInput {
             input: Some(guestpb::exec_input::Input::Start(guestpb::ExecStart {
@@ -553,6 +556,7 @@ impl NodeApi {
                 }) = &res
                 {
                     audited.command_id = bounded(id.clone(), MAX_COMMAND_ID);
+                    owner.0.own(id, &owner.1);
                 }
                 manager.audit_record(caller.record(
                     sandbox.id(),

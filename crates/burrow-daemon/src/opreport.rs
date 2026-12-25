@@ -291,7 +291,7 @@ impl OpTrace {
             let offset = host_ns - i128::from(update.monotonic_ns);
             guest.offset_ns = Some(guest.offset_ns.map_or(offset, |known| known.min(offset)));
             guest.began_monotonic_ns = update.began_monotonic_ns;
-            guest.steps.clone_from(&update.steps);
+            guest.steps = bounded_steps(&update.steps);
         });
     }
 
@@ -300,7 +300,7 @@ impl OpTrace {
         if steps.is_empty() {
             return;
         }
-        self.with(|_, state| state.guest.steps = steps.to_vec());
+        self.with(|_, state| state.guest.steps = bounded_steps(steps));
     }
 
     pub fn is_finished(&self) -> bool {
@@ -588,22 +588,47 @@ pub fn guest_evidence(diagnosis: guestpb::Diagnosis) -> api::GuestEvidence {
         kernel_stalls: diagnosis
             .kernel_stalls
             .into_iter()
+            .take(GUEST_LINES)
             .map(|line| api::GuestKernelLine {
                 at_secs: line.at_secs,
-                text: line.text,
+                text: crate::nodeapi::bounded(line.text, GUEST_TEXT),
             })
             .collect(),
         top: diagnosis
             .top
             .into_iter()
+            .take(GUEST_LINES)
             .map(|process| api::GuestProcess {
                 pid: process.pid,
-                name: process.name,
+                name: crate::nodeapi::bounded(process.name, GUEST_TEXT),
                 cpu_percent: process.cpu_percent,
             })
             .collect(),
-        unavailable: diagnosis.unavailable,
+        unavailable: diagnosis
+            .unavailable
+            .into_iter()
+            .take(GUEST_LINES)
+            .map(|what| crate::nodeapi::bounded(what, GUEST_TEXT))
+            .collect(),
     }
+}
+
+/// Lines of each kind a guest's report is kept to, and the length of each.
+const GUEST_LINES: usize = 64;
+const GUEST_TEXT: usize = 512;
+
+/// A guest's handshake steps, as many and as long as a report keeps.
+fn bounded_steps(steps: &[guestpb::HandshakeStep]) -> Vec<guestpb::HandshakeStep> {
+    steps
+        .iter()
+        .take(GUEST_LINES)
+        .cloned()
+        .map(|mut step| {
+            step.name = crate::nodeapi::bounded(std::mem::take(&mut step.name), GUEST_TEXT);
+            step.error = crate::nodeapi::bounded(std::mem::take(&mut step.error), GUEST_TEXT);
+            step
+        })
+        .collect()
 }
 
 /// Asks the guest at `guest` about itself, on a connection of its own.
