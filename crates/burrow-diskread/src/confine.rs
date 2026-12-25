@@ -168,7 +168,10 @@ mod tests {
         unsafe {
             let pid = libc::fork();
             if pid == 0 {
-                if seccompiler::apply_filter(&program).is_err() {
+                // Killed on purpose, so as confine has it, with no core.
+                if limit(libc::RLIMIT_CORE, 0, 0).is_err()
+                    || seccompiler::apply_filter(&program).is_err()
+                {
                     libc::_exit(2);
                 }
                 then();
