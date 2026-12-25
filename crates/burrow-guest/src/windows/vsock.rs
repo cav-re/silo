@@ -48,6 +48,8 @@ const BRIDGE_BYTES: usize = 256 * 1024;
 /// How many times in a row a send viosock refuses for want of room is
 /// retried, waiting up to 50 ms each, before the connection is given up.
 const SEND_WAITS: u32 = 1200;
+/// The smallest piece a refused send is split down to.
+const MIN_PIECE: usize = 4096;
 
 /// viosock's `SOCKADDR_VM`.
 #[repr(C)]
@@ -317,13 +319,17 @@ fn bridge(socket: Arc<Socket>, runtime: &tokio::runtime::Handle) -> DuplexStream
 }
 
 /// Sends all of `bytes`, waiting out what viosock reports while the host has
-/// no room for more.
+/// no room for more. viosock refuses a send larger than the room the host
+/// has left with `STATUS_BUFFER_TOO_SMALL` rather than blocking, so a refused
+/// send is tried again in smaller pieces, then waited out.
 fn send_all(socket: &Socket, bytes: &[u8]) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::STATUS_BUFFER_TOO_SMALL;
     use windows_sys::Win32::Networking::WinSock::{WSAEINTR, WSAENOBUFS, WSAEWOULDBLOCK};
     let mut sent = 0;
+    let mut piece = bytes.len();
     let mut waits = 0u32;
     while sent < bytes.len() {
-        let chunk = &bytes[sent..];
+        let chunk = &bytes[sent..(sent + piece).min(bytes.len())];
         // SAFETY: the range is within `bytes`.
         let rc = unsafe { send(socket.0, chunk.as_ptr(), chunk.len() as i32, 0) };
         if rc > 0 {
@@ -334,10 +340,14 @@ fn send_all(socket: &Socket, bytes: &[u8]) -> std::io::Result<()> {
         let err = wsa_error();
         let is_full = matches!(
             err.raw_os_error(),
-            Some(WSAEWOULDBLOCK | WSAENOBUFS | WSAEINTR)
+            Some(WSAEWOULDBLOCK | WSAENOBUFS | WSAEINTR | STATUS_BUFFER_TOO_SMALL)
         );
         if rc == 0 || !is_full || waits >= SEND_WAITS {
             return Err(err);
+        }
+        if piece > MIN_PIECE {
+            piece = (piece / 2).max(MIN_PIECE);
+            continue;
         }
         waits += 1;
         std::thread::sleep(std::time::Duration::from_millis(u64::from(waits.min(50))));
