@@ -2115,6 +2115,23 @@ async fn depended_addresses(args: &ServeArgs) -> Vec<std::net::IpAddr> {
 /// why the proxy unmaps every source it sees. A host with IPv6 unavailable
 /// falls back to the address as configured rather than leaving allowlist
 /// sandboxes with nowhere to be redirected.
+/// Binds the resolver's socket with `SO_REUSEADDR`, so a wildcard address
+/// shares the port with resolvers that hold it on one address, such as
+/// systemd-resolved on 127.0.0.53 or dnsmasq on a bridge. Each still answers
+/// on its own address. Port 53 needs `CAP_NET_BIND_SERVICE`, so only a
+/// privileged process can bind beside it.
+fn bind_dns(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    tokio::net::UdpSocket::from_std(socket.into())
+}
+
 async fn bind_dual_stack(
     configured: std::net::SocketAddr,
 ) -> std::io::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
@@ -3015,7 +3032,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         // inspects open-mode traffic through its userspace stacks instead.
         redirect: cfg!(target_os = "linux").then(|| sandboxes.inspection_redirect()),
     });
-    match tokio::net::UdpSocket::bind(args.dns_listen).await {
+    match bind_dns(args.dns_listen) {
         Ok(socket) => {
             tracing::info!(listen = %args.dns_listen, upstream = %args.dns_upstream, "dns resolver listening");
             tokio::spawn(resolver.serve(socket));
@@ -3389,6 +3406,20 @@ fn raise_open_files_limit() {
 
 #[cfg(test)]
 mod tests {
+    /// The resolver's wildcard bind succeeds beside a resolver that holds
+    /// the port on one address.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_resolver_binds_beside_a_resolver_on_one_address() {
+        let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        held.set_reuse_address(true).unwrap();
+        held.bind(&std::net::SocketAddr::from(([127, 0, 0, 53], 0)).into())
+            .unwrap();
+        let port = held.local_addr().unwrap().as_socket().unwrap().port();
+
+        super::bind_dns(std::net::SocketAddr::from(([0, 0, 0, 0], port))).unwrap();
+    }
+
     use super::*;
 
     /// A node that would send clients elsewhere to an Access service only

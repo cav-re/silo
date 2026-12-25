@@ -57,6 +57,8 @@ sysinfo = { workspace = true }
 uuid = { workspace = true }
 # fsync error codes and the data directory's free space (statvfs).
 libc = { workspace = true }
+# The resolver's socket sets SO_REUSEADDR before it binds.
+socket2 = "0.6"
 opendal = { version = "0.59.5", default-features = false, features = ["services-s3", "layers-retry", "layers-timeout", "executors-tokio"] }
 opendal-http-transport-reqwest = { version = "0.59.5", default-features = false, features = ["rustls-no-provider"] }
 http = { workspace = true }
