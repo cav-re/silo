@@ -105,6 +105,21 @@ impl Storage {
         Some((capacity, is_low))
     }
 
+    /// This node's disk as admission sees it, `disks` being the sandboxes'
+    /// own; `None` when it cannot be measured.
+    pub(super) async fn disk_capacity(
+        &self,
+        disks: Vec<PathBuf>,
+    ) -> Option<burrow_common::disk::DiskCapacity> {
+        self.disk_admissions
+            .capacity(
+                &self.config.disk_dir(),
+                self.config.disk,
+                self.provisioned(disks).await,
+            )
+            .await
+    }
+
     /// Admits `request_bytes` more disk for `what`, or refuses with
     /// `ResourceExhausted` naming `node` and the shortfall. `disks` are the
     /// sandboxes' own.

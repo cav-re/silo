@@ -121,6 +121,9 @@ message LifetimePolicy {
   // processes rather than booting on the saved disk. Pauses the guest for the
   // memory write, as a fork does.
   bool is_memory_checkpointed = 5;
+  // Keep its state on its node while it is suspended: a node evicting
+  // suspended sandboxes to free disk passes over it.
+  bool is_kept_local = 6;
 }
 
 // How long the snapshots taken of a sandbox stay paid for.
@@ -736,6 +739,10 @@ message Sandbox {
   // `is_access_issued`, in that create's response only: never stored,
   // listed or sent again.
   AccessGrant access = 60;
+  // The node that evicted it, while no node holds it: its next placement
+  // prefers that node, which likely still has its template's image, when it
+  // has room.
+  string evicted_from_node_id = 64;
 }
 
 // One drive's I/O over every VM the sandbox has run. `id` is "rootfs" for
@@ -924,6 +931,17 @@ enum SessionEnd {
   // The VMM died: killed by a signal, the OOM killer among them, or exited
   // with an error.
   SESSION_END_CRASHED = 7;
+}
+
+// Why a node evicted a suspended sandbox's local state.
+enum EvictReason {
+  EVICT_REASON_UNSPECIFIED = 0;
+  // Free disk fell below the node's low watermark.
+  EVICT_REASON_WATERMARK = 1;
+  // A create, restore, resume or adopt on the node needed the disk.
+  EVICT_REASON_ON_DEMAND = 2;
+  // It had been suspended longer than the node's idle age.
+  EVICT_REASON_IDLE = 3;
 }
 
 // A sandbox's saved state, addressable on its own.
@@ -1377,6 +1395,10 @@ enum EventKind {
   // The VM ended because the node could not run the sandbox; `ended_by` is
   // failed.
   EVENT_KIND_FAILED = 17;
+  // The node removed a suspended sandbox's local state, which the object
+  // store holds as it is, and no node holds the sandbox until it resumes;
+  // `evicted_by` says why and `freed_bytes` how much disk it freed.
+  EVENT_KIND_EVICTED = 18;
 }
 
 // One thing that happened to a sandbox, as the node that did it recorded it.
@@ -1415,4 +1437,8 @@ message Event {
   SessionEnd ended_by = 18;
   // The sandbox a fork was made from, on FORKED.
   string source_sandbox_id = 19;
+  // Why the node evicted the sandbox, on EVICTED.
+  EvictReason evicted_by = 20;
+  // Bytes of the node's disk the eviction freed, on EVICTED.
+  uint64 freed_bytes = 21;
 }

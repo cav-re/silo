@@ -71,6 +71,10 @@ pub struct DataKeys {
     /// What [`DataKeys::volume_pins`] answers in tests.
     #[cfg(test)]
     pub test_pins: Mutex<HashMap<String, std::collections::HashSet<u64>>>,
+    /// The sandboxes whose evictions [`DataKeys::evict_sandbox`] refuses in
+    /// tests.
+    #[cfg(test)]
+    pub test_evict_refusals: Mutex<std::collections::HashSet<String>>,
 }
 
 fn is_build(kind: Kind, id: &str) -> bool {
@@ -94,6 +98,8 @@ impl DataKeys {
             builds: burrow_common::datakey::ClusterKey::ephemeral()?,
             #[cfg(test)]
             test_pins: Mutex::default(),
+            #[cfg(test)]
+            test_evict_refusals: Mutex::default(),
         })
     }
 
@@ -106,6 +112,7 @@ impl DataKeys {
             cache: Mutex::default(),
             builds: burrow_common::datakey::ClusterKey::ephemeral().expect("entropy"),
             test_pins: Mutex::default(),
+            test_evict_refusals: Mutex::default(),
         })
     }
 
@@ -423,6 +430,35 @@ impl DataKeys {
                     kind.as_str(),
                     err.message()
                 ))
+            })?;
+        Ok(())
+    }
+
+    /// Asks the orchestrator to take sandbox `id`, which this node holds
+    /// suspended at `generation` with its stored state current, off this node.
+    pub async fn evict_sandbox(&self, id: &str, generation: u64) -> Result<(), Status> {
+        #[cfg(test)]
+        if let Source::Local(_) = &self.source {
+            return match self.test_evict_refusals.lock().unwrap().contains(id) {
+                true => Err(Status::aborted(format!(
+                    "sandbox {id} was placed by another call"
+                ))),
+                false => Ok(()),
+            };
+        }
+        use burrow_proto::node::v1 as nodepb;
+        let (mut client, node_id) = self.client().await?;
+        client
+            .evict_sandbox(nodepb::EvictSandboxRequest {
+                node_id,
+                sandbox_id: id.to_string(),
+                generation,
+            })
+            .await
+            .inspect_err(|err| {
+                if err.code() == tonic::Code::Unavailable {
+                    self.drop_client();
+                }
             })?;
         Ok(())
     }

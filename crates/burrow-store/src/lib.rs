@@ -151,6 +151,12 @@ pub struct EventRow {
     /// The sandbox a `forked` sandbox was made from.
     #[serde(default)]
     pub source_sandbox_id: String,
+    /// A `burrow.common.v1.EvictReason`, on `evicted`.
+    #[serde(default)]
+    pub evicted_by: i32,
+    /// The disk an `evicted` sandbox's node freed.
+    #[serde(default)]
+    pub freed_bytes: u64,
 }
 
 impl From<EventRow> for burrow_proto::common::v1::Event {
@@ -175,6 +181,8 @@ impl From<EventRow> for burrow_proto::common::v1::Event {
             started_by: row.started_by,
             ended_by: row.ended_by,
             source_sandbox_id: row.source_sandbox_id,
+            evicted_by: row.evicted_by,
+            freed_bytes: row.freed_bytes,
         }
     }
 }
@@ -614,6 +622,8 @@ struct EventRaw {
     started_by: i64,
     ended_by: i64,
     source_sandbox_id: String,
+    evicted_by: i64,
+    freed_bytes: i64,
 }
 
 /// A node's events past a point, and the last of them. Each repeats the
@@ -625,7 +635,7 @@ const LAST_NODE_EVENT: &str = "SELECT MAX(node_seq) FROM events WHERE node_id=$1
 
 const EVENT_COLUMNS: &str = "seq, node_id, node_seq, at, sandbox_id, kind, state, detail,
     template, metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib, lessee,
-    started_by, ended_by, source_sandbox_id";
+    started_by, ended_by, source_sandbox_id, evicted_by, freed_bytes";
 
 fn event_row(r: EventRaw) -> EventRow {
     EventRow {
@@ -648,6 +658,8 @@ fn event_row(r: EventRaw) -> EventRow {
         started_by: r.started_by as i32,
         ended_by: r.ended_by as i32,
         source_sandbox_id: r.source_sandbox_id,
+        evicted_by: r.evicted_by as i32,
+        freed_bytes: r.freed_bytes as u64,
     }
 }
 
@@ -989,9 +1001,9 @@ impl Store {
             "INSERT INTO events
                (node_id, node_seq, at, sandbox_id, kind, state, detail, template,
                 metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib, lessee,
-                started_by, ended_by, source_sandbox_id)
+                started_by, ended_by, source_sandbox_id, evicted_by, freed_bytes)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                     $18)
+                     $18, $19, $20)
              ON CONFLICT DO NOTHING
              RETURNING seq",
         )
@@ -1013,6 +1025,8 @@ impl Store {
         .bind(row.started_by as i64)
         .bind(row.ended_by as i64)
         .bind(&row.source_sandbox_id)
+        .bind(row.evicted_by as i64)
+        .bind(row.freed_bytes as i64)
         .fetch_optional(pool)
         .await)?;
         Ok(seq.map_or(0, |(seq,)| seq as u64))
@@ -1337,6 +1351,32 @@ impl Store {
             "UPDATE placements SET node_id='', last_node_id=node_id, record=$4,
                 pending_since_ms=0, missed=0, version=version + 1
              WHERE id=$1 AND node_id=$2 AND generation=$3",
+        )
+        .bind(id)
+        .bind(node_id)
+        .bind(generation)
+        .bind(record)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected()))?;
+        Ok(done == 1)
+    }
+
+    /// Takes a placement off `node_id`, which evicted the sandbox's local
+    /// state, while the store has it there at `generation` with nothing
+    /// pending. Unlike [`Self::unplace_placement`] the node does not take it
+    /// back by listing it again: it has let it go.
+    pub async fn evict_placement(
+        &self,
+        id: &str,
+        node_id: &str,
+        generation: i64,
+        record: &[u8],
+    ) -> Result<bool> {
+        let done = on_pool!(self, pool => sqlx::query(
+            "UPDATE placements SET node_id='', last_node_id='', record=$4, missed=0,
+                version=version + 1
+             WHERE id=$1 AND node_id=$2 AND generation=$3 AND pending_since_ms=0",
         )
         .bind(id)
         .bind(node_id)

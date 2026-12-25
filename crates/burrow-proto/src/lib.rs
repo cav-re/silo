@@ -106,6 +106,18 @@ impl common::v1::EventKind {
             Self::Moved => "moved",
             Self::Forked => "forked",
             Self::Failed => "failed",
+            Self::Evicted => "evicted",
+        }
+    }
+}
+
+impl common::v1::EvictReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::Watermark => "watermark",
+            Self::OnDemand => "on_demand",
+            Self::Idle => "idle",
         }
     }
 }

@@ -1154,6 +1154,7 @@ pub(crate) async fn manager() -> SandboxManager {
             public: Default::default(),
             warm: Default::default(),
             checkpoint_min_secs: 60,
+            eviction: None,
         },
         Arc::new(burrow_proxy::PolicyTable::default()),
         Arc::new(burrow_proxy::Resolutions::default()),
@@ -4171,4 +4172,199 @@ async fn data_disks_are_attached_between_the_root_disk_and_the_volumes() {
     }
     let told = crate::volume::agent_mounts(&volumes, burrow_vmm::Guest::LINUX_DISK, 2);
     assert_eq!(told[0].device, "/dev/vdd");
+}
+
+/// A suspended sandbox whose state is in the store, on a manager evicting
+/// on demand, with its working directory under the manager's data
+/// directory.
+async fn stored_suspended() -> (SandboxManager, Arc<RunningSandbox>) {
+    let mut manager = manager().await;
+    manager.config_mut().object_store = Some(crate::objstore::fake::store(true).await);
+    manager.config_mut().eviction = Some(evict::EvictPolicy {
+        low: evict::Watermark::Percent(1.0),
+        high: evict::Watermark::Percent(2.0),
+        is_on_demand: true,
+        idle: std::time::Duration::ZERO,
+    });
+    let workdir = manager.config.data_dir.join("sandboxes/sbx_a");
+    std::fs::create_dir_all(&workdir).unwrap();
+    for (file, byte) in [
+        (TEMPLATE_KERNEL, 1u8),
+        (TEMPLATE_ROOTFS, 2),
+        ("snapshot.vmstate", 3),
+        ("snapshot.mem", 4),
+        (crate::rootdisk::ROOT_DISK, 5),
+    ] {
+        std::fs::write(workdir.join(file), vec![byte; 64 << 10]).unwrap();
+    }
+    let sandbox = Arc::new(sandbox_in(workdir));
+    {
+        let mut record = sandbox.base_record.lock().unwrap();
+        record.id = "sbx_a".into();
+        record.node_id = "node-a".into();
+    }
+    sandbox.enter_suspended();
+    *sandbox.memory_chain.lock().await = vec!["snapshot.mem".into()];
+    assert!(manager.storage.make_durable(&sandbox).await.unwrap());
+    manager
+        .sandboxes
+        .lock()
+        .await
+        .insert("sbx_a".into(), Arc::clone(&sandbox));
+    (manager, sandbox)
+}
+
+/// An eviction asks the orchestrator first, then removes the sandbox's
+/// files and logs `evicted` with why and what it freed. Its stored state
+/// stays, and restores byte for byte.
+#[tokio::test]
+async fn an_evicted_sandbox_restores_from_the_store_as_it_was() {
+    let (manager, sandbox) = stored_suspended().await;
+    let workdir = sandbox.workdir.clone();
+    let before: Vec<Vec<u8>> = [
+        "snapshot.vmstate",
+        "snapshot.mem",
+        crate::rootdisk::ROOT_DISK,
+    ]
+    .iter()
+    .map(|file| std::fs::read(workdir.join(file)).unwrap())
+    .collect();
+    drop(sandbox);
+
+    let freed = manager
+        .evict("sbx_a", common::EvictReason::Watermark)
+        .await
+        .unwrap();
+    assert!(freed >= 3 * (64 << 10), "{freed}");
+    assert!(manager.sandboxes.lock().await.is_empty());
+    assert!(!workdir.exists());
+    let last = events_of(&manager, "sbx_a").await.pop().unwrap();
+    assert_eq!(last.kind, EVENT_EVICTED as i32);
+    assert_eq!(last.evicted_by, common::EvictReason::Watermark as i32);
+    assert_eq!(last.freed_bytes, freed);
+
+    let store = manager.config.object_store.clone().unwrap();
+    let held = crate::durable::read_manifest(&store, "sbx_a")
+        .await
+        .unwrap()
+        .expect("the stored state outlives the eviction");
+    let dest = manager.config.data_dir.join("restored");
+    let logs = manager.config.data_dir.join("restored-logs");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::create_dir_all(&logs).unwrap();
+    let key = manager.secrets.keys().sandbox_key("sbx_a").await.unwrap();
+    let (chain, hydrator) = crate::durable::stage(
+        &store.sealed(key),
+        &manager.storage.snapshots,
+        &held.manifest,
+        &dest,
+        &logs,
+    )
+    .await
+    .unwrap();
+    if let Some(hydrator) = hydrator {
+        hydrator.wait().await;
+    }
+    assert_eq!(chain.len(), 1);
+    let after: Vec<Vec<u8>> = [
+        "snapshot.vmstate",
+        chain[0].as_str(),
+        crate::rootdisk::ROOT_DISK,
+    ]
+    .iter()
+    .map(|file| std::fs::read(dest.join(file)).unwrap())
+    .collect();
+    assert_eq!(before, after);
+}
+
+/// The orchestrator refusing leaves the sandbox here, whole.
+#[tokio::test]
+async fn a_refused_eviction_keeps_the_sandbox() {
+    let (manager, sandbox) = stored_suspended().await;
+    manager
+        .config
+        .data_keys
+        .test_evict_refusals
+        .lock()
+        .unwrap()
+        .insert("sbx_a".into());
+    assert!(
+        manager
+            .evict("sbx_a", common::EvictReason::Watermark)
+            .await
+            .is_err()
+    );
+    assert!(manager.sandboxes.lock().await.contains_key("sbx_a"));
+    assert!(sandbox.workdir.join("snapshot.mem").exists());
+    assert!(sandbox.durable.is_current());
+}
+
+/// State not current, a fenced sandbox, one kept local and one an
+/// operation is under way on are never evicted.
+#[tokio::test]
+async fn only_a_settled_sandbox_with_current_stored_state_is_evicted() {
+    let (manager, sandbox) = stored_suspended().await;
+    let refused = async || {
+        manager
+            .evict("sbx_a", common::EvictReason::OnDemand)
+            .await
+            .unwrap_err()
+    };
+
+    sandbox.durable.set_fenced(true);
+    refused().await;
+    assert!(manager.eviction_candidates().await.is_empty());
+    sandbox.durable.set_fenced(false);
+
+    let pin = manager.require_settled("sbx_a").unwrap();
+    refused().await;
+    assert!(manager.eviction_candidates().await.is_empty());
+    drop(pin);
+
+    sandbox
+        .base_record
+        .lock()
+        .unwrap()
+        .policy
+        .get_or_insert_default()
+        .lifetime = Some(common::LifetimePolicy {
+        is_kept_local: true,
+        ..Default::default()
+    });
+    refused().await;
+    sandbox.base_record.lock().unwrap().policy = None;
+
+    sandbox.durable.invalidate();
+    refused().await;
+    assert!(manager.eviction_candidates().await.is_empty());
+    assert!(sandbox.workdir.join("snapshot.mem").exists());
+}
+
+/// A sandbox whose upload is still running is a candidate, last, and its
+/// eviction waits for the upload to land.
+#[tokio::test]
+async fn an_eviction_waits_for_an_upload_in_flight() {
+    let (manager, sandbox) = stored_suspended().await;
+    sandbox.durable.invalidate();
+    let uploading = sandbox.durable.upload.lock().await;
+    let candidates = manager.eviction_candidates().await;
+    assert_eq!(candidates.len(), 1);
+    assert!(candidates[0].is_uploading);
+    let evicting = {
+        let manager = manager.clone();
+        tokio::spawn(async move { manager.evict("sbx_a", common::EvictReason::Idle).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!evicting.is_finished());
+    assert!(
+        manager.require_settled("sbx_a").is_err(),
+        "an operation is refused while it is evicted"
+    );
+    sandbox
+        .durable
+        .is_current
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(uploading);
+    evicting.await.unwrap().unwrap();
+    assert!(manager.sandboxes.lock().await.is_empty());
 }

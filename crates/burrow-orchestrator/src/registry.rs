@@ -26,6 +26,10 @@ pub struct Placement {
     /// requirement when it cannot: without one, being on the same node is the
     /// only way members reach each other.
     pub prefer_node: Option<String>,
+    /// The node that evicted the sandbox, which likely still has its
+    /// template's image: preferred among the nodes with room, after
+    /// `prefer_node`.
+    pub evicted_from: Option<String>,
     /// Whether peers can be reached from another node.
     pub is_mesh_available: bool,
     /// What the sandbox will consume, so a node is not handed work it cannot
@@ -685,7 +689,7 @@ pub fn parse_bonus(s: &str) -> Result<f64, String> {
 
 /// How a node ranks for a placement: punctual heartbeats and the peers' node
 /// for every strategy, then what the strategy orders by.
-type Rank = (bool, bool, [i64; 4]);
+type Rank = (bool, bool, bool, [i64; 4]);
 
 fn rank(
     config: &PlacementConfig,
@@ -723,6 +727,7 @@ fn rank(
         entry.is_healthy(),
         // Same node as the peers: no encryption, no extra hop.
         want.prefer_node.as_deref() == Some(entry.info.id.as_str()),
+        want.evicted_from.as_deref() == Some(entry.info.id.as_str()),
         order,
     )
 }
@@ -2818,6 +2823,24 @@ mod tests {
                 .unwrap(),
             "a"
         );
+    }
+
+    /// The node that evicted a sandbox is preferred while it has room, and
+    /// passed over for another when it has none.
+    #[test]
+    fn the_node_that_evicted_a_sandbox_is_preferred_while_it_has_room() {
+        let registry = registry(&[
+            ("a", status(&["t"], &[], 9999)),
+            ("b", status(&["t"], &[], 600)),
+        ]);
+        let want = |mem_mib| Placement {
+            template: "t".into(),
+            evicted_from: Some("b".into()),
+            mem_mib,
+            ..Default::default()
+        };
+        assert_eq!(registry.place_for(&want(256)).unwrap(), "b");
+        assert_eq!(registry.place_for(&want(4096)).unwrap(), "a");
     }
 
     /// Burrow's stand-in for a region: the caller names labels, and only a node

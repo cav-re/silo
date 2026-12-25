@@ -382,6 +382,52 @@ pub struct ServeArgs {
     /// of the filesystem.
     #[arg(long, env = "BURROWD_DISK_RESERVE_MIB")]
     pub disk_reserve_mib: Option<u64>,
+    /// Evict suspended sandboxes' local state to free disk: a suspended
+    /// sandbox whose state in the object store is current has its files here
+    /// removed, keeps its name and record, and its next resume restores it
+    /// from the object store, on this node when it has room. Needs
+    /// --object-store. Off by default: a resume after an eviction restores
+    /// cold from the object store, which is slower than a local resume and
+    /// needs the object store reachable.
+    #[arg(
+        long = "evict-suspended",
+        default_value_t = false,
+        env = "BURROWD_EVICT_SUSPENDED"
+    )]
+    pub is_suspended_evicted: bool,
+    /// With --evict-suspended: free disk on the filesystem sandboxes' disks
+    /// are on below which suspended sandboxes are evicted, a percentage of
+    /// the filesystem (`10%`) or a size (`20g`).
+    #[arg(
+        long,
+        default_value = "10%",
+        value_parser = crate::sandbox::evict::parse_watermark,
+        env = "BURROWD_EVICT_LOW_WATERMARK"
+    )]
+    pub evict_low_watermark: crate::sandbox::evict::Watermark,
+    /// With --evict-suspended: the free disk eviction restores once it
+    /// starts, as a percentage or a size. Never below the low watermark.
+    #[arg(
+        long,
+        default_value = "20%",
+        value_parser = crate::sandbox::evict::parse_watermark,
+        env = "BURROWD_EVICT_HIGH_WATERMARK"
+    )]
+    pub evict_high_watermark: crate::sandbox::evict::Watermark,
+    /// With --evict-suspended: evict suspended sandboxes when a create,
+    /// restore or resume here would be refused for disk, then admit it once
+    /// more.
+    #[arg(
+        long = "evict-on-demand",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        env = "BURROWD_EVICT_ON_DEMAND"
+    )]
+    pub is_evicted_on_demand: bool,
+    /// With --evict-suspended: also evict a sandbox suspended for this many
+    /// seconds, whatever the free disk. 0 never does.
+    #[arg(long, default_value_t = 0, env = "BURROWD_EVICT_IDLE_SECS")]
+    pub evict_idle_secs: u64,
     /// The interface public addresses arrive on. Unset uses the interface the
     /// node reaches each pool's gateway through.
     #[arg(long, env = "BURROWD_PUBLIC_INTERFACE")]
@@ -2444,6 +2490,12 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     // Before anything is opened: a malformed label is a startup error, not a
     // node that comes up unplaceable.
     refuse_plaintext(&args)?;
+    if args.is_suspended_evicted && args.object_store.is_none() {
+        anyhow::bail!(
+            "--evict-suspended needs --object-store: an evicted sandbox resumes from the state \
+             it keeps there"
+        );
+    }
     check_access_reach(args.access_listen, &args.access_advertisement())?;
     let node_tls = configure_tls(&args)?;
     let mut node_info = local_node_info(&args)?;
@@ -2848,6 +2900,14 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             public: public_config(&args),
             warm: warm_policy(&args),
             checkpoint_min_secs: args.checkpoint_min_secs,
+            eviction: args
+                .is_suspended_evicted
+                .then_some(crate::sandbox::evict::EvictPolicy {
+                    low: args.evict_low_watermark,
+                    high: args.evict_high_watermark,
+                    is_on_demand: args.is_evicted_on_demand,
+                    idle: Duration::from_secs(args.evict_idle_secs),
+                }),
             bandwidth,
             disk_io,
         },
@@ -2891,6 +2951,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     {
         let sandboxes = sandboxes.clone();
         tokio::spawn(async move { sandboxes.keep_clocks().await });
+    }
+    {
+        let sandboxes = sandboxes.clone();
+        tokio::spawn(async move { sandboxes.keep_evicting().await });
     }
 
     // Filled in by registration; sandbox records carry it so the orchestrator can

@@ -280,7 +280,7 @@ impl SandboxManager {
         sandbox_id: &str,
         network: common::NetworkPolicy,
     ) -> Result<common::Sandbox, Status> {
-        self.require_settled(sandbox_id)?;
+        let _pin = self.require_settled(sandbox_id)?;
         let sandbox = self.get(sandbox_id).await?;
 
         let previous = {
@@ -334,7 +334,7 @@ impl SandboxManager {
         sandbox_id: &str,
         networks: Vec<common::NetworkMembership>,
     ) -> Result<common::Sandbox, Status> {
-        self.require_settled(sandbox_id)?;
+        let _pin = self.require_settled(sandbox_id)?;
         let sandbox = self.get(sandbox_id).await?;
         let previous = std::mem::replace(
             &mut sandbox
@@ -373,7 +373,7 @@ impl SandboxManager {
         sandbox_id: &str,
         tags: HashMap<String, String>,
     ) -> Result<common::Sandbox, Status> {
-        self.require_settled(sandbox_id)?;
+        let _pin = self.require_settled(sandbox_id)?;
         let sandbox = self.get(sandbox_id).await?;
         sandbox.base_record.lock().unwrap().tags = tags;
         self.persist(&sandbox).await;
@@ -580,7 +580,7 @@ impl SandboxManager {
         exec: Option<common::ExecPolicy>,
         fs: Option<common::FsPolicy>,
     ) -> Result<common::Sandbox, Status> {
-        self.require_settled(sandbox_id)?;
+        let _pin = self.require_settled(sandbox_id)?;
         let sandbox = self.get(sandbox_id).await?;
         apply_access_policy(
             sandbox
@@ -610,7 +610,7 @@ impl SandboxManager {
         lifetimes: Lifetimes,
         check: impl FnOnce(&common::SnapshotPolicy) -> Result<(), Status>,
     ) -> Result<common::Sandbox, Status> {
-        self.require_settled(sandbox_id)?;
+        let _pin = self.require_settled(sandbox_id)?;
         let sandbox = self.get(sandbox_id).await?;
         if lifetimes.checkpoint_secs.is_some_and(|secs| secs > 0) {
             self.require_checkpoint_store()?;
@@ -651,6 +651,9 @@ impl SandboxManager {
             if let Some(memory) = lifetimes.is_memory_checkpointed {
                 lifetime.is_memory_checkpointed = memory;
             }
+            if let Some(kept) = lifetimes.is_kept_local {
+                lifetime.is_kept_local = kept;
+            }
         }
         self.persist(&sandbox).await;
         tracing::info!(sandbox = sandbox_id, "lifetime policy updated");
@@ -665,7 +668,7 @@ impl SandboxManager {
         sandbox_id: &str,
         requested: common::BandwidthPolicy,
     ) -> Result<(common::Sandbox, ResourceChange), Status> {
-        self.require_settled(sandbox_id)?;
+        let _pin = self.require_settled(sandbox_id)?;
         let sandbox = self.get(sandbox_id).await?;
         let current = crate::bandwidth::of(sandbox.base_record.lock().unwrap().policy.as_ref());
         let resolved = self.config.bandwidth.update(&requested, current)?;
@@ -717,7 +720,7 @@ impl SandboxManager {
         sandbox_id: &str,
         requested: common::DiskIoPolicy,
     ) -> Result<(common::Sandbox, ResourceChange), Status> {
-        self.require_settled(sandbox_id)?;
+        let _pin = self.require_settled(sandbox_id)?;
         let sandbox = self.get(sandbox_id).await?;
         let current = crate::diskio::of(sandbox.base_record.lock().unwrap().policy.as_ref());
         let resolved = self
@@ -777,7 +780,7 @@ impl SandboxManager {
         limits: LimitsUpdate,
         boot: bool,
     ) -> Result<(common::Sandbox, ResourcesUpdated), Status> {
-        self.require_settled(id)?;
+        let _pin = self.require_settled(id)?;
         let sandbox = self.get(id).await?;
         if !sandbox.is_running() {
             self.admit_shape(

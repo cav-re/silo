@@ -139,6 +139,12 @@ fn event_detail(event: &common::Event) -> String {
         ended_by.label().to_string()
     } else if !event.source_sandbox_id.is_empty() {
         format!("from {}", event.source_sandbox_id)
+    } else if event.evicted_by() != common::EvictReason::Unspecified {
+        format!(
+            "{}, freed {} MiB",
+            event.evicted_by().label(),
+            event.freed_bytes.div_ceil(1 << 20)
+        )
     } else {
         String::new()
     };
@@ -166,6 +172,8 @@ fn event_json(event: &common::Event) -> serde_json::Value {
         "started_by": label(event.started_by().label()),
         "ended_by": label(event.ended_by().label()),
         "source_sandbox_id": event.source_sandbox_id,
+        "evicted_by": label(event.evicted_by().label()),
+        "freed_bytes": event.freed_bytes,
         "detail": event.detail,
         "template": event.template,
         "tags": event.tags,

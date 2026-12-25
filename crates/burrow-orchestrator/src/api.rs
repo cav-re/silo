@@ -668,6 +668,7 @@ impl ApiService {
         let want = crate::registry::Placement {
             template: build.clone(),
             prefer_node: self.0.sandboxes.node_hosting_networks(&networks),
+            evicted_from: None,
             is_mesh_available: self.0.nodes.is_mesh_available(""),
             vcpus: resources.as_ref().map(|r| r.vcpus).unwrap_or(0).max(1),
             cpus: resources.as_ref().map(|r| r.cpus).unwrap_or(0.0),
@@ -2373,6 +2374,10 @@ impl ApiService {
             .await
             .map_err(|err| Status::unavailable(format!("cannot reach node {target}: {err}")))?;
         self.bring_volumes(&target, &mounts).await?;
+        let sandbox = common::Sandbox {
+            evicted_from_node_id: String::new(),
+            ..sandbox
+        };
         let next = self
             .0
             .sandboxes
@@ -2860,6 +2865,7 @@ impl ApiService {
         crate::registry::Placement {
             template: sandbox.build_digest.clone(),
             prefer_node: self.0.sandboxes.node_hosting_networks(&networks),
+            evicted_from: Some(sandbox.evicted_from_node_id.clone()).filter(|id| !id.is_empty()),
             is_mesh_available: self.0.nodes.is_mesh_available(""),
             vcpus: resources.vcpus.max(1),
             cpus: resources.cpus,
@@ -3549,6 +3555,7 @@ impl Burrow for ApiService {
                 is_evicted_snapshot_kept: req.is_evicted_snapshot_kept,
                 checkpoint_secs: req.checkpoint_secs,
                 is_memory_checkpointed: req.is_memory_checkpointed,
+                is_kept_local: req.is_kept_local,
             })
             .await?
             .into_inner();
@@ -4132,6 +4139,7 @@ impl Burrow for ApiService {
         let want = crate::registry::Placement {
             template: String::new(),
             prefer_node: None,
+            evicted_from: None,
             is_mesh_available: self.0.nodes.is_mesh_available(""),
             vcpus: 1,
             cpus: 0.0,

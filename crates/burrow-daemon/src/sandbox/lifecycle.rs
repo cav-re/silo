@@ -186,7 +186,7 @@ impl SandboxManager {
 
     /// Saves a sandbox's memory and disks and ends its VM.
     pub async fn suspend(&self, id: &str) -> Result<common::Sandbox, Status> {
-        self.require_settled(id)?;
+        let _pin = self.require_settled(id)?;
         let sandbox = self.get(id).await?;
         self.require_vmm(&sandbox).await?;
         let trace = self.trace(Operation::Suspend, &sandbox);
@@ -244,7 +244,7 @@ impl SandboxManager {
     /// disk when its memory was saved by a VMM build this node cannot
     /// restore.
     pub async fn resume(&self, id: &str) -> Result<common::Sandbox, Status> {
-        self.require_settled(id)?;
+        let _pin = self.require_settled(id)?;
         let sandbox = self.get(id).await?;
         if sandbox.is_suspended() && !sandbox.durable.is_fenced() {
             let written = sandbox
@@ -342,7 +342,7 @@ impl SandboxManager {
         // Its disk is already counted; what is checked is that the node is not
         // already past its reserve, where a running guest's writes may fail.
         if !sandbox.is_running() {
-            self.admit_disk(&sandbox.record().node_id, "resume a sandbox", 0)
+            self.admit_disk_evicting(&sandbox.record().node_id, "resume a sandbox", 0)
                 .await?;
         }
         // A suspended sandbox was not charged while it slept when
@@ -458,7 +458,7 @@ impl SandboxManager {
     /// One that cannot be resumed is stopped on what its disk holds, and the
     /// reason says its memory was discarded.
     pub async fn stop(&self, id: &str) -> Result<common::Sandbox, Status> {
-        self.require_settled(id)?;
+        let _pin = self.require_settled(id)?;
         let sandbox = self.get(id).await?;
         self.halt(&sandbox, false).await
     }
@@ -557,7 +557,7 @@ impl SandboxManager {
     /// Boots a stopped sandbox on its existing disks, and on the kernel
     /// `kernel` names.
     pub async fn start(&self, id: &str, kernel: BootKernel) -> Result<common::Sandbox, Status> {
-        self.require_settled(id)?;
+        let _pin = self.require_settled(id)?;
         self.start_now(id, kernel).await
     }
 
@@ -859,7 +859,7 @@ impl SandboxManager {
     /// store does not list here at the generation named, which is kept if
     /// this node holds the sandbox at another by now.
     pub(super) async fn destroy(&self, id: &str, how: Destroy) -> Result<(), Status> {
-        self.require_settled(id)?;
+        let _pin = self.require_settled(id)?;
         self.secrets.keys().forget(id);
         let (detail, unlisted) = match how {
             Destroy::Deleted => ("", None),

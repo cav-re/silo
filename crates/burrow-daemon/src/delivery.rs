@@ -276,6 +276,13 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn evict_sandbox(
+            &self,
+            _: tonic::Request<nodepb::EvictSandboxRequest>,
+        ) -> Result<tonic::Response<nodepb::EvictSandboxResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn push_events(
             &self,
             req: tonic::Request<nodepb::PushEventsRequest>,

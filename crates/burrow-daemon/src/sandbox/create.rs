@@ -410,7 +410,7 @@ impl SandboxManager {
         policy.resources = Some(resources.clone());
         let disk = Admitted {
             _disk: self
-                .admit_disk(&node_id, "create a sandbox", disk_bytes)
+                .admit_disk_evicting(&node_id, "create a sandbox", disk_bytes)
                 .await?,
             _cpu: self.admit_new_cpu(&resources).await?,
         };

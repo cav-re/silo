@@ -73,6 +73,8 @@ impl EventLog {
             started_by: event.started_by,
             ended_by: event.ended_by,
             source_sandbox_id: event.source_sandbox_id.clone(),
+            evicted_by: event.evicted_by,
+            freed_bytes: event.freed_bytes,
         };
         event.node_seq = event.seq;
         event.node_id = node_id.to_string();

@@ -937,6 +937,43 @@ impl NodeRegistry for NodeRegistryService {
         Ok(Response::new(nodepb::VolumePinsResponse { pins }))
     }
 
+    async fn evict_sandbox(
+        &self,
+        req: Request<nodepb::EvictSandboxRequest>,
+    ) -> Result<Response<nodepb::EvictSandboxResponse>, Status> {
+        let caller =
+            nodeauth::authenticate(self.0.sandboxes.store(), &self.0.node_keys, req.metadata())
+                .await?;
+        let req = req.into_inner();
+        caller.require(&req.node_id)?;
+        let node_id = caller.node_id;
+        let id = req.sandbox_id;
+        let (stored, _) = self
+            .0
+            .sandboxes
+            .store()
+            .stored_and_claims(Kind::Sandbox.as_str(), &id)
+            .await
+            .map_err(|err| Status::unavailable(format!("reading where it is stored: {err}")))?;
+        if stored.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "no node's prefix holds sandbox {id}'s stored state"
+            )));
+        }
+        let info = self.0.nodes.info(&node_id).unwrap_or_default();
+        self.0
+            .sandboxes
+            .evict(&id, &node_id, req.generation as i64, &info)
+            .await?;
+        tracing::info!(
+            sandbox = id,
+            node_id,
+            generation = req.generation,
+            "sandbox evicted; its state is in the object store"
+        );
+        Ok(Response::new(nodepb::EvictSandboxResponse {}))
+    }
+
     async fn data_keys(
         &self,
         req: Request<nodepb::DataKeysRequest>,

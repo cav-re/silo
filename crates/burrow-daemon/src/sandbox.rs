@@ -25,6 +25,7 @@ use burrow_proto::api::v1::{LimitsOutcome, ResourceChange, ResourceOutcome};
 
 mod adopt;
 mod create;
+pub(crate) mod evict;
 mod fork;
 mod install;
 mod leases;
@@ -388,6 +389,9 @@ pub struct NodeConfig {
     /// The shortest interval a sandbox's checkpoints are taken at, whatever
     /// its policy asks, so no tenant can hammer the object store.
     pub checkpoint_min_secs: u64,
+    /// When suspended sandboxes' local state is evicted (`--evict-suspended`);
+    /// `None` never.
+    pub eviction: Option<evict::EvictPolicy>,
 }
 
 /// How VMMs are jailed on this node.
@@ -675,6 +679,7 @@ const EVENT_AGENT_READY: common::EventKind = common::EventKind::AgentReady;
 const EVENT_STOPPED: common::EventKind = common::EventKind::Stopped;
 const EVENT_DELETED: common::EventKind = common::EventKind::Deleted;
 const EVENT_MOVED: common::EventKind = common::EventKind::Moved;
+const EVENT_EVICTED: common::EventKind = common::EventKind::Evicted;
 /// The detail of the `moved` event the node a sandbox leaves logs.
 const DETAIL_RELEASED: &str = "released";
 
@@ -685,9 +690,19 @@ pub(crate) struct Fact {
     started_by: common::SessionStart,
     ended_by: common::SessionEnd,
     source_sandbox_id: String,
+    evicted_by: common::EvictReason,
+    freed_bytes: u64,
 }
 
 impl Fact {
+    fn evicted(by: common::EvictReason, freed_bytes: u64) -> Self {
+        Self {
+            evicted_by: by,
+            freed_bytes,
+            ..Self::default()
+        }
+    }
+
     fn started(by: common::SessionStart) -> Self {
         Self {
             started_by: by,
@@ -1172,6 +1187,7 @@ pub struct Lifetimes {
     pub is_evicted_snapshot_kept: Option<bool>,
     pub checkpoint_secs: Option<u64>,
     pub is_memory_checkpointed: Option<bool>,
+    pub is_kept_local: Option<bool>,
 }
 
 /// What became of each field of a resources update, `None` for a field not
@@ -2381,6 +2397,11 @@ pub struct SandboxManager {
     creating: Arc<Mutex<HashMap<String, u64>>>,
     /// Ids whose root disk is being replaced; see [`Self::require_settled`].
     recreating: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The operations under way on each sandbox, and the sandboxes being
+    /// evicted; see [`Self::require_settled`].
+    pins: Arc<std::sync::Mutex<Pins>>,
+    /// Held across an eviction pass, so two do not pick the same victims.
+    eviction_pass: Arc<tokio::sync::Mutex<()>>,
     /// The node's slot caps and the VMs starting against them.
     slots: crate::slots::Slots,
     /// Tailcat servers for the sandboxes shared here.
@@ -2455,6 +2476,38 @@ pub struct SandboxManager {
     /// Each sandbox's operation under way, its latest and its latest slow
     /// one; see [`crate::opreport`].
     reports: Arc<crate::opreport::Reports>,
+}
+
+/// The operations under way on each sandbox, and the sandboxes being
+/// evicted, which take none.
+#[derive(Default)]
+struct Pins {
+    held: HashMap<String, usize>,
+    evicting: std::collections::HashSet<String>,
+}
+
+/// An operation under way on a sandbox, or its eviction, until dropped.
+#[must_use]
+pub(crate) struct Pin {
+    pins: Arc<std::sync::Mutex<Pins>>,
+    id: String,
+    is_evicting: bool,
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let mut pins = self.pins.lock().unwrap();
+        if self.is_evicting {
+            pins.evicting.remove(&self.id);
+            return;
+        }
+        if let Some(count) = pins.held.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                pins.held.remove(&self.id);
+            }
+        }
+    }
 }
 
 /// A sandbox recovery found on disk and could not bring back: its record,
@@ -2742,6 +2795,8 @@ impl SandboxManager {
             stats: Default::default(),
             creating: Arc::new(Mutex::new(HashMap::new())),
             recreating: Default::default(),
+            pins: Default::default(),
+            eviction_pass: Default::default(),
             slots: crate::slots::Slots::new(slot_caps),
             store,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3076,6 +3131,8 @@ impl SandboxManager {
             started_by: fact.started_by as i32,
             ended_by: fact.ended_by as i32,
             source_sandbox_id: fact.source_sandbox_id,
+            evicted_by: fact.evicted_by as i32,
+            freed_bytes: fact.freed_bytes,
         };
         let seq = match self.store.append_event(&row).await {
             Ok(seq) => seq,
@@ -3996,7 +4053,9 @@ impl SandboxManager {
 
     /// This node's disk as admission sees it, logging loudly while free disk
     /// is under the reserve with sandboxes here. `None` when the data
-    /// directory cannot be measured.
+    /// directory cannot be measured. A node evicting on demand counts what
+    /// it could evict as free, so placement still sends it what eviction
+    /// would make room for.
     pub async fn disk_status(&self) -> Option<(burrow_common::disk::DiskCapacity, bool)> {
         let (disks, running) = {
             let sandboxes = self.sandboxes.lock().await;
@@ -4004,7 +4063,13 @@ impl SandboxManager {
             let running = sandboxes.values().filter(|s| s.is_running()).count();
             (disks, running)
         };
-        self.storage.disk_status(disks, running).await
+        let (mut capacity, is_low) = self.storage.disk_status(disks, running).await?;
+        if self.config.eviction.is_some_and(|p| p.is_on_demand) {
+            let (free, provisioned) = self.evictable_bytes().await;
+            capacity.free_bytes = capacity.free_bytes.saturating_add(free);
+            capacity.provisioned_bytes = capacity.provisioned_bytes.saturating_sub(provisioned);
+        }
+        Some((capacity, is_low))
     }
 
     /// Admits `request_bytes` more disk for `what`, or refuses with
@@ -4021,6 +4086,26 @@ impl SandboxManager {
             .await
     }
 
+    /// [`Self::admit_disk`] for a create, restore or resume, which a refusal
+    /// for disk evicts suspended sandboxes for and admits once more, when
+    /// the node evicts on demand.
+    async fn admit_disk_evicting(
+        &self,
+        node: &str,
+        what: &str,
+        request_bytes: u64,
+    ) -> Result<crate::diskcap::Admitted, Status> {
+        match self.admit_disk(node, what, request_bytes).await {
+            Err(refused)
+                if refused.code() == tonic::Code::ResourceExhausted
+                    && self.evict_for_admission(request_bytes).await =>
+            {
+                self.admit_disk(node, what, request_bytes).await
+            }
+            admitted => admitted,
+        }
+    }
+
     /// Every disk file the sandboxes here hold.
     async fn disk_files(&self) -> Vec<PathBuf> {
         self.sandboxes
@@ -4032,16 +4117,52 @@ impl SandboxManager {
     }
 
     /// Refuses a call that would change a sandbox while its root disk is
-    /// being replaced: the recreate holds both the old and the new instance,
-    /// and puts one of them back in place when it ends.
+    /// being replaced, the recreate holding both the old and the new instance
+    /// and putting one of them back in place when it ends, or while it is
+    /// being evicted. What it returns pins the sandbox, which eviction passes
+    /// over, until dropped.
     #[allow(clippy::result_large_err)]
-    fn require_settled(&self, id: &str) -> Result<(), Status> {
-        match self.recreating.lock().unwrap().contains(id) {
-            true => Err(Status::aborted(format!(
+    fn require_settled(&self, id: &str) -> Result<Pin, Status> {
+        if self.recreating.lock().unwrap().contains(id) {
+            return Err(Status::aborted(format!(
                 "sandbox {id} is being recreated; try again once that finishes"
-            ))),
-            false => Ok(()),
+            )));
         }
+        let mut pins = self.pins.lock().unwrap();
+        if pins.evicting.contains(id) {
+            return Err(Status::aborted(format!(
+                "sandbox {id} is being evicted to the object store; try again once that finishes"
+            )));
+        }
+        *pins.held.entry(id.to_string()).or_default() += 1;
+        Ok(Pin {
+            pins: Arc::clone(&self.pins),
+            id: id.to_string(),
+            is_evicting: false,
+        })
+    }
+
+    /// Whether an operation is under way on `id`, or it is being evicted.
+    fn is_pinned(&self, id: &str) -> bool {
+        let pins = self.pins.lock().unwrap();
+        pins.held.contains_key(id) || pins.evicting.contains(id)
+    }
+
+    /// Marks `id` as being evicted, refusing every operation on it until
+    /// what it returns is dropped, unless one is under way.
+    #[allow(clippy::result_large_err)]
+    fn begin_eviction(&self, id: &str) -> Result<Pin, Status> {
+        let mut pins = self.pins.lock().unwrap();
+        if pins.held.contains_key(id) || !pins.evicting.insert(id.to_string()) {
+            return Err(Status::aborted(format!(
+                "sandbox {id} has an operation under way"
+            )));
+        }
+        Ok(Pin {
+            pins: Arc::clone(&self.pins),
+            id: id.to_string(),
+            is_evicting: true,
+        })
     }
 
     pub async fn get(&self, id: &str) -> Result<Arc<RunningSandbox>, Status> {

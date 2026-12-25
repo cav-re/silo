@@ -134,6 +134,7 @@ pub async fn run(mut client: Client, command: ConfigCommand) -> anyhow::Result<(
             keep_evicted_snapshots,
             checkpoint_secs,
             checkpoint_memory,
+            keep_local,
         } => {
             let sandbox = client
                 .update_lifetime(api::UpdateLifetimeRequest {
@@ -146,6 +147,7 @@ pub async fn run(mut client: Client, command: ConfigCommand) -> anyhow::Result<(
                     is_evicted_snapshot_kept: keep_evicted_snapshots,
                     checkpoint_secs,
                     is_memory_checkpointed: checkpoint_memory,
+                    is_kept_local: keep_local,
                 })
                 .await?
                 .into_inner();
@@ -285,6 +287,10 @@ pub enum ConfigCommand {
         /// guest's processes rather than booting on its disk.
         #[arg(long)]
         checkpoint_memory: Option<bool>,
+        /// Whether its state stays on its node while it is suspended, which
+        /// a node evicting suspended sandboxes to free disk passes over.
+        #[arg(long)]
+        keep_local: Option<bool>,
     },
     /// Change a sandbox's vCPUs, memory, root disk and host limits.
     ///

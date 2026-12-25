@@ -103,7 +103,7 @@ impl SandboxManager {
         snapshot_id: String,
         expiration_secs: u64,
     ) -> Result<common::Snapshot, Status> {
-        self.require_settled(sandbox_id)?;
+        let _pin = self.require_settled(sandbox_id)?;
         crate::snapshot::validate_id(&snapshot_id)?;
         let sandbox = self.get(sandbox_id).await?;
         let is_disk_only = sandbox.guest_os().profile().is_disk_only_snapshot;
@@ -499,7 +499,7 @@ impl SandboxManager {
         memory: &SavedMemory,
     ) -> Result<common::Sandbox, Status> {
         let began = std::time::Instant::now();
-        self.require_settled(source_id)?;
+        let _pin = self.require_settled(source_id)?;
         let source = self.get(source_id).await?;
         if source.guest_os().os().is_machine() {
             return self
@@ -729,7 +729,7 @@ impl SandboxManager {
         self.admit_memory(cap(from.mem_mib), cap(to.mem_mib))?;
         Ok(Admitted {
             _disk: self
-                .admit_disk(
+                .admit_disk_evicting(
                     node_id,
                     what,
                     u64::from(to.disk_mib.saturating_sub(from.disk_mib)) * burrow_common::disk::MIB,
@@ -1024,7 +1024,7 @@ impl SandboxManager {
         };
         let disk = Admitted {
             _disk: self
-                .admit_disk(
+                .admit_disk_evicting(
                     &node_id,
                     what,
                     u64::from(resources.disk_mib) * burrow_common::disk::MIB + data_bytes,

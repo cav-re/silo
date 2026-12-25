@@ -1376,6 +1376,7 @@ impl NodeService for NodeApi {
                     is_evicted_snapshot_kept: req.is_evicted_snapshot_kept,
                     checkpoint_secs: req.checkpoint_secs,
                     is_memory_checkpointed: req.is_memory_checkpointed,
+                    is_kept_local: req.is_kept_local,
                 },
                 validate_retention,
             )

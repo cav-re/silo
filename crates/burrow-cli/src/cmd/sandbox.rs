@@ -505,6 +505,10 @@ pub struct CreateFlags {
     /// guest's processes. Pauses the guest for the memory write.
     #[arg(long = "checkpoint-memory", requires = "checkpoint_secs")]
     is_memory_checkpointed: bool,
+    /// Keep the sandbox's state on its node while it is suspended: a node
+    /// evicting suspended sandboxes to free disk passes over it.
+    #[arg(long = "keep-local")]
+    is_kept_local: bool,
     /// Mount a volume, as `name:/path` or `name:/path:ro`, or a tmpfs as
     /// `tmpfs:/path[:size=512m][:mode=1777]`. Repeatable. A sandbox that
     /// mounts a volume is placed on the node holding it, or brings a durable
@@ -597,6 +601,7 @@ impl CreateFlags {
             || self.keep_last_snapshots != 0
             || self.is_evicted_snapshots_kept
             || self.checkpoint_secs != 0
+            || self.is_kept_local
             || !self.mounts.is_empty()
             || !self.tags.is_empty()
             || !self.node_labels.is_empty()
@@ -643,6 +648,7 @@ pub fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxRe
         is_evicted_snapshots_kept: keep_evicted_snapshots,
         checkpoint_secs,
         is_memory_checkpointed,
+        is_kept_local,
         mounts,
         tags,
         // Published after the sandbox exists, by its caller: the create RPC
@@ -697,6 +703,7 @@ pub fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxRe
                 suspended_ttl_secs,
                 checkpoint_secs,
                 is_memory_checkpointed,
+                is_kept_local,
             }),
             snapshots: Some(common::SnapshotPolicy {
                 expiration_secs: snapshot_expiration_secs,
@@ -1084,6 +1091,12 @@ pub fn print_config(sandbox: &common::Sandbox) {
             );
         }
     }
+    if policy
+        .lifetime
+        .is_some_and(|lifetime| lifetime.is_kept_local)
+    {
+        field("keep-local", "yes, never evicted while suspended");
+    }
     if let Some(checkpoint) = display_checkpoint(sandbox) {
         field("checkpoint", &checkpoint);
     }
@@ -1214,6 +1227,8 @@ fn shape_value(value: u64, default: u64) -> String {
 /// its latest suspend is in the object store, and the store alone for one no
 /// node holds, which the next start places.
 ///
+/// One a node evicted names that node, which its next resume prefers.
+///
 /// A running sandbox with a checkpoint shows `+ckpt` and its age; one whose
 /// node was lost shows the checkpoint it recovers from, which is how much of
 /// it survived.
@@ -1228,6 +1243,10 @@ fn display_node(sandbox: &common::Sandbox) -> String {
         (false, false, true) => format!("{} +ckpt {}", sandbox.node_id, age()),
         (false, false, false) => sandbox.node_id.clone(),
         (true, _, true) => format!("{} ckpt, {} ago", checkpoint_kind(sandbox), age()),
+        (true, _, false) if !sandbox.evicted_from_node_id.is_empty() => format!(
+            "object store, evicted from {}",
+            sandbox.evicted_from_node_id
+        ),
         (true, _, false) => "object store".to_string(),
     }
 }
@@ -1322,6 +1341,7 @@ pub fn sandbox_json(sandbox: &common::Sandbox) -> String {
             "suspended_ttl_secs": lifetime.suspended_ttl_secs,
             "checkpoint_secs": lifetime.checkpoint_secs,
             "checkpoint_memory": lifetime.is_memory_checkpointed,
+            "keep_local": lifetime.is_kept_local,
         },
         "checkpoint": match sandbox.checkpoint_at_unix_ms {
             0 => serde_json::Value::Null,
@@ -1385,6 +1405,7 @@ pub fn sandbox_json(sandbox: &common::Sandbox) -> String {
             .map(|(key, value)| serde_json::json!({ "key": key, "value": value }))
             .collect::<Vec<_>>(),
     });
+    doc["evicted_from_node"] = sandbox.evicted_from_node_id.clone().into();
     let fields = doc.as_object_mut().expect("an object");
     fields.insert(
         "memory_discarded".into(),
@@ -1706,6 +1727,7 @@ mod tests {
                 is_evicted_snapshots_kept: false,
                 checkpoint_secs: 0,
                 is_memory_checkpointed: false,
+                is_kept_local: false,
                 mounts: vec![],
                 ips: vec![],
                 max_lifetime_secs: 0,

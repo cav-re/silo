@@ -908,6 +908,63 @@ impl SandboxRegistry {
         Ok(sandbox)
     }
 
+    /// Takes a suspended sandbox off `node_id`, which is evicting its local
+    /// state, while the store has it there at `generation` with nothing
+    /// pending. It is kept as a write-off keeps it, stamped with the node it
+    /// left, which its next placement prefers.
+    pub async fn evict(
+        &self,
+        id: &str,
+        node_id: &str,
+        generation: i64,
+        info: &common::NodeInfo,
+    ) -> Result<common::Sandbox, Status> {
+        let row = self
+            .store
+            .get_placement(id)
+            .await
+            .map_err(unavailable)?
+            .filter(|row| row.node_id == node_id && row.generation == generation)
+            .ok_or_else(|| {
+                Status::aborted(format!(
+                    "sandbox {id} is not on node {node_id} at generation {generation}"
+                ))
+            })?;
+        let sandbox = decode(&row.record)
+            .filter(|s| s.state == common::SandboxState::Suspended as i32 && s.is_durable)
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "sandbox {id} is not recorded suspended in the object store"
+                ))
+            })?;
+        let mut kept = kept_unplaced(sandbox, node_id, info).expect("suspended in the store");
+        kept.evicted_from_node_id = node_id.to_string();
+        kept.state_reason = format!(
+            "evicted from node {node_id} to free its disk; its state is in the object store, and \
+             a resume places it"
+        );
+        if !self
+            .store
+            .evict_placement(id, node_id, generation, &encode(&kept))
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(Status::aborted(format!(
+                "sandbox {id} was placed or changed by another call"
+            )));
+        }
+        let mut cache = self.cache.lock().unwrap();
+        self.cached(
+            &mut cache,
+            id,
+            Some(Placed {
+                sandbox: kept.clone(),
+                generation,
+            }),
+        );
+        Ok(kept)
+    }
+
     /// Deletes a sandbox: its row and its claims, which frees its name on
     /// every replica at once. Returns what the row held, `None` when there
     /// was none. Whatever node still holds it destroys it when told, or at
@@ -1733,6 +1790,53 @@ mod tests {
         assert!(out.destroy.is_empty());
         assert_eq!(out.replaced, ["sbx_a"]);
         assert_eq!(registry.node_of("sbx_a").as_deref(), Some("n1"));
+    }
+
+    /// An evicted sandbox is unplaced, stamped with the node that evicted
+    /// it, and a heartbeat from that node still listing it does not take it
+    /// back: the node has let it go, and is told to destroy any copy.
+    #[tokio::test]
+    async fn an_evicted_sandbox_stays_unplaced_until_placed_again() {
+        let registry = SandboxRegistry::in_memory().await;
+        with_node(&registry, "n1").await;
+        let suspended = common::Sandbox {
+            state: common::SandboxState::Suspended as i32,
+            ..sandbox("sbx_a", "n1")
+        };
+        settled(&registry, suspended.clone()).await;
+        let info = common::NodeInfo::default();
+        let refused = registry.evict("sbx_a", "n1", 1, &info).await.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            tonic::Code::FailedPrecondition,
+            "not durable"
+        );
+
+        registry
+            .update(common::Sandbox {
+                is_durable: true,
+                ..suspended
+            })
+            .await;
+        for (node, generation) in [("n2", 1), ("n1", 2)] {
+            let refused = registry
+                .evict("sbx_a", node, generation, &info)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::Aborted, "{node} {generation}");
+        }
+        let evicted = registry.evict("sbx_a", "n1", 1, &info).await.unwrap();
+        assert_eq!(evicted.node_id, "");
+        assert_eq!(evicted.evicted_from_node_id, "n1");
+        assert!(evicted.state_reason.contains("object store"));
+        assert_eq!(registry.node_of("sbx_a").as_deref(), Some(""));
+
+        let out = beat(&registry, "n1", 1, &[("sbx_a", 1)]).await;
+        assert!(out.replaced.is_empty());
+        assert_eq!(destroyed(&out), [("sbx_a", 1)]);
+        let (held, generation) = registry.placed("sbx_a").await.unwrap();
+        assert_eq!((held.node_id.as_str(), generation), ("", 1));
+        assert!(registry.evict("sbx_a", "n1", 1, &info).await.is_err());
     }
 
     async fn settled(registry: &SandboxRegistry, sandbox: common::Sandbox) {

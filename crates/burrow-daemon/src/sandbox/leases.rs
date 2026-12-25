@@ -604,10 +604,31 @@ impl SandboxManager {
         }
     }
 
+    /// Holds `id` as let go of here until what it returns is dropped, which
+    /// its teardown does once it finishes: an adopt of it back here waits for
+    /// that, or the teardown would take the returning sandbox's directory and
+    /// lease too.
+    pub(super) fn hold_releasing(&self, id: &str) -> Releasing {
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let held = Arc::clone(&gate)
+            .try_lock_owned()
+            .expect("a new gate is free");
+        self.releasing
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), Arc::clone(&gate));
+        Releasing {
+            releasing: Arc::clone(&self.releasing),
+            id: id.to_string(),
+            gate,
+            _held: held,
+        }
+    }
+
     /// Suspends a sandbox, makes sure its state is in the store, and lets go
     /// of it here.
     pub async fn release(&self, id: &str) -> Result<common::Sandbox, Status> {
-        self.require_settled(id)?;
+        let _pin = self.require_settled(id)?;
         if self.config.object_store.is_none() {
             return Err(Status::failed_precondition(
                 "this node has no object store to move sandboxes through",
@@ -709,30 +730,37 @@ impl SandboxManager {
         self.emit(&sandbox, EVENT_MOVED, DETAIL_RELEASED).await;
         // Behind the response: the sandbox is out of the map and its state is
         // in the store, so the node adopting it has nothing to wait for here.
-        let gate = Arc::new(tokio::sync::Mutex::new(()));
-        let held = Arc::clone(&gate)
-            .try_lock_owned()
-            .expect("a new gate is free");
-        self.releasing
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), Arc::clone(&gate));
+        let releasing = self.hold_releasing(id);
         let manager = self.clone();
         let released = id.to_string();
         tokio::spawn(async move {
             if let Err(err) = manager.tear_down(sandbox).await {
                 tracing::warn!(sandbox = released, %err, "could not fully release a moved sandbox");
             }
-            drop(held);
-            let mut releasing = manager.releasing.lock().unwrap();
-            if releasing
-                .get(&released)
-                .is_some_and(|held| Arc::ptr_eq(held, &gate))
-            {
-                releasing.remove(&released);
-            }
+            drop(releasing);
         });
         tracing::info!(sandbox = id, "sandbox released to the object store");
         Ok(record)
+    }
+}
+
+/// A sandbox let go of here, until its teardown finishes.
+pub(super) struct Releasing {
+    releasing:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    id: String,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    _held: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for Releasing {
+    fn drop(&mut self) {
+        let mut releasing = self.releasing.lock().unwrap();
+        if releasing
+            .get(&self.id)
+            .is_some_and(|held| Arc::ptr_eq(held, &self.gate))
+        {
+            releasing.remove(&self.id);
+        }
     }
 }

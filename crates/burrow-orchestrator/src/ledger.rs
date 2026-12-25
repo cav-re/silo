@@ -78,8 +78,14 @@ fn kind(event: &EventRow) -> EventKind {
     EventKind::try_from(event.kind).unwrap_or_default()
 }
 
+/// Whether the node let go of the sandbox to the object store: released for
+/// a move, or evicted.
 fn is_released(event: &EventRow) -> bool {
-    kind(event) == EventKind::Moved && event.detail == DETAIL_RELEASED
+    match kind(event) {
+        EventKind::Moved => event.detail == DETAIL_RELEASED,
+        EventKind::Evicted => true,
+        _ => false,
+    }
 }
 
 fn effect(event: &EventRow) -> Effect {

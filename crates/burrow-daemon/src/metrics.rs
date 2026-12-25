@@ -159,6 +159,33 @@ pub fn record_create(path: &'static str, cold_reason: &'static str) {
         );
 }
 
+/// A suspended sandbox's local state evicted, why, and the disk it freed.
+pub fn record_eviction(reason: &'static str, freed_bytes: u64) {
+    static EVICTIONS: std::sync::OnceLock<(
+        opentelemetry::metrics::Counter<u64>,
+        opentelemetry::metrics::Counter<u64>,
+    )> = std::sync::OnceLock::new();
+    let (evictions, freed) = EVICTIONS.get_or_init(|| {
+        let meter = opentelemetry::global::meter("burrowd");
+        (
+            meter
+                .u64_counter("burrow.node.evictions_count")
+                .with_description(
+                    "Suspended sandboxes whose local state was evicted, by why: watermark, \
+                     on_demand or idle",
+                )
+                .build(),
+            meter
+                .u64_counter("burrow.node.evicted_bytes")
+                .with_description("Disk freed by evicting suspended sandboxes, by why")
+                .build(),
+        )
+    });
+    let reason = [KeyValue::new("reason", reason)];
+    evictions.add(1, &reason);
+    freed.add(freed_bytes, &reason);
+}
+
 /// How the node's object-store collector is faring. A collector that cannot
 /// finish a pass deletes nothing, so the store grows until it can.
 const MAX_ERROR_BYTES: usize = 512;
