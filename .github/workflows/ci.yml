@@ -42,8 +42,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # The node's tests boot fake VMMs in their own PID and network
+      # namespaces, as every VMM is jailed, which takes root. Only the test
+      # binaries run as root; the build does not.
       - name: Test
         run: cargo test --workspace
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
 
       # The SDKs carry their own copies of the .proto files, since they are
       # published and cannot reach into this workspace.
