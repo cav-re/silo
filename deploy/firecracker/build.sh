@@ -10,10 +10,10 @@
 # Dependencies are fetched as the fork's Cargo.lock pins them.
 #
 # Firecracker reports the release's version followed by
-# -burrow.<count>+<commit>: the number of commits in the series and the first
-# 8 hex digits of the tagged commit, which the tarball carries in
-# src/firecracker/cav-commit. A snapshot restores only under the version that
-# wrote it.
+# -burrow.<count>+<commit>.snapshot.<format>: the number of commits in the
+# series, the first 8 hex digits of the tagged commit, which the tarball
+# carries in src/firecracker/cav-commit, and the snapshot format the build
+# writes and reads. A snapshot restores only under a version of the same format.
 set -eu
 src=$1
 tag=$2
@@ -34,6 +34,6 @@ install -m 0755 "build/cargo_target/$target/release/jailer" "$out/jailer"
 
 reported=$("$out/firecracker" --version | head -n 1)
 case "$reported" in
-  *"-$expected") echo "$reported" ;;
-  *) echo "built $reported, expected a version ending -$expected" >&2; exit 1 ;;
+  *"-$expected.snapshot."[0-9]*) echo "$reported" ;;
+  *) echo "built $reported, expected a version ending -$expected.snapshot.<format>" >&2; exit 1 ;;
 esac
