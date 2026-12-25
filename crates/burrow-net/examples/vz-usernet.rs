@@ -106,7 +106,8 @@ mod macos {
         };
         let audit = AuditLog::new(dir.join("egress.jsonl"), None).observed(Arc::new(
             |event: &EgressEvent| {
-                println!("{}", serde_json::to_string(event).unwrap_or_default());
+                let record = burrow_proto::audit::Record::from(event.clone());
+                println!("{}", serde_json::to_string(&record).unwrap_or_default());
             },
         ));
         let node = Arc::new(Node {
