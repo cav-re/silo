@@ -26,6 +26,7 @@ import type {
   CreateOptions,
   DrainOptions,
   EventKind,
+  EvictReason,
   EventsOptions,
   GetOptions,
   GetOrCreateOptions,
@@ -410,7 +411,10 @@ const EVENT_KINDS: readonly EventKind[] = [
   "moved",
   "forked",
   "failed",
+  "evicted",
 ];
+
+const EVICT_REASONS: readonly EvictReason[] = ["watermark", "on_demand", "idle"];
 
 const AUDIT_KINDS: readonly AuditKind[] = [
   "egress",
@@ -581,6 +585,8 @@ export class Burrow {
         startedBy: causeOf(raw.startedBy, "SESSION_START_", SESSION_STARTS),
         endedBy: causeOf(raw.endedBy, "SESSION_END_", SESSION_ENDS),
         sourceSandboxId: raw.sourceSandboxId ?? "",
+        evictedBy: causeOf(raw.evictedBy, "EVICT_REASON_", EVICT_REASONS),
+        freedBytes: Number(raw.freedBytes ?? 0),
         detail: raw.detail ?? "",
         template: raw.template ?? "",
         tags: raw.tags ?? {},

@@ -1308,6 +1308,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         snapshot_evicted_kept: Optional[bool] = None,
         checkpoint_secs: Optional[int] = None,
         checkpoint_memory: Optional[bool] = None,
+        keep_local: Optional[bool] = None,
     ) -> SandboxInfo:
         """Moves the clocks the sandbox is measured against, and how long its
         snapshots are kept.
@@ -1328,6 +1329,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
                 is_evicted_snapshot_kept=snapshot_evicted_kept,
                 checkpoint_secs=checkpoint_secs,
                 is_memory_checkpointed=checkpoint_memory,
+                is_kept_local=keep_local,
             ),
         )
 

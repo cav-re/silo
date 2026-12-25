@@ -88,6 +88,7 @@ export type {
   DisplayResolution,
   DrainOptions,
   EventKind,
+  EvictReason,
   EventsOptions,
   ExecOptions,
   ExecPolicy,

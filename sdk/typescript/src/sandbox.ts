@@ -1857,6 +1857,7 @@ export class Sandbox {
         suspendedTtlSecs: options.suspendedTtlSecs,
         checkpointSecs: options.checkpointSecs,
         isMemoryCheckpointed: options.checkpointMemory,
+        isKeptLocal: options.keepLocal,
         snapshotExpirationSecs: options.snapshots?.expirationSecs,
         snapshotKeepLast: options.snapshots?.keepLast,
         isEvictedSnapshotKept: options.snapshots?.keepEvicted,

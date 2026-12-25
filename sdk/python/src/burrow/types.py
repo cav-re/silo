@@ -142,6 +142,9 @@ class LifetimePolicy:
     # Capture memory in each checkpoint as well, so a recovery resumes the
     # guest's processes rather than booting on its disk.
     checkpoint_memory: bool = False
+    # Keep the sandbox's state on its node while it is suspended: a node
+    # evicting suspended sandboxes to free disk passes over it.
+    keep_local: bool = False
 
 
 @dataclass
@@ -910,7 +913,9 @@ class LifecycleEvent:
     node_seq: int
     at: datetime
     sandbox_id: str
-    # "created", "forked", "suspended", "resumed", "stopped", "started" (a
+    # "created", "forked", "suspended", "resumed", "evicted" (the node removed
+    # a suspended sandbox's local state, kept in the object store), "stopped",
+    # "started" (a
     # cold boot or a restore from a fork or a snapshot), "failed" (a VM the
     # node could not run), "moved" on each node a move passes, "agent_ready",
     # "deleted", "snapshot_created", "recovered" for each sandbox a node found
@@ -943,6 +948,11 @@ class LifecycleEvent:
     tx_bytes: int
     vcpus: int
     memory_mib: int
+    # Why the node evicted the sandbox on "evicted": "watermark", "on_demand"
+    # or "idle"; "" otherwise.
+    evicted_by: str = ""
+    # The node's disk the eviction freed, on "evicted".
+    freed_bytes: int = 0
 
 
 @dataclass

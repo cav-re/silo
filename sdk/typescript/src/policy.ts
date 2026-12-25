@@ -464,6 +464,7 @@ export function toLifetimePolicy(options: LifetimeOptions = {}): any {
     suspendedTtlSecs: options.suspendedTtlSecs ?? 0,
     checkpointSecs: options.checkpointSecs ?? 0,
     isMemoryCheckpointed: options.checkpointMemory ?? false,
+    isKeptLocal: options.keepLocal ?? false,
   };
 }
 
@@ -474,6 +475,7 @@ export function fromLifetimePolicy(raw: any): LifetimePolicy {
     suspendedTtlSecs: Number(raw?.suspendedTtlSecs ?? 0),
     checkpointSecs: Number(raw?.checkpointSecs ?? 0),
     checkpointMemory: Boolean(raw?.isMemoryCheckpointed),
+    keepLocal: Boolean(raw?.isKeptLocal),
   };
 }
 

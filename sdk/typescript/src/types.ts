@@ -305,6 +305,11 @@ export interface LifetimeOptions {
    * the memory write.
    */
   checkpointMemory?: boolean;
+  /**
+   * Keep the sandbox's state on its node while it is suspended: a node
+   * evicting suspended sandboxes to free disk passes over it.
+   */
+  keepLocal?: boolean;
 }
 
 export type LifetimePolicy = Required<LifetimeOptions>;
@@ -1780,7 +1785,11 @@ export type EventKind =
   | "moved"
   | "forked"
   | "failed"
+  | "evicted"
   | "unknown";
+
+/** Why a node evicted a suspended sandbox's local state. */
+export type EvictReason = "watermark" | "on_demand" | "idle" | "unknown";
 
 /**
  * One thing that happened to a sandbox, from the fleet's lifecycle log.
@@ -1804,6 +1813,10 @@ export interface LifecycleEvent {
   endedBy: SessionEnd | null;
   /** The sandbox a `forked` sandbox was made from; `""` otherwise. */
   sourceSandboxId: string;
+  /** Why the node evicted the sandbox, on `evicted`; `null` otherwise. */
+  evictedBy: EvictReason | null;
+  /** The node's disk the eviction freed, on `evicted`. */
+  freedBytes: number;
   /**
    * Free text: `lost` for a VM a node found gone on restart, `snapshot:<id>`
    * for a sandbox created from a snapshot, the snapshot a `snapshot_created`

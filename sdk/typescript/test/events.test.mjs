@@ -65,6 +65,8 @@ test("events maps the request and each row", async () => {
       startedBy: "boot",
       endedBy: null,
       sourceSandboxId: "",
+      evictedBy: null,
+      freedBytes: 0,
       detail: "",
       template: "python",
       tags: { team: "ml" },

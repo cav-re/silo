@@ -382,6 +382,7 @@ def to_lifetime(lifetime: LifetimePolicy) -> common_pb2.LifetimePolicy:
         suspended_ttl_secs=lifetime.suspended_ttl_secs,
         checkpoint_secs=lifetime.checkpoint_secs,
         is_memory_checkpointed=lifetime.checkpoint_memory,
+        is_kept_local=lifetime.keep_local,
     )
 
 
@@ -392,6 +393,7 @@ def from_lifetime(raw: common_pb2.LifetimePolicy) -> LifetimePolicy:
         suspended_ttl_secs=raw.suspended_ttl_secs,
         checkpoint_secs=raw.checkpoint_secs,
         checkpoint_memory=raw.is_memory_checkpointed,
+        keep_local=raw.is_kept_local,
     )
 
 

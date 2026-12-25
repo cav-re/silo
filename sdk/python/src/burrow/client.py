@@ -596,6 +596,8 @@ class Burrow:
                 tx_bytes=raw.tx_bytes,
                 vcpus=raw.vcpus,
                 memory_mib=raw.mem_mib,
+                evicted_by=label(common_pb2.EvictReason, raw.evicted_by, "EVICT_REASON_"),
+                freed_bytes=raw.freed_bytes,
             )
 
     def usage(
