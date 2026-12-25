@@ -33,10 +33,13 @@ pub trait FrameSource {
     async fn resize(&self, width: u32, height: u32) -> std::io::Result<()>;
 }
 
+/// Messages from a display held before its reader stops reading.
+const RECEIVED_BACKLOG: usize = 256;
+
 /// A display read through its VM's socket.
 pub struct SocketSource {
     sender: Sender,
-    received: mpsc::UnboundedReceiver<std::io::Result<Received>>,
+    received: mpsc::Receiver<std::io::Result<Received>>,
     frame: Option<Arc<Frame>>,
     preferred: (u32, u32),
 }
@@ -52,14 +55,16 @@ impl SocketSource {
         .map_err(std::io::Error::other)??;
         let sender = client.sender()?;
         let preferred = client.preferred_mode();
-        let (tx, received) = mpsc::unbounded_channel();
+        // Bounded, so a guest that draws faster than the frames are taken
+        // waits on its own socket rather than growing burrowd's memory.
+        let (tx, received) = mpsc::channel(RECEIVED_BACKLOG);
         std::thread::Builder::new()
             .name("display-reader".into())
             .spawn(move || {
                 loop {
                     let message = client.recv();
                     let is_end = message.is_err();
-                    if tx.send(message).is_err() || is_end {
+                    if tx.blocking_send(message).is_err() || is_end {
                         return;
                     }
                 }

@@ -39,6 +39,15 @@ pub async fn connect(
         .map(|(client, _)| client)
 }
 
+/// What the agent may send on one call, and on the connection, before
+/// burrowd reads it: HTTP/2 flow control holds the rest in the guest.
+const STREAM_WINDOW: u32 = 2 << 20;
+const CONNECTION_WINDOW: u32 = 8 << 20;
+/// The most header and trailer bytes the agent may send on one call.
+const MAX_HEADER_LIST: u32 = 32 << 10;
+/// Streams the agent may reset before the connection is dropped.
+const MAX_RESET_STREAMS: usize = 64;
+
 /// Connects, and says when the guest's vsock listener accepted.
 ///
 /// That instant is guest wake; the gRPC HTTP/2 handshake that follows it is
@@ -69,6 +78,11 @@ async fn connect_timed(
         .timeout(timeout)
         .http2_keep_alive_interval(timeout)
         .keep_alive_timeout(timeout)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .http2_max_header_list_size(MAX_HEADER_LIST)
+        .http2_max_concurrent_reset_streams(MAX_RESET_STREAMS)
+        .http2_max_local_error_reset_streams(MAX_RESET_STREAMS)
         .connect_with_connector(service_fn(move |_: Uri| {
             let guest = guest.clone();
             let recorder = recorder.clone();
@@ -394,10 +408,23 @@ pub fn generate_password() -> std::io::Result<String> {
     }
 }
 
+/// The capabilities an agent names, as many and as long as any agent names:
+/// they are kept for the sandbox's life.
+pub fn features(mut named: Vec<String>) -> Vec<String> {
+    named.retain(|feature| feature.len() <= 64);
+    named.truncate(256);
+    named
+}
+
+/// The most of a command's output [`run_to_completion`] keeps: its end,
+/// which is where a failure says why.
+const FINISHED_OUTPUT_TAIL: usize = 64 << 10;
+
 /// What a command run to completion left behind.
 pub struct Finished {
     pub exit_code: i32,
-    /// stdout and stderr interleaved as they arrived.
+    /// stdout and stderr interleaved as they arrived, the last
+    /// [`FINISHED_OUTPUT_TAIL`] bytes of them.
     pub output: Vec<u8>,
 }
 
@@ -422,7 +449,11 @@ pub async fn run_to_completion(
     while let Some(msg) = stream.next().await {
         match msg?.output {
             Some(guestpb::exec_output::Output::Stdout(bytes))
-            | Some(guestpb::exec_output::Output::Stderr(bytes)) => finished.output.extend(bytes),
+            | Some(guestpb::exec_output::Output::Stderr(bytes)) => {
+                finished.output.extend(bytes);
+                let over = finished.output.len().saturating_sub(FINISHED_OUTPUT_TAIL);
+                finished.output.drain(..over);
+            }
             Some(guestpb::exec_output::Output::ExitCode(code)) => finished.exit_code = code,
             _ => {}
         }

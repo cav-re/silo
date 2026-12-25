@@ -20,6 +20,22 @@ use tokio::sync::broadcast;
 /// Frames a follower may fall behind by before it rereads from the log.
 const LIVE_BACKLOG: usize = 1024;
 
+/// Command logs one sandbox keeps, and how many of them may be open for
+/// commands still running. The guest names each command on its feed, so
+/// without these it could start logs, and hold their files open, without end.
+const MAX_LOGS: usize = 4096;
+const MAX_OPEN: usize = 256;
+
+/// What a sandbox's command logs may hold.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Limits {
+    /// How each command's log rotates when the command asks for none.
+    pub rotation: Rotation,
+    /// Bytes every log of one sandbox may take on disk together; 0 is no
+    /// limit. Output past it is dropped, and each command's exit still kept.
+    pub sandbox_max_bytes: u64,
+}
+
 /// A frame as it was written, for followers.
 #[derive(Clone)]
 pub struct Live {
@@ -31,6 +47,7 @@ pub struct Live {
 pub struct CommandLogs {
     dir: PathBuf,
     rotation: Rotation,
+    max_bytes: u64,
     state: Mutex<State>,
     live: broadcast::Sender<Live>,
     /// The task draining the guest's feed into these logs, while one runs.
@@ -52,6 +69,12 @@ struct State {
     /// Set once the sandbox is gone from this node, so a feed still draining
     /// cannot write into, or recreate, a directory being removed.
     is_closed: bool,
+    /// Bytes the logs take on disk, at least: counted up as frames are
+    /// written, and measured again when it reaches the limit.
+    used: u64,
+    /// The limit was reached and measured: output is dropped until logs are
+    /// removed.
+    is_full: bool,
 }
 
 /// Where a follower starts.
@@ -63,12 +86,12 @@ pub struct Follow {
 }
 
 impl CommandLogs {
-    /// Logs kept in `dir`, rotating as `rotation` says for a command that did
-    /// not ask for its own.
-    pub fn new(dir: &Path, rotation: Rotation) -> Self {
+    /// Logs kept in `dir`, within `limits`.
+    pub fn new(dir: &Path, limits: Limits) -> Self {
         Self {
             dir: dir.to_path_buf(),
-            rotation,
+            rotation: limits.rotation,
+            max_bytes: limits.sandbox_max_bytes,
             state: Mutex::default(),
             live: broadcast::channel(LIVE_BACKLOG).0,
             feed: Mutex::default(),
@@ -86,6 +109,7 @@ impl CommandLogs {
                         if log.has_exit() {
                             log.close();
                         }
+                        state.used += log.bytes_on_disk();
                         state.logs.insert(id, log);
                     }
                     Err(err) => tracing::warn!(command = id, %err, "could not read a command log"),
@@ -127,6 +151,23 @@ impl CommandLogs {
         if state.is_closed {
             return;
         }
+        let is_exit = matches!(output, Frame::Exit { .. });
+        if !is_exit && self.is_full(&mut state) {
+            return;
+        }
+        let is_new = !state.logs.contains_key(&frame.command_id);
+        if is_new
+            && (state.logs.len() >= MAX_LOGS
+                || state.logs.values().filter(|log| !log.has_exit()).count() >= MAX_OPEN)
+        {
+            tracing::warn!(
+                command = frame.command_id,
+                logs = state.logs.len(),
+                "the sandbox holds as many command logs as it may; this command's output is not kept"
+            );
+            return;
+        }
+        let len = output.len() as u64;
         let log = match state.logs.entry(frame.command_id.clone()) {
             std::collections::hash_map::Entry::Occupied(held) => held.into_mut(),
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -141,10 +182,12 @@ impl CommandLogs {
                 }
             }
         };
-        let is_exit = matches!(output, Frame::Exit { .. });
         let written = log.append(frame.at, &output);
         if is_exit {
             log.close();
+        }
+        if written {
+            state.used += len;
         }
         if written {
             let _ = self.live.send(Live {
@@ -153,6 +196,26 @@ impl CommandLogs {
                 frame: output,
             });
         }
+    }
+
+    /// Whether the logs have reached the sandbox's limit, measuring what
+    /// they hold on disk once the running count says they may have.
+    fn is_full(&self, state: &mut State) -> bool {
+        if self.max_bytes == 0 || state.used < self.max_bytes {
+            return false;
+        }
+        if !state.is_full {
+            state.used = state.logs.values().map(Log::bytes_on_disk).sum();
+            state.is_full = state.used >= self.max_bytes;
+            if state.is_full {
+                tracing::warn!(
+                    dir = %self.dir.display(),
+                    bytes = state.used,
+                    "the sandbox's command logs are full; further output is not kept"
+                );
+            }
+        }
+        state.is_full
     }
 
     /// Starts following command `id` from output offset `from`: what the log
@@ -181,14 +244,18 @@ impl CommandLogs {
     /// Removes the logs of `ids`, returning the bytes freed.
     pub fn remove(&self, ids: &[String]) -> u64 {
         let mut state = self.state();
-        ids.iter()
+        let freed: u64 = ids
+            .iter()
             .filter_map(|id| state.logs.remove(id))
             .map(|log| {
                 let freed = log.bytes_on_disk();
                 log.remove();
                 freed
             })
-            .sum()
+            .sum();
+        state.used = state.used.saturating_sub(freed);
+        state.is_full = false;
+        freed
     }
 
     /// Removes every log. A cold boot starts the guest's ids over, and an old
@@ -198,6 +265,8 @@ impl CommandLogs {
         for (_, log) in state.logs.drain() {
             log.remove();
         }
+        state.used = 0;
+        state.is_full = false;
     }
 
     /// Stops writing for good: the sandbox is leaving this node.
@@ -386,7 +455,7 @@ mod tests {
     fn a_feed_resent_after_a_reconnect_is_written_once() {
         use guestpb::feed_frame::Output;
         let dir = scratch("resent");
-        let logs = CommandLogs::new(dir.as_path(), Rotation::default());
+        let logs = CommandLogs::new(dir.as_path(), Limits::default());
         logs.append(frame("cmd_1", 0, Output::Stdout(b"hello ".to_vec())));
         logs.append(frame("cmd_1", 0, Output::Stdout(b"hello world".to_vec())));
         logs.append(frame(
@@ -398,7 +467,7 @@ mod tests {
         assert_eq!(logs.exit_logged("cmd_1"), Some(true));
 
         // A node that restarts reads the logs back.
-        let reread = CommandLogs::new(dir.as_path(), Rotation::default());
+        let reread = CommandLogs::new(dir.as_path(), Limits::default());
         assert_eq!(reread.positions()[0].logged, 11);
         assert_eq!(reread.exit_logged("cmd_1"), Some(true));
     }
@@ -407,7 +476,7 @@ mod tests {
     fn an_id_that_is_not_the_guests_is_not_written() {
         use guestpb::feed_frame::Output;
         let dir = scratch("foreign");
-        let logs = CommandLogs::new(dir.as_path(), Rotation::default());
+        let logs = CommandLogs::new(dir.as_path(), Limits::default());
         logs.append(frame("../x", 0, Output::Stdout(b"x".to_vec())));
         assert!(logs.positions().is_empty());
     }
@@ -416,7 +485,7 @@ mod tests {
     fn a_closed_store_writes_nothing() {
         use guestpb::feed_frame::Output;
         let dir = scratch("closed");
-        let logs = CommandLogs::new(&dir.as_path().join("gone"), Rotation::default());
+        let logs = CommandLogs::new(&dir.as_path().join("gone"), Limits::default());
         logs.close();
         logs.append(frame("cmd_1", 0, Output::Stdout(b"x".to_vec())));
         assert!(!dir.as_path().join("gone").exists());
@@ -431,7 +500,7 @@ mod tests {
         let exit = |code| Output::Exit(guestpb::FeedExit { code, signal: 0 });
         let dir = scratch("fork-source");
         let child = scratch("fork-child");
-        let logs = CommandLogs::new(dir.as_path(), Rotation::default());
+        let logs = CommandLogs::new(dir.as_path(), Limits::default());
         logs.append(frame("cmd_1", 0, Output::Stdout(b"done".to_vec())));
         logs.append(frame("cmd_1", 4, exit(7)));
         logs.append(frame("cmd_2", 0, Output::Stdout(b"before".to_vec())));
@@ -440,7 +509,7 @@ mod tests {
         logs.append(frame("cmd_2", 12, exit(0)));
         logs.copy_to(&child).unwrap();
 
-        let forked = CommandLogs::new(&child, Rotation::default());
+        let forked = CommandLogs::new(&child, Limits::default());
         assert_eq!(forked.exit_logged("cmd_1"), Some(true));
         assert_eq!(forked.held_bytes("cmd_1"), 4);
         assert_eq!(forked.exit_logged("cmd_2"), Some(false));
@@ -455,7 +524,7 @@ mod tests {
         logs.clear_checkpoint();
         let whole = scratch("fork-whole");
         logs.copy_to(&whole).unwrap();
-        let copied = CommandLogs::new(&whole, Rotation::default());
+        let copied = CommandLogs::new(&whole, Limits::default());
         assert_eq!(copied.held_bytes("cmd_2"), 12);
         assert_eq!(copied.exit_logged("cmd_2"), Some(true));
     }
@@ -464,7 +533,7 @@ mod tests {
     /// The feed waiting on it is ended, or no other could start.
     #[tokio::test]
     async fn a_stopped_feed_makes_way_for_the_next() {
-        let logs = CommandLogs::new(&scratch("feed"), Rotation::default());
+        let logs = CommandLogs::new(&scratch("feed"), Limits::default());
         let started = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let start = || {
             let started = std::sync::Arc::clone(&started);
@@ -484,10 +553,42 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_cannot_fill_the_node_with_logs() {
+        use guestpb::feed_frame::Output;
+        let logs = CommandLogs::new(
+            &scratch("full"),
+            Limits {
+                rotation: Rotation::default(),
+                sandbox_max_bytes: 1000,
+            },
+        );
+        for at in (0..2000).step_by(100) {
+            logs.append(frame("cmd_1", at, Output::Stdout(vec![b'x'; 100])));
+        }
+        assert_eq!(logs.held_bytes("cmd_1"), 1000);
+        logs.append(frame(
+            "cmd_1",
+            2000,
+            Output::Exit(guestpb::FeedExit { code: 3, signal: 0 }),
+        ));
+        assert_eq!(logs.exit_logged("cmd_1"), Some(true));
+        logs.remove(&["cmd_1".into()]);
+        logs.append(frame("cmd_2", 0, Output::Stdout(vec![b'y'; 10])));
+        assert_eq!(logs.held_bytes("cmd_2"), 10);
+
+        let many = CommandLogs::new(&scratch("many"), Limits::default());
+        for n in 0..MAX_OPEN + 10 {
+            many.append(frame(&format!("cmd_{n}"), 0, Output::Stdout(b"a".to_vec())));
+        }
+        assert_eq!(many.held_bytes(&format!("cmd_{}", MAX_OPEN - 1)), 1);
+        assert_eq!(many.held_bytes(&format!("cmd_{MAX_OPEN}")), 0);
+    }
+
+    #[test]
     fn pruning_frees_the_logs() {
         use guestpb::feed_frame::Output;
         let dir = scratch("pruned");
-        let logs = CommandLogs::new(dir.as_path(), Rotation::default());
+        let logs = CommandLogs::new(dir.as_path(), Limits::default());
         logs.append(frame("cmd_1", 0, Output::Stdout(vec![b'x'; 100])));
         assert!(logs.remove(&["cmd_1".into()]) > 100);
         assert!(Log::ids_in(&dir).is_empty());

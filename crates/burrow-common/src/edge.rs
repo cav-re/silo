@@ -600,6 +600,8 @@ pub async fn respond<S: AsyncWrite + Unpin>(
         400 => "Bad Request",
         404 => "Not Found",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Error",
     };
     let body = format!("{message}\n");

@@ -222,18 +222,28 @@ pub struct ServeArgs {
     /// `slow_operation` event. 0 reports every operation.
     #[arg(long, default_value_t = crate::opreport::DEFAULT_THRESHOLD.as_secs(), env = "BURROW_SLOW_OPERATION_SECS")]
     pub slow_operation_secs: u64,
-    /// Default size a command's output log rotates at, as Docker's
-    /// `max-size`; unset keeps every byte. An exec may ask for its own.
-    #[arg(long, value_parser = burrow_common::cmdlog::parse_size, env = "BURROW_COMMAND_LOG_MAX_SIZE")]
-    pub command_log_max_size: Option<u64>,
-    /// Log files kept once rotating, as Docker's `max-file`.
+    /// Size a command's output log rotates at, as Docker's `max-size`; 0
+    /// keeps every byte. An exec may ask for less.
     #[arg(
         long,
-        default_value_t = 1,
-        requires = "command_log_max_size",
-        env = "BURROW_COMMAND_LOG_MAX_FILES"
+        default_value = "128m",
+        value_parser = parse_size_or_zero,
+        env = "BURROW_COMMAND_LOG_MAX_SIZE"
     )]
+    pub command_log_max_size: u64,
+    /// Log files kept once rotating, as Docker's `max-file`.
+    #[arg(long, default_value_t = 1, env = "BURROW_COMMAND_LOG_MAX_FILES")]
     pub command_log_max_files: u32,
+    /// What every command log of one sandbox may take on the node's disk
+    /// together; 0 is no limit. Output past it is not kept, though each
+    /// command's exit still is, until logs are pruned.
+    #[arg(
+        long,
+        default_value = "1g",
+        value_parser = parse_size_or_zero,
+        env = "BURROW_COMMAND_LOG_SANDBOX_MAX_SIZE"
+    )]
+    pub command_log_sandbox_max_size: u64,
     /// Where the node's resolver listens. Must cover every sandbox's gateway
     /// address, which is why it binds all interfaces.
     #[arg(long, default_value = "0.0.0.0:53")]
@@ -1057,6 +1067,14 @@ fn public_config(args: &ServeArgs) -> crate::publicip::PublicConfig {
         new_per_sec: args.ingress_new_per_sec,
         kbytes_per_sec: args.ingress_kbytes_per_sec,
         ..Default::default()
+    }
+}
+
+/// A size as Docker writes one, or 0 for no limit.
+fn parse_size_or_zero(value: &str) -> Result<u64, String> {
+    match value.trim() {
+        "0" => Ok(0),
+        value => burrow_common::cmdlog::parse_size(value),
     }
 }
 
@@ -2839,9 +2857,12 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             is_console_verbose: args.guest_console_verbose,
             min_agent_timeout: Duration::from_secs(args.agent_timeout),
             slow_operation_threshold: Duration::from_secs(args.slow_operation_secs),
-            command_log_rotation: burrow_common::cmdlog::Rotation {
-                max_bytes: args.command_log_max_size.unwrap_or(0),
-                max_files: args.command_log_max_files,
+            command_log_rotation: crate::cmdlogs::Limits {
+                rotation: burrow_common::cmdlog::Rotation {
+                    max_bytes: args.command_log_max_size,
+                    max_files: args.command_log_max_files,
+                },
+                sandbox_max_bytes: args.command_log_sandbox_max_size,
             },
             cgroup_root: Some(args.cgroup_root.clone()),
             is_resource_limits_required: !args.is_unlimited_resources_allowed,
@@ -3225,6 +3246,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
                         sandboxes: sandboxes.clone(),
                         domain: args.edge_domain.clone(),
                         trusted_proxies,
+                        connections: Default::default(),
                     })
                     .serve(listener),
                 );

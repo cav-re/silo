@@ -46,6 +46,69 @@ pub struct NodeEdge {
     /// is the only safe default: anything else has to be an operator saying
     /// that this edge is unreachable except through those addresses.
     pub trusted_proxies: Vec<Cidr>,
+    pub connections: Connections,
+}
+
+/// Connections the edge relays at once, in all and to one sandbox. A guest
+/// that answers slowly holds each one until the idle timeout, so without
+/// these its clients could hold the node's sockets and memory without end.
+const MAX_CONNECTIONS: usize = 4096;
+const MAX_SANDBOX_CONNECTIONS: usize = 256;
+/// How long a guest has to accept a forwarded connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The connections being relayed, in all and per sandbox.
+#[derive(Default)]
+pub struct Connections(Arc<std::sync::Mutex<(usize, std::collections::HashMap<String, usize>)>>);
+
+/// One connection counted in [`Connections`] until it is dropped.
+struct Held {
+    connections: Arc<std::sync::Mutex<(usize, std::collections::HashMap<String, usize>)>>,
+    sandbox: Option<String>,
+}
+
+impl Connections {
+    fn take(&self) -> Option<Held> {
+        let mut held = self.0.lock().unwrap();
+        if held.0 >= MAX_CONNECTIONS {
+            return None;
+        }
+        held.0 += 1;
+        Some(Held {
+            connections: Arc::clone(&self.0),
+            sandbox: None,
+        })
+    }
+}
+
+impl Held {
+    /// Counts the connection against `sandbox` too, unless it is at its
+    /// limit.
+    fn to(&mut self, sandbox: &str) -> bool {
+        let mut held = self.connections.lock().unwrap();
+        let count = held.1.entry(sandbox.to_string()).or_default();
+        if *count >= MAX_SANDBOX_CONNECTIONS {
+            return false;
+        }
+        *count += 1;
+        self.sandbox = Some(sandbox.to_string());
+        true
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut held = self.connections.lock().unwrap();
+        held.0 -= 1;
+        if let Some(sandbox) = &self.sandbox
+            && let Some(count) = held.1.get_mut(sandbox)
+        {
+            *count -= 1;
+            if *count == 0 {
+                held.1.remove(sandbox);
+            }
+        }
+    }
 }
 
 impl NodeEdge {
@@ -58,16 +121,25 @@ impl NodeEdge {
                     continue;
                 }
             };
+            let Some(held) = self.connections.take() else {
+                tracing::debug!(%peer, "node edge at its connection limit");
+                continue;
+            };
             let edge = Arc::clone(&self);
             tokio::spawn(async move {
-                if let Err(err) = edge.handle(stream, peer.ip()).await {
+                if let Err(err) = edge.handle(stream, peer.ip(), held).await {
                     tracing::debug!(%err, "node edge connection ended");
                 }
             });
         }
     }
 
-    async fn handle(&self, mut client: TcpStream, peer: std::net::IpAddr) -> std::io::Result<()> {
+    async fn handle(
+        &self,
+        mut client: TcpStream,
+        peer: std::net::IpAddr,
+        mut held: Held,
+    ) -> std::io::Result<()> {
         // Routed before the sandbox is looked up, so a head that cannot be
         // forwarded does not first wake a suspended sandbox.
         let forward = match route(&mut client, peer, &self.domain, &self.trusted_proxies).await? {
@@ -77,6 +149,14 @@ impl NodeEdge {
             }
         };
 
+        if !held.to(&forward.target.sandbox_id) {
+            return respond(
+                &mut client,
+                503,
+                "the sandbox has as many connections open as it may",
+            )
+            .await;
+        }
         let guest = match self.resolve(&forward.target).await {
             Ok(guest) => guest,
             Err(Refusal { status, message }) => {
@@ -84,7 +164,11 @@ impl NodeEdge {
             }
         };
 
-        let mut upstream = TcpStream::connect(guest).await?;
+        let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(guest)).await
+        {
+            Ok(connected) => connected?,
+            Err(_) => return respond(&mut client, 504, "the sandbox did not accept the connection").await,
+        };
         upstream.write_all(&forward.head).await?;
 
         tracing::debug!(
@@ -362,6 +446,32 @@ impl Refusal {
 mod tests {
     use super::*;
 
+    #[test]
+    fn connections_are_held_to_their_limits_and_given_back() {
+        let connections = Connections::default();
+        let mut held: Vec<Held> = (0..MAX_SANDBOX_CONNECTIONS)
+            .map(|_| {
+                let mut one = connections.take().unwrap();
+                assert!(one.to("sbx-a"));
+                one
+            })
+            .collect();
+        let mut more = connections.take().unwrap();
+        assert!(!more.to("sbx-a"));
+        assert!(more.to("sbx-b"));
+        held.push(more);
+        while held.len() < MAX_CONNECTIONS {
+            held.push(connections.take().unwrap());
+        }
+        assert!(connections.take().is_none());
+        held.clear();
+        let mut again = connections.take().unwrap();
+        assert!(again.to("sbx-a"));
+        drop(again);
+        assert_eq!(connections.0.lock().unwrap().0, 0);
+        assert!(connections.0.lock().unwrap().1.is_empty());
+    }
+
     /// A node edge serving no sandboxes: enough for the answers that never
     /// reach a guest.
     async fn empty_edge(domain: &str) -> Arc<NodeEdge> {
@@ -369,6 +479,7 @@ mod tests {
             sandboxes: crate::sandbox::tests::manager().await,
             domain: domain.into(),
             trusted_proxies: Vec::new(),
+            connections: Default::default(),
         })
     }
 

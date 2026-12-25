@@ -288,7 +288,7 @@ pub struct NodeConfig {
     /// `--slow-operation-secs`: past it, an operation is reported as slow.
     pub slow_operation_threshold: std::time::Duration,
     /// How a command's log rotates when its exec does not say.
-    pub command_log_rotation: burrow_common::cmdlog::Rotation,
+    pub command_log_rotation: crate::cmdlogs::Limits,
     /// cgroup2 mount point; `None` disables resource limits entirely.
     pub cgroup_root: Option<PathBuf>,
     pub is_resource_limits_required: bool,

@@ -39,6 +39,10 @@ const UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// resolver down for every sandbox on the node.
 const MAX_INFLIGHT_FORWARDS: usize = 256;
 
+/// Of those, the most one source may hold, so a sandbox whose queries time
+/// out upstream cannot take every slot from the others.
+const MAX_SOURCE_FORWARDS: usize = 32;
+
 /// Sustained queries per second one sandbox may forward, and the burst it may
 /// do it in.
 ///
@@ -68,9 +72,43 @@ struct Bucket {
 #[derive(Default)]
 struct Limits {
     buckets: std::sync::Mutex<std::collections::HashMap<IpAddr, Bucket>>,
+    forwarding: std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>,
+}
+
+/// A forward `source` has in flight, given back when dropped.
+struct Forwarding<'a> {
+    limits: &'a Limits,
+    source: IpAddr,
+}
+
+impl Drop for Forwarding<'_> {
+    fn drop(&mut self) {
+        let mut forwarding = self.limits.forwarding.lock().unwrap();
+        if let Some(count) = forwarding.get_mut(&self.source) {
+            *count -= 1;
+            if *count == 0 {
+                forwarding.remove(&self.source);
+            }
+        }
+    }
 }
 
 impl Limits {
+    /// One more forward for `source`, unless it has [`MAX_SOURCE_FORWARDS`]
+    /// in flight.
+    fn forwarding(&self, source: IpAddr) -> Option<Forwarding<'_>> {
+        let mut forwarding = self.forwarding.lock().unwrap();
+        let count = forwarding.entry(source).or_default();
+        if *count >= MAX_SOURCE_FORWARDS {
+            return None;
+        }
+        *count += 1;
+        Some(Forwarding {
+            limits: self,
+            source,
+        })
+    }
+
     /// Whether `source` may forward one more query now.
     fn allow(&self, source: IpAddr) -> bool {
         let now = std::time::Instant::now();
@@ -246,7 +284,13 @@ impl Resolver {
             // DNS says the name has no address of that kind.
             Some(rcode_response(query, RCODE_NOERROR))
         } else if decision.is_allowed() {
-            self.forward(query, &budget.forwards).await
+            match budget.limits.forwarding(source_ip) {
+                Some(_held) => self.forward(query, &budget.forwards).await,
+                None => {
+                    tracing::debug!(%source_ip, "dns forward refused: the source has too many in flight");
+                    None
+                }
+            }
         } else {
             // REFUSED rather than a forged NXDOMAIN: the name may well exist,
             // and saying so is the honest answer to "you may not ask".
@@ -885,6 +929,20 @@ mod tests {
         // 12 header + (1+1)+(1+1)+(1+8) labels + 1 root + 4 = 30
         assert_eq!(question_end(&query), Some(query.len()));
         assert_eq!(question_end(&[0u8; 12]), None);
+    }
+
+    #[test]
+    fn one_source_holds_only_its_share_of_the_forwards() {
+        let limits = Limits::default();
+        let noisy = IpAddr::from([10, 99, 0, 6]);
+        let held: Vec<_> = (0..MAX_SOURCE_FORWARDS)
+            .map(|_| limits.forwarding(noisy).unwrap())
+            .collect();
+        assert!(limits.forwarding(noisy).is_none());
+        assert!(limits.forwarding(IpAddr::from([10, 99, 0, 10])).is_some());
+        drop(held);
+        assert!(limits.forwarding(noisy).is_some());
+        assert!(limits.forwarding.lock().unwrap().is_empty());
     }
 
     /// A sandbox emitting queries in a loop would otherwise exhaust the

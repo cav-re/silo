@@ -1159,7 +1159,10 @@ impl SandboxManager {
                 }
                 phases.add("grow", grow_began.elapsed());
             }
-            let (guest_timing, features) = (response.timing.unwrap_or_default(), response.features);
+            let (guest_timing, features) = (
+                response.timing.unwrap_or_default(),
+                crate::guestconn::features(response.features),
+            );
             if let Err(err) = crate::diskio::apply(guard.vm_mut(), &deferred_disk_io).await {
                 return Err(guard.fail(err).await);
             }

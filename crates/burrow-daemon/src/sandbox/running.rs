@@ -603,7 +603,7 @@ impl RunningSandbox {
                 .health(burrow_proto::guest::v1::GuestHealthRequest {})
                 .await?
                 .into_inner();
-            *features = Some(health.features);
+            *features = Some(crate::guestconn::features(health.features));
         }
         Ok(features
             .as_ref()
@@ -1116,7 +1116,7 @@ impl RunningSandbox {
                     .await;
                     trace.mark("handshake");
                     handshook
-                        .map(|(agent, response)| (agent, response.features))
+                        .map(|(agent, response)| (agent, crate::guestconn::features(response.features)))
                         .map_err(|err| NoAgent::Handshake(err.message().to_string()))
                 }
                 Err(err) => {

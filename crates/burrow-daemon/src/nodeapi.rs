@@ -361,7 +361,7 @@ impl NodeApi {
             .map(|res| {
                 res.map(|e| api::WatchEvent {
                     kind: e.kind,
-                    path: e.path,
+                    path: bounded(e.path, MAX_PATH),
                     is_dir: e.is_dir,
                 })
             });
@@ -412,8 +412,12 @@ impl NodeApi {
             guest_req.path_scopes = fs.path_scopes;
             guest_req.max_write_bytes = fs.max_upload_bytes;
         }
+        let asked = match &req.op {
+            Some(api::fs_request::Op::Read(read)) => Some(read.length as usize),
+            _ => None,
+        };
         let resp = agent.fs(guest_req).await?;
-        transcode(&resp.into_inner())
+        fs_reply(transcode(&resp.into_inner())?, asked)
     }
 
     /// Exec over any inbound stream, so the Access service can hand on one it
@@ -2599,6 +2603,27 @@ fn fs_refused(req: &api::FsRequest, status: Status) -> Result<api::FsResponse, S
 
 /// Refuses a read or write past what one call carries, which the agent would
 /// answer with no more than EINVAL.
+/// A guest's answer to an Fs call, held to what was asked: a read gives no
+/// more than its length, and an error's names are bounded like any other
+/// string a guest reports.
+fn fs_reply(mut resp: api::FsResponse, asked: Option<usize>) -> Result<api::FsResponse, Status> {
+    match &mut resp.result {
+        Some(api::fs_response::Result::Data(data)) if asked.is_some_and(|len| data.len() > len) => {
+            return Err(Status::internal(
+                "the guest answered a read with more than was asked for",
+            ));
+        }
+        Some(api::fs_response::Result::Error(err)) => {
+            err.code = bounded(std::mem::take(&mut err.code), MAX_NAME);
+            err.syscall = bounded(std::mem::take(&mut err.syscall), MAX_NAME);
+            err.path = bounded(std::mem::take(&mut err.path), MAX_PATH);
+            err.dest = bounded(std::mem::take(&mut err.dest), MAX_PATH);
+        }
+        _ => {}
+    }
+    Ok(resp)
+}
+
 fn check_fs_size(op: &api::fs_request::Op) -> Result<(), Status> {
     use api::fs_request::Op;
     let len = match op {
@@ -4612,6 +4637,33 @@ mod policy_tests {
                 data: b"x".to_vec(),
             }))
         );
+    }
+
+    #[test]
+    fn a_guest_answers_an_fs_call_within_what_was_asked() {
+        let data = |len| api::FsResponse {
+            result: Some(api::fs_response::Result::Data(vec![0; len])),
+        };
+        assert!(fs_reply(data(10), Some(10)).is_ok());
+        assert_eq!(
+            fs_reply(data(11), Some(10)).unwrap_err().code(),
+            tonic::Code::Internal
+        );
+        let hostile = api::FsResponse {
+            result: Some(api::fs_response::Result::Error(api::FsError {
+                code: "ENOENT\x1b]0;owned\x07".into(),
+                syscall: "open".repeat(100),
+                path: format!("/{}", "a".repeat(MAX_PATH * 2)),
+                ..Default::default()
+            })),
+        };
+        let Some(api::fs_response::Result::Error(err)) = fs_reply(hostile, None).unwrap().result
+        else {
+            panic!("not an error");
+        };
+        assert_eq!(err.code, "ENOENT]0;owned");
+        assert_eq!(err.syscall.len(), MAX_NAME);
+        assert_eq!(err.path.len(), MAX_PATH);
     }
 
     fn open_inspected(rules: Vec<common::RequestRule>) -> common::NetworkPolicy {
