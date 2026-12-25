@@ -975,6 +975,13 @@ pub(crate) mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
+                // Recorded before the greeting, which the host waits for, so
+                // a connected host is always counted.
+                let index = {
+                    let mut connections = connections.lock().unwrap();
+                    connections.push(Vec::new());
+                    connections.len() - 1
+                };
                 let hello = DeviceMessage::Hello {
                     version: burrow_display::wire::VERSION,
                     width: 1280,
@@ -985,11 +992,6 @@ pub(crate) mod tests {
                     .unwrap();
                 let connections = Arc::clone(&connections);
                 std::thread::spawn(move || {
-                    let index = {
-                        let mut connections = connections.lock().unwrap();
-                        connections.push(Vec::new());
-                        connections.len() - 1
-                    };
                     let mut decoder = burrow_display::wire::Decoder::default();
                     let mut buf = [0; 4096];
                     while let Ok(n @ 1..) = stream.read(&mut buf) {
