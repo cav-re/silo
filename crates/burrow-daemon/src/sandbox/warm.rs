@@ -1224,18 +1224,26 @@ impl SandboxManager {
             // Mounted before the VMM starts, for the sandbox that takes it to
             // seal its snapshots through: a jailed Cloud Hypervisor sees only
             // what is mounted in its directory when it starts.
-            if spec.layout().memory.is_some() {
-                let size_mib = u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64;
-                burrow_vmm::scratch::mount(&workdir, owner, size_mib).map_err(|err| {
-                    Status::internal(format!("mounting the snapshot scratch: {err}"))
-                })?;
-            }
+            let scratch = match spec.layout().memory {
+                Some(_) => {
+                    let size_mib = u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64;
+                    Some(
+                        burrow_vmm::scratch::mount(&workdir, owner, size_mib).map_err(|err| {
+                            Status::internal(format!("mounting the snapshot scratch: {err}"))
+                        })?,
+                    )
+                }
+                None => None,
+            };
             let vm = Vm::launch(spec)
                 .await
                 .map_err(|err| Status::internal(format!("starting a standby: {err}")))?
                 .load(false)
                 .await
                 .map_err(|err| Status::internal(format!("restoring a standby: {err}")))?;
+            if let Some(scratch) = scratch {
+                scratch.keep();
+            }
             Ok::<_, Status>((vm, inode))
         }
         .await;

@@ -196,7 +196,7 @@ impl ChVm {
     pub(crate) async fn boot(spec: MachineSpec, config: CloudHypervisorConfig) -> Result<Self> {
         let started = Instant::now();
         let mut phases = crate::Phases::start();
-        mount_scratch(&spec, &config)?;
+        let scratch = mount_scratch(&spec, &config)?;
         let mut vm_config = config::vm_config(&spec, &config, std::env::consts::ARCH)?;
         jail::set_landlock(&mut vm_config);
         // NICs are added once the VMM exists, each with its tap opened here.
@@ -211,6 +211,10 @@ impl ChVm {
         }
         let spawned = Self::spawn(&spec, &config, read_only, false, &mut phases).await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
+        // Unmounted from here on by the VM's own teardown.
+        if let Some(scratch) = scratch {
+            scratch.keep();
+        }
         let booted = async {
             vm.api.put("/api/v1/vm.create", &vm_config).await?;
             phases.mark("create");
@@ -248,7 +252,7 @@ impl ChVm {
     ) -> Result<Self> {
         let started = Instant::now();
         let mut phases = crate::Phases::start();
-        mount_scratch(&spec, &config)?;
+        let scratch = mount_scratch(&spec, &config)?;
         let (restore_dir, vm_config, last_host_port, grant) = unpack(&spec, &config.jail).await?;
         phases.mark("unpack");
         let read_only = jail::absolute_paths(&vm_config);
@@ -260,6 +264,10 @@ impl ChVm {
         let is_on_demand = config.is_memory_on_demand && !spec.restore.memory.is_filled;
         let spawned = Self::spawn(&spec, &config, read_only, is_on_demand, &mut phases).await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
+        // Unmounted from here on by the VM's own teardown.
+        if let Some(scratch) = scratch {
+            scratch.keep();
+        }
         let loaded = async {
             let tap = spec.devices.net.as_ref().map(|net| net.tap.as_str());
             vm.restore_with_taps(&source_url, &vm_config, tap, is_on_demand)
@@ -954,15 +962,18 @@ async fn share(
 
 /// Mounts the tmpfs a VM sealing its memory snapshots into and restores
 /// from, before the VMM or a restore needs it.
-fn mount_scratch(spec: &MachineSpec, config: &CloudHypervisorConfig) -> Result<()> {
-    if spec.seal.is_some() {
-        crate::scratch::mount(
+fn mount_scratch(
+    spec: &MachineSpec,
+    config: &CloudHypervisorConfig,
+) -> Result<Option<crate::scratch::Mounted>> {
+    Ok(match spec.seal {
+        Some(_) => Some(crate::scratch::mount(
             &spec.workdir,
             Some((config.jail.uid, config.jail.gid)),
             u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64,
-        )?;
-    }
-    Ok(())
+        )?),
+        None => None,
+    })
 }
 
 /// Hands a directory the daemon wrote, and everything in it, to the jailed

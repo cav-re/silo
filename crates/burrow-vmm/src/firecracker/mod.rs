@@ -260,13 +260,14 @@ async fn spawn(
         cgroup.forbid_swap()?;
     }
     phases.mark("cgroup");
-    if spec.seal.is_some() {
-        crate::scratch::mount(
+    let scratch = match spec.seal {
+        Some(_) => Some(crate::scratch::mount(
             &spec.workdir,
             Some((config.jail.uid, config.jail.gid)),
             u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64,
-        )?;
-    }
+        )?),
+        None => None,
+    };
     let metrics =
         metrics::MetricsPipe::create(&spec.workdir, Some((config.jail.uid, config.jail.gid)))?;
     let (mut process, console_in, console) = process::spawn(
@@ -289,6 +290,9 @@ async fn spawn(
     if let Err(err) = configured.await {
         let _ = process.kill().await;
         return Err(err);
+    }
+    if let Some(scratch) = scratch {
+        scratch.keep();
     }
     Ok((process, console_in, metrics, console))
 }
@@ -325,13 +329,13 @@ impl MicroVm {
             regions: None,
         };
         if let Err(err) = vm.configure().await {
-            let _ = vm.process.kill().await;
+            vm.discard().await;
             return Err(err);
         }
         vm.phases.mark("configure");
         let pit = crate::pit::Window::open();
         if let Err(err) = vm.api.start_instance().await {
-            let _ = vm.process.kill().await;
+            vm.discard().await;
             return Err(cpu_config::name_refused_msrs(err, &vm.spec.cpu.template));
         }
         vm.adopt_pit(pit);
@@ -344,6 +348,14 @@ impl MicroVm {
             "microvm started"
         );
         Ok(vm)
+    }
+
+    /// Kills a VMM that did not come up and unmounts its tmpfs, which
+    /// would otherwise keep its working directory from being moved or
+    /// removed.
+    async fn discard(&mut self) {
+        let _ = self.process.kill().await;
+        crate::scratch::unmount(&self.spec.workdir);
     }
 
     async fn configure(&self) -> Result<()> {
@@ -798,14 +810,14 @@ impl MicroVm {
                 backend_path: SNAPSHOT_MEM_FILE.into(),
             },
             Err(err) => {
-                let _ = self.process.kill().await;
+                self.discard().await;
                 return Err(err);
             }
         };
         self.phases.mark("uffd");
         // The drives a restore staged while the VMM started are all in place.
         if let Err(err) = self.raise_file_size(crate::rlimit::file_size_limit(&self.spec)) {
-            let _ = self.process.kill().await;
+            self.discard().await;
             return Err(err);
         }
         // The memory present when the guest first runs, filled or the head
@@ -844,7 +856,7 @@ impl MicroVm {
         };
         let pit = crate::pit::Window::open();
         if let Err(err) = self.api.load_snapshot(&req).await {
-            let _ = self.process.kill().await;
+            self.discard().await;
             return Err(err);
         }
         self.adopt_pit(pit);
@@ -853,7 +865,7 @@ impl MicroVm {
         let has_display = std::fs::symlink_metadata(self.spec.workdir.join(crate::DISPLAY_UDS))
             .is_ok_and(|meta| std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()));
         if has_display != self.spec.devices.display.is_some() {
-            let _ = self.process.kill().await;
+            self.discard().await;
             return Err(Error::Snapshot(format!(
                 "the snapshot's guest {} a display and this VM {}",
                 if has_display { "has" } else { "does not have" },
@@ -898,7 +910,7 @@ impl MicroVm {
             self.api.set_vm_state(VmState::Resumed).await
         };
         if let Err(err) = limited.await {
-            let _ = self.process.kill().await;
+            self.discard().await;
             return Err(err);
         }
         self.phases.mark("load");

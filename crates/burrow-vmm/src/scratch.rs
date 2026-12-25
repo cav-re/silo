@@ -18,10 +18,29 @@ pub fn path(workdir: &Path) -> PathBuf {
     workdir.join(DIR)
 }
 
+/// A tmpfs [`mount`] made, unmounted when dropped unless [`Mounted::keep`]
+/// hands it to a VM that came up, whose teardown unmounts it.
+#[must_use]
+pub struct Mounted(Option<PathBuf>);
+
+impl Mounted {
+    pub fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        if let Some(workdir) = self.0.take() {
+            unmount(&workdir);
+        }
+    }
+}
+
 /// Mounts a fresh tmpfs of at most `size_mib` at [`DIR`], owned by `owner` or
 /// root, 0700. One left mounted by a VMM that died with burrowd is replaced.
 #[cfg(target_os = "linux")]
-pub fn mount(workdir: &Path, owner: Option<(u32, u32)>, size_mib: u64) -> io::Result<()> {
+pub fn mount(workdir: &Path, owner: Option<(u32, u32)>, size_mib: u64) -> io::Result<Mounted> {
     use nix::mount::{MsFlags, mount};
     unmount(workdir);
     let workdir = crate::beneath::Dir::open(workdir)?;
@@ -47,12 +66,13 @@ pub fn mount(workdir: &Path, owner: Option<(u32, u32)>, size_mib: u64) -> io::Re
         MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
         Some(options.as_str()),
     )?;
-    Ok(())
+    Ok(Mounted(Some(workdir.path().to_path_buf())))
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn mount(workdir: &Path, _owner: Option<(u32, u32)>, _size_mib: u64) -> io::Result<()> {
-    std::fs::create_dir_all(path(workdir))
+pub fn mount(workdir: &Path, _owner: Option<(u32, u32)>, _size_mib: u64) -> io::Result<Mounted> {
+    std::fs::create_dir_all(path(workdir))?;
+    Ok(Mounted(Some(workdir.to_path_buf())))
 }
 
 /// Unmounts the tmpfs, if one is there, and removes its mount point.
