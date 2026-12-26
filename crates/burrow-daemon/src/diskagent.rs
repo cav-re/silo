@@ -217,7 +217,10 @@ pub async fn install(image: &Path, agent: &Path, scratch: &Path) -> Result<(), S
         .map_err(|err| Status::internal(format!("installing the agent: {err}")))?;
     for (at, expected) in [
         (AGENT, tokio::fs::read(agent).await.map_err(io)?),
-        ("/etc/systemd/system/burrow-guest.service", UNIT.as_bytes().to_vec()),
+        (
+            "/etc/systemd/system/burrow-guest.service",
+            UNIT.as_bytes().to_vec(),
+        ),
     ] {
         let back = e2fs::cat(exe, image, offset, at, expected.len()).await;
         if back.as_ref().ok() != Some(&expected) {

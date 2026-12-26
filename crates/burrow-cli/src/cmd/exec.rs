@@ -764,4 +764,3 @@ mod tests {
         assert!(Args::try_parse_from(["burrow", "run", "--rm", "--suspend", "--", "sh"]).is_err());
     }
 }
-

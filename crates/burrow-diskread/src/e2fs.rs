@@ -63,8 +63,7 @@ struct Job<'a> {
 async fn closure(tool: &str) -> Result<(PathBuf, Vec<PathBuf>), String> {
     static FOUND: std::sync::Mutex<Vec<(String, PathBuf, Vec<PathBuf>)>> =
         std::sync::Mutex::new(Vec::new());
-    if let Some((_, path, files)) = FOUND.lock().unwrap().iter().find(|(name, ..)| name == tool)
-    {
+    if let Some((_, path, files)) = FOUND.lock().unwrap().iter().find(|(name, ..)| name == tool) {
         return Ok((path.clone(), files.clone()));
     }
     let path = match tool.starts_with('/') {
@@ -188,7 +187,11 @@ async fn run(exe: &Path, image: &Path, job: Job<'_>) -> Result<Ran, String> {
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
     let code = status.code().unwrap_or(crate::jail::JAIL_FAILED);
     if code == crate::jail::JAIL_FAILED {
-        return Err(format!("{} could not be jailed: {}", job.tool, stderr.trim()));
+        return Err(format!(
+            "{} could not be jailed: {}",
+            job.tool,
+            stderr.trim()
+        ));
     }
     if code > 128 {
         let why = match code - 128 {

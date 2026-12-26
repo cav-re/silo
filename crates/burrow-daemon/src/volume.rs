@@ -1168,7 +1168,9 @@ mod ondisk {
             })
         });
         if !is_device {
-            return Err(format!("hdiutil attached {partition:?}, which is not a disk slice"));
+            return Err(format!(
+                "hdiutil attached {partition:?}, which is not a disk slice"
+            ));
         }
         let raw = partition.replacen("/dev/disk", "/dev/rdisk", 1);
         Ok(format!(
@@ -1404,7 +1406,12 @@ mod tests {
         let profile = ondisk::fsck_profile("/dev/disk4s2").unwrap();
         assert!(profile.contains(r#"(literal "/dev/rdisk4s2")"#));
         assert!(profile.contains("(deny default)"));
-        for bad in ["/dev/disk4", "/dev/disk4s", "/dev/disk4s2\")", "/etc/passwd"] {
+        for bad in [
+            "/dev/disk4",
+            "/dev/disk4s",
+            "/dev/disk4s2\")",
+            "/etc/passwd",
+        ] {
             assert!(ondisk::fsck_profile(bad).is_err(), "{bad}");
         }
     }

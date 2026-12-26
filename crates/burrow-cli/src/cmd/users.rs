@@ -49,7 +49,10 @@ pub async fn passwd(
     match resp.password.as_str() {
         "" => println!("set the password of {}{created}", safe::out(&resp.username)),
         password => {
-            eprintln!("password of {}{created}, shown once:", safe::err(&resp.username));
+            eprintln!(
+                "password of {}{created}, shown once:",
+                safe::err(&resp.username)
+            );
             println!("{password}");
         }
     }

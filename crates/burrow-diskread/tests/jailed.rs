@@ -173,7 +173,10 @@ mod linux {
                     // The tool is its PID namespace's first process, which
                     // SIGXFSZ does not kill: the write fails instead.
                     let n = libc::pwrite(fd, c"x".as_ptr().cast(), 1, stat.st_size);
-                    println!("{n} {}", std::io::Error::last_os_error().raw_os_error().unwrap());
+                    println!(
+                        "{n} {}",
+                        std::io::Error::last_os_error().raw_os_error().unwrap()
+                    );
                 }
                 _ => {}
             }
@@ -211,7 +214,10 @@ mod linux {
         let ran = e2fs::jailed(&exe, &disk, me, &["probe", "write-root"], true)
             .await
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), libc::EROFS.to_string());
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout).trim(),
+            libc::EROFS.to_string()
+        );
         for call in ["socket", "mount", "fork", "ptrace"] {
             let err = e2fs::jailed(&exe, &disk, me, &["probe", call], true)
                 .await
@@ -250,7 +256,11 @@ mod linux {
         let link = scratch("probe.link");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&disk, &link).unwrap();
-        assert!(e2fs::jailed(&exe, &link, me, &["probe", "ids"], false).await.is_err());
+        assert!(
+            e2fs::jailed(&exe, &link, me, &["probe", "ids"], false)
+                .await
+                .is_err()
+        );
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_file(&disk).unwrap();
         println!("the jail holds nothing but the tool and the disk: ok");
@@ -283,7 +293,9 @@ mod linux {
         assert_eq!(shrunk.size_bytes, target);
         assert_eq!(fs_size(&disk), target);
         assert_eq!(host_check(&disk), 0);
-        let back = e2fs::cat(&exe, &disk, 0, "/data", data.len()).await.unwrap();
+        let back = e2fs::cat(&exe, &disk, 0, "/data", data.len())
+            .await
+            .unwrap();
         assert!(back == data);
         std::fs::remove_file(&disk).unwrap();
         println!("a disk shrinks to no less than it needs: ok");
@@ -386,7 +398,10 @@ mod linux {
             let disk = image(
                 &format!("hostile{round}.img"),
                 64,
-                &[("etc/passwd", b"root:x:0:0::/root:/bin/sh\n"), ("big", &[1; 300_000])],
+                &[
+                    ("etc/passwd", b"root:x:0:0::/root:/bin/sh\n"),
+                    ("big", &[1; 300_000]),
+                ],
             );
             let file = std::fs::File::options().write(true).open(&disk).unwrap();
             for _ in 0..(64 << round.min(6)) {

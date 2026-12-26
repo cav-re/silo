@@ -1116,7 +1116,9 @@ impl RunningSandbox {
                     .await;
                     trace.mark("handshake");
                     handshook
-                        .map(|(agent, response)| (agent, crate::guestconn::features(response.features)))
+                        .map(|(agent, response)| {
+                            (agent, crate::guestconn::features(response.features))
+                        })
                         .map_err(|err| NoAgent::Handshake(err.message().to_string()))
                 }
                 Err(err) => {

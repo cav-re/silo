@@ -164,11 +164,18 @@ impl NodeEdge {
             }
         };
 
-        let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(guest)).await
-        {
-            Ok(connected) => connected?,
-            Err(_) => return respond(&mut client, 504, "the sandbox did not accept the connection").await,
-        };
+        let mut upstream =
+            match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(guest)).await {
+                Ok(connected) => connected?,
+                Err(_) => {
+                    return respond(
+                        &mut client,
+                        504,
+                        "the sandbox did not accept the connection",
+                    )
+                    .await;
+                }
+            };
         upstream.write_all(&forward.head).await?;
 
         tracing::debug!(

@@ -259,7 +259,10 @@ mod tests {
             (b"\x1b[2J\x1b[Hcleared", "cleared"),
             (b"\x1b]0;owned title\x07after", "after"),
             (b"\x1b]2;title\x1b\\after", "after"),
-            (b"\x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\", "link"),
+            (
+                b"\x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\",
+                "link",
+            ),
             (b"\x1b]52;c;cm0gLXJmIC8=\x07clip", "clip"),
             (b"\x1bP+q544e\x1b\\dcs", "dcs"),
             (b"\x1b_apc payload\x1b\\apc", "apc"),
@@ -298,7 +301,9 @@ mod tests {
 
     #[test]
     fn unfiltered_output_is_byte_for_byte() {
-        let input: Vec<u8> = (0..=255u8).chain(b"\x1b]0;t\x07\r\n".iter().copied()).collect();
+        let input: Vec<u8> = (0..=255u8)
+            .chain(b"\x1b]0;t\x07\r\n".iter().copied())
+            .collect();
         let mut sink = Sink::new(Vec::new(), false);
         for chunk in input.chunks(7) {
             sink.write(chunk).unwrap();

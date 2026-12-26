@@ -26,9 +26,9 @@
 //! but the tool and the disk ([`e2fs`]).
 
 mod client;
-pub mod e2fs;
 #[cfg(target_os = "linux")]
 mod confine;
+pub mod e2fs;
 mod gpt;
 mod hive;
 mod image;

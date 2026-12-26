@@ -268,8 +268,11 @@ fn bind(source: &std::fs::File, target: &Path, is_writable: bool, is_exec: bool)
             libc::MS_BIND,
             std::ptr::null(),
         ))?;
-        let mut flags =
-            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV | locked_flags(&to)?;
+        let mut flags = libc::MS_BIND
+            | libc::MS_REMOUNT
+            | libc::MS_NOSUID
+            | libc::MS_NODEV
+            | locked_flags(&to)?;
         if !is_writable {
             flags |= libc::MS_RDONLY;
         }
@@ -377,7 +380,9 @@ fn wait(pid: libc::pid_t) -> io::Result<i32> {
         rules,
         SeccompAction::KillProcess,
         SeccompAction::Allow,
-        std::env::consts::ARCH.try_into().map_err(io::Error::other)?,
+        std::env::consts::ARCH
+            .try_into()
+            .map_err(io::Error::other)?,
     )
     .map_err(io::Error::other)?;
     let program = BpfProgram::try_from(filter).map_err(io::Error::other)?;
@@ -544,7 +549,9 @@ fn confine(spec: &Spec, image_bytes: u64) -> io::Result<std::convert::Infallible
 /// the tool. `ioctl` is refused rather than fatal: a tool asks a regular
 /// file for a block device's geometry and takes no for an answer.
 fn filters() -> io::Result<[BpfProgram; 2]> {
-    let arch = std::env::consts::ARCH.try_into().map_err(io::Error::other)?;
+    let arch = std::env::consts::ARCH
+        .try_into()
+        .map_err(io::Error::other)?;
     let mut refused: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     refused.insert(libc::SYS_ioctl, Vec::new());
     let refuse = SeccompFilter::new(
@@ -558,8 +565,13 @@ fn filters() -> io::Result<[BpfProgram; 2]> {
     for call in allowed() {
         rules.insert(call, Vec::new());
     }
-    let allow = SeccompFilter::new(rules, SeccompAction::KillProcess, SeccompAction::Allow, arch)
-        .map_err(io::Error::other)?;
+    let allow = SeccompFilter::new(
+        rules,
+        SeccompAction::KillProcess,
+        SeccompAction::Allow,
+        arch,
+    )
+    .map_err(io::Error::other)?;
     Ok([
         BpfProgram::try_from(refuse).map_err(io::Error::other)?,
         BpfProgram::try_from(allow).map_err(io::Error::other)?,
@@ -643,17 +655,20 @@ pub(crate) fn allowed() -> Vec<i64> {
         libc::SYS_exit_group,
     ];
     #[cfg(target_arch = "x86_64")]
-    let calls = [calls, vec![
-        libc::SYS_arch_prctl,
-        libc::SYS_open,
-        libc::SYS_stat,
-        libc::SYS_lstat,
-        libc::SYS_access,
-        libc::SYS_readlink,
-        libc::SYS_dup2,
-        libc::SYS_time,
-        libc::SYS_poll,
-    ]]
+    let calls = [
+        calls,
+        vec![
+            libc::SYS_arch_prctl,
+            libc::SYS_open,
+            libc::SYS_stat,
+            libc::SYS_lstat,
+            libc::SYS_access,
+            libc::SYS_readlink,
+            libc::SYS_dup2,
+            libc::SYS_time,
+            libc::SYS_poll,
+        ],
+    ]
     .concat();
     calls
 }
