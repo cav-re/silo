@@ -68,8 +68,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sandbox_leased_under_0_4_keeps_its_block_marked_and_its_pool_is_replaceable() {
-        let path = std::env::temp_dir().join(format!("burrow-leased-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let path = crate::test_db("leased");
         let pool = SqlitePoolOptions::new()
             .connect_with(
                 SqliteConnectOptions::new()
@@ -126,7 +125,7 @@ mod tests {
             None
         );
         drop(reopened);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

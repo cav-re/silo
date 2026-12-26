@@ -68,8 +68,7 @@ mod tests {
 
     /// A database file migrated as far as `version`, and a pool on it.
     async fn migrated_to(version: i64, name: &str) -> (std::path::PathBuf, sqlx::SqlitePool) {
-        let path = std::env::temp_dir().join(format!("burrow-{name}-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let path = crate::test_db(name);
         let pool = SqlitePoolOptions::new()
             .connect_with(
                 SqliteConnectOptions::new()
@@ -94,7 +93,7 @@ mod tests {
         let (path, pool) = migrated_to(34, "from-0-3").await;
         pool.close().await;
         assert!(is_refused(Store::open(&path).await));
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A snapshot 0.3 took is refused while 0.4 has not resealed it, and
@@ -125,6 +124,6 @@ mod tests {
         assert!(!store.is_from_0_4().await);
         drop(store);
         assert!(Store::open(&path).await.is_ok());
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

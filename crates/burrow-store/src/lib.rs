@@ -3545,6 +3545,16 @@ fn usage_row(r: UsageRaw) -> UsageRow {
 static SQLITE_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
 static POSTGRES_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
+/// A database path in a directory of its own, which [`Store::open`] makes
+/// private: never the shared temporary directory itself.
+#[cfg(test)]
+pub(crate) fn test_db(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("burrow-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("state.db")
+}
+
 #[cfg(test)]
 mod tests {
     fn ip(address: &str, owner: &str) -> IpRow {
@@ -3663,12 +3673,7 @@ mod tests {
     /// baseline creates every table outright, so it fails on one that exists.
     #[tokio::test]
     async fn a_database_from_before_migrations_is_refused() {
-        let path = std::env::temp_dir().join(format!(
-            "burrow-legacy-{}-{}.db",
-            std::process::id(),
-            line!()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let path = test_db("legacy");
         {
             let pool = SqlitePoolOptions::new()
                 .connect_with(
@@ -3685,7 +3690,7 @@ mod tests {
             pool.close().await;
         }
         assert!(Store::open(&path).await.is_err());
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// The two backends are migrated in step: the same numbers, the same
