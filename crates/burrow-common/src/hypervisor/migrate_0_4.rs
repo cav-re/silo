@@ -37,7 +37,10 @@ mod tests {
         assert!(restores_under(ch, ch));
         assert!(restores_under(ch, "v54.2.0-burrow.38+08f15394.snapshot.1"));
         assert!(!restores_under(ch, "v54.2.0-burrow.39+0123abcd.snapshot.2"));
-        for fc in ["v1.16.2-burrow.2+d01c41fd", "v1.16.2-burrow.2+d01c41fd.mmio"] {
+        for fc in [
+            "v1.16.2-burrow.2+d01c41fd",
+            "v1.16.2-burrow.2+d01c41fd.mmio",
+        ] {
             let transport = fc.strip_prefix("v1.16.2-burrow.2+d01c41fd").unwrap();
             assert!(restores_under(
                 fc,
