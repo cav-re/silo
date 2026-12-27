@@ -69,7 +69,7 @@ spec:
         - name: orchestrator
           # Pinned, not :latest: a redeploy should not silently upgrade the
           # control plane. Set this to the release you mean to run.
-          image: ghcr.io/pixec/burrow-orchestrator:0.4.0
+          image: ghcr.io/cav-re/silo-orchestrator:0.5.0
           args:
             - --listen
             - 0.0.0.0:7070

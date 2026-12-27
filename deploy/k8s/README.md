@@ -36,8 +36,8 @@ Tagging a release publishes both images to GHCR for `linux/amd64` and
 `linux/arm64` (see [`.github/workflows/release.yml`](../../.github/workflows/release.yml)):
 
 ```
-ghcr.io/pixec/burrow-orchestrator:<version>
-ghcr.io/pixec/burrow-node:<version>
+ghcr.io/cav-re/silo-orchestrator:<version>
+ghcr.io/cav-re/silo-node:<version>
 ```
 
 The images are defined at [`deploy/node.Dockerfile`](../node.Dockerfile) and
@@ -178,7 +178,7 @@ manifests. To use stores you already run, point those variables at them and
 skip the file. Without any store the exports are dropped, and nothing else is
 affected.
 
-Both manifests pin `ghcr.io/pixec/...:0.4.0`. Change that to the release you
+Both manifests pin `ghcr.io/cav-re/silo-...:0.5.0`. Change that to the release you
 want before applying; they are deliberately not `:latest`, so a redeploy is
 never a silent upgrade of the control plane or a fleet-wide hypervisor bump.
 Before changing the pin to a later release, run `burrow upgrade check` and
