@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use burrow_proto::common::v1 as common;
-use burrow_vmm::{DriveSpec, Hypervisor, HypervisorExt, Vm};
+use burrow_vmm::{Hypervisor, HypervisorExt, Vm};
 use tonic::Status;
 
 use super::secrets::Secrets;
@@ -323,17 +323,25 @@ impl Storage {
     /// it holds, or a read-only mount of one kept in the object store.
     #[allow(clippy::result_large_err)]
     pub(super) fn require_volumes(&self, mounts: &[common::VolumeMount]) -> Result<(), Status> {
-        for (_, mount) in crate::volume::block_mounts(mounts) {
-            let is_reachable = self.volumes.is_local(&mount.volume)
-                || (mount.is_read_only && self.volumes.is_durable());
-            if !is_reachable {
-                return Err(Status::not_found(format!(
-                    "no volume {} on this node",
-                    mount.volume
-                )));
-            }
+        match self.unreachable_volume(mounts) {
+            Some((_, mount)) => Err(Status::not_found(format!(
+                "no volume {} on this node",
+                mount.volume
+            ))),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The first of `mounts`' volumes this node can neither attach nor
+    /// fetch, with its drive index.
+    pub(super) fn unreachable_volume<'a>(
+        &self,
+        mounts: &'a [common::VolumeMount],
+    ) -> Option<(usize, &'a common::VolumeMount)> {
+        crate::volume::block_mounts(mounts).find(|(_, mount)| {
+            !self.volumes.is_local(&mount.volume)
+                && !(mount.is_read_only && self.volumes.is_durable())
+        })
     }
 
     /// The image each block mount attaches: the volume itself where this node
@@ -928,21 +936,33 @@ impl Storage {
     }
 }
 
+/// Adds to `spec` the drives of `mounts` it lacks: those hotplugged once the
+/// VM ran, which its saved state holds, so a restore of it has to describe
+/// them as one booted with them does.
+pub(crate) fn describe_volumes(
+    spec: &mut burrow_vmm::MachineSpec,
+    mounts: &[common::VolumeMount],
+    guest_os: burrow_vmm::Guest,
+) {
+    for (index, mount) in crate::volume::block_mounts(mounts) {
+        let drive = crate::volume::drive(index, mount, guest_os);
+        if !spec.devices.drives.iter().any(|have| have.id == drive.id) {
+            spec.devices.drives.push(drive);
+        }
+    }
+}
+
 /// Hotplugs a sandbox's volumes onto its running VM, in the order the
-/// handshake names their devices.
+/// handshake names their devices, from its block mount `from` on: those
+/// before it are attached already.
 pub(crate) async fn attach_volumes(
     vm: &Vm,
     mounts: &[common::VolumeMount],
+    from: usize,
     guest_os: burrow_vmm::Guest,
 ) -> Result<(), Status> {
-    for (index, mount) in crate::volume::block_mounts(mounts) {
-        let drive = DriveSpec {
-            id: crate::volume::drive_id(index, guest_os),
-            path: volume_image(index),
-            is_root: false,
-            is_read_only: mount.is_read_only,
-            partuuid: None,
-        };
+    for (index, mount) in crate::volume::block_mounts(mounts).skip(from) {
+        let drive = crate::volume::drive(index, mount, guest_os);
         vm.attach_drive(&drive)
             .await
             .map_err(|err| Status::internal(format!("attaching volume {}: {err}", mount.volume)))?;

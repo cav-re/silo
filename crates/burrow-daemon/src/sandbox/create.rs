@@ -964,7 +964,7 @@ impl SandboxManager {
         };
         let from_warm = is_warm;
         let started = std::time::Instant::now();
-        let (boot_spec, deferred_disk_io) = match started_vm {
+        let (mut boot_spec, deferred_disk_io) = match started_vm {
             Ok((vm, boot_spec, deferred)) => {
                 guard.vm = Some(vm);
                 if from_warm {
@@ -1031,7 +1031,8 @@ impl SandboxManager {
         // Attached before the handshake, which is what tells the guest to rescan
         // its bus and mount them: firecracker cannot notify the guest itself.
         if from_warm
-            && let Err(err) = storage::attach_volumes(guard.vm(), &policy.volumes, guest_os).await
+            && let Err(err) =
+                storage::attach_volumes(guard.vm(), &policy.volumes, 0, guest_os).await
         {
             return Err(guard.fail(err).await);
         }
@@ -1109,7 +1110,7 @@ impl SandboxManager {
                 && capabilities.is_drive_hotplug_supported
                 && !is_machine
                 && let Err(err) =
-                    storage::attach_volumes(guard.vm(), &policy.volumes, guest_os).await
+                    storage::attach_volumes(guard.vm(), &policy.volumes, 0, guest_os).await
             {
                 return Err(guard.fail(err).await);
             }
@@ -1185,6 +1186,7 @@ impl SandboxManager {
         // over what the guard was holding on its behalf.
         let dialing = guard.dialing.take();
         let vm = guard.keep().expect("a create that reaches here has a vm");
+        storage::describe_volumes(&mut boot_spec, &policy.volumes, guest_os);
 
         let record = common::Sandbox {
             id: id.clone(),

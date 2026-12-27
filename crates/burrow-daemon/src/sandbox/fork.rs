@@ -246,6 +246,11 @@ impl SandboxManager {
                 .create_from_disk_snapshot(id, &manifest, policy, tags, node_id, name, request_id)
                 .await;
         }
+        policy.volumes = crate::volume::restored_mounts(
+            &format!("snapshot {snapshot_id}"),
+            &manifest.mounts(),
+            std::mem::take(&mut policy.volumes),
+        )?;
         let wanted = policy.resources.clone().unwrap_or_default();
         let hypervisor = manifest.hypervisor()?;
         let mut discarded = self.memory_to_discard(
@@ -318,6 +323,7 @@ impl SandboxManager {
             disk_mib: manifest.disk_mib,
             kernel: manifest.kernel(),
             guest_cpu: crate::cpuid::guest_of(&manifest.cpu),
+            volumes: crate::volume::block_mounts(&manifest.mounts()).count(),
         };
         let provision = |discarded: Option<String>| {
             let (id, policy, tags) = (id.clone(), policy.clone(), tags.clone());
@@ -596,7 +602,14 @@ impl SandboxManager {
                 "only a running, suspended or shut-down macOS sandbox can be forked",
             ));
         }
+        // A copy of the disk boots cold, so the source's volumes are only
+        // what the override names.
+        let asked = policy
+            .as_ref()
+            .map(|policy| policy.volumes.clone())
+            .unwrap_or_default();
         let (mut policy, wanted, tags) = Self::fork_policy(source, policy);
+        policy.volumes = asked;
         policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
         policy.disk_io = self
             .config
@@ -650,19 +663,13 @@ impl SandboxManager {
         Option<common::ResourcePolicy>,
         HashMap<String, String>,
     ) {
-        let (mut inherited, tags) = {
+        let (inherited, tags) = {
             let record = source.base_record.lock().unwrap();
             (
                 record.policy.clone().unwrap_or_default(),
                 record.tags.clone(),
             )
         };
-        // A fork copies the source's own disk and memory. A volume is separate
-        // storage with an identity of its own, so it is not copied and its
-        // mount is not inherited: a writable volume admits one sandbox, and a
-        // child that inherited the mount could only ever be refused. Mount it
-        // on the child explicitly once the source has let go.
-        inherited.volumes.clear();
         // Inherited unless overridden, including the network policy and the
         // tags: a fork is meant to be the same sandbox again.
         match policy {
@@ -861,7 +868,31 @@ impl SandboxManager {
                 )?
             }
         };
+        // A fork copies the source's own disk and memory, not its volumes,
+        // which are storage of their own. Its guest still has them mounted,
+        // so they are mounted again, as a create from a snapshot mounts them.
         let (mut policy, wanted, tags) = Self::fork_policy(source, policy);
+        let saved = source.record().policy.unwrap_or_default().volumes;
+        policy.volumes = crate::volume::restored_mounts(
+            &format!("sandbox {}", source.id()),
+            &saved,
+            std::mem::take(&mut policy.volumes),
+        )?;
+        // Refused before the source is paused: it holds what it mounts
+        // writable for as long as it runs.
+        if is_captured
+            && let Some((_, mount)) =
+                crate::volume::block_mounts(&saved).find(|(_, mount)| !mount.is_read_only)
+        {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {} has volume {} mounted writable, and its fork's guest has it mounted \
+                 too; a writable volume takes one sandbox at a time, so suspend {} and fork it \
+                 suspended",
+                source.id(),
+                mount.volume,
+                source.id()
+            )));
+        }
         policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
         policy.disk_io = self
             .config
@@ -1032,15 +1063,13 @@ impl SandboxManager {
                 .await?,
             _cpu: self.admit_new_cpu(&resources).await?,
         };
-        // A sandbox's own stored state was captured with its volumes attached,
-        // and restores with them. Any other was captured without, so they
-        // could only arrive by hotplug.
+        // The state holds the drives of the volumes its guest had, which
+        // restore with it under the ids they were attached with. Only the
+        // mounts after them are new, and arrive by hotplug.
+        let saved = source.saved_volumes(&policy.volumes);
         let is_attached = matches!(source, RestoreSource::Stored { .. });
         if !capabilities.is_drive_hotplug_supported
-            && !is_attached
-            && crate::volume::block_mounts(&policy.volumes)
-                .next()
-                .is_some()
+            && crate::volume::block_mounts(&policy.volumes).count() > saved
         {
             return Err(Status::failed_precondition(format!(
                 "{hypervisor} cannot attach a volume to a restored sandbox; create one from the \
@@ -1055,7 +1084,19 @@ impl SandboxManager {
         // same time. Claimed first, for the reason the create path gives: a
         // conflict must fail before there is a tap or an address to give back.
         crate::volume::validate_mounts(&policy.volumes)?;
-        self.storage.require_volumes(&policy.volumes)?;
+        if let Some((index, mount)) = self.storage.unreachable_volume(&policy.volumes) {
+            return Err(match index < saved && !is_attached {
+                true => Status::failed_precondition(format!(
+                    "{}'s guest has volume {} mounted at {}, and there is no volume {} on this \
+                     node: it was deleted, or is held by another node",
+                    source.describe(),
+                    mount.volume,
+                    mount.path,
+                    mount.volume
+                )),
+                false => Status::not_found(format!("no volume {} on this node", mount.volume)),
+            });
+        }
         let guest_os = match &source {
             RestoreSource::Sandbox(source, _) => source.guest_os(),
             RestoreSource::Stored { manifest, .. } => manifest
@@ -1070,11 +1111,7 @@ impl SandboxManager {
         };
         self.claim_volumes(&id, &policy.volumes, guest_os).await?;
         let mut guard = Provisioning::new(self, &id, &workdir);
-        let sources = match self
-            .storage
-            .volume_sources(&mut policy.volumes, is_attached)
-            .await
-        {
+        let sources = match self.storage.volume_sources(&mut policy.volumes, true).await {
             Ok(sources) => sources,
             Err(err) => return Err(guard.fail(err).await),
         };
@@ -1205,11 +1242,10 @@ impl SandboxManager {
                 .await);
         }
 
-        // No volumes in the spec, exactly as a warm create's restore describes
-        // none: firecracker takes a restored VM's drives from the snapshot, and
-        // the snapshot this is restoring was taken without them. They are
-        // hotplugged below instead, before the handshake that tells the guest
-        // to rescan for them.
+        // Every volume in the spec: firecracker takes a restored VM's drives
+        // from its state and Cloud Hypervisor checks the state's against the
+        // spec, and a later restore of this sandbox's own state holds the
+        // hotplugged ones too.
         let environment = match &source {
             RestoreSource::Stored { manifest, .. } => crate::oci::ImageEnvironment {
                 systemd: manifest.is_systemd,
@@ -1230,10 +1266,7 @@ impl SandboxManager {
             },
             &crate::spec::Sandbox {
                 resources: &resources,
-                volumes: match is_attached {
-                    true => &policy.volumes,
-                    false => &[],
-                },
+                volumes: &policy.volumes,
                 systemd: environment.booted_systemd(),
                 is_console_verbose: policy.is_console_verbose,
                 is_tpm,
@@ -1348,8 +1381,8 @@ impl SandboxManager {
             self.config.agent_timeout(guest_os),
         )));
 
-        if !is_attached
-            && let Err(err) = storage::attach_volumes(guard.vm(), &policy.volumes, guest_os).await
+        if let Err(err) =
+            storage::attach_volumes(guard.vm(), &policy.volumes, saved, guest_os).await
         {
             return Err(guard.fail(err).await);
         }

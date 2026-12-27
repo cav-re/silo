@@ -1119,6 +1119,34 @@ mod tests {
         }
     }
 
+    /// A state that holds a volume's drive restores only onto a spec that
+    /// describes it, read-only or writable as it was; drives the spec adds
+    /// beyond the state's are hotplugged later and do not stand in the way.
+    #[test]
+    fn a_state_with_a_volume_restores_only_onto_a_spec_with_its_drive() {
+        let mut snapshot = taken(&spec(), &config(), "x86_64").unwrap();
+        retarget(&mut snapshot.clone(), &spec()).unwrap();
+
+        let mut without = spec();
+        without.devices.drives.pop();
+        let refused = retarget(&mut snapshot.clone(), &without).unwrap_err();
+        assert!(refused.to_string().contains("volume0"), "{refused}");
+
+        let mut writable = spec();
+        writable.devices.drives[2].is_read_only = false;
+        assert!(retarget(&mut snapshot.clone(), &writable).is_err());
+
+        let mut more = spec();
+        more.devices.drives.push(DriveSpec {
+            id: "volume1".into(),
+            path: "volume1.ext4".into(),
+            is_root: false,
+            is_read_only: false,
+            partuuid: None,
+        });
+        retarget(&mut snapshot, &more).unwrap();
+    }
+
     /// A NIC keeps the queue pairs it booted with, one per vCPU then, which
     /// may be fewer than the guest has since been given.
     #[test]

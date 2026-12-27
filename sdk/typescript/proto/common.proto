@@ -989,6 +989,10 @@ message Snapshot {
   // The lessee of the sandbox it was taken of, empty for none. Filled in by
   // the orchestrator. Only a create for the same lessee restores it.
   string lessee = 23;
+  // The mounts its guest had when it was taken. Its saved state holds the
+  // volumes' drives, so a create from it mounts the same volumes at the same
+  // paths, ahead of any other.
+  repeated VolumeMount volumes = 24;
 }
 
 message NodeInfo {

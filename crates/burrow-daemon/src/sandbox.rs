@@ -2214,6 +2214,8 @@ enum RestoreSource<'a> {
         kernel: Option<common::Kernel>,
         /// The CPU baseline its guest booted under, if any.
         guest_cpu: Option<common::CpuFingerprint>,
+        /// How many volumes its guest had, whose drives its state holds.
+        volumes: usize,
     },
     /// A sandbox's own state in the object store, being adopted here.
     Stored {
@@ -2294,6 +2296,28 @@ impl RestoreSource<'_> {
             Self::Sandbox(source, _) => source.record().kernel,
             Self::Snapshot { kernel, .. } => kernel.clone(),
             Self::Stored { manifest, .. } => manifest.kernel(),
+        }
+    }
+
+    /// How many of `mounts`' volumes the saved state holds the drives of:
+    /// the first, which the guest had when it was saved. The rest are new.
+    fn saved_volumes(&self, mounts: &[common::VolumeMount]) -> usize {
+        match self {
+            Self::Sandbox(source, _) => {
+                crate::volume::block_mounts(&source.record().policy.unwrap_or_default().volumes)
+                    .count()
+            }
+            Self::Snapshot { volumes, .. } => *volumes,
+            Self::Stored { .. } => crate::volume::block_mounts(mounts).count(),
+        }
+    }
+
+    /// What the state is, for a refusal.
+    fn describe(&self) -> String {
+        match self {
+            Self::Sandbox(source, _) => format!("sandbox {}", source.id()),
+            Self::Snapshot { id, .. } => format!("snapshot {id}"),
+            Self::Stored { manifest, .. } => format!("sandbox {}", manifest.id),
         }
     }
 

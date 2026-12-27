@@ -1256,7 +1256,7 @@ impl RunningSandbox {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn boot(
         &self,
-        spec: MachineSpec,
+        mut spec: MachineSpec,
         request: burrow_proto::guest::v1::HandshakeRequest,
         agent_timeout: std::time::Duration,
         upgrade: Option<&guestconn::GuestUpgrade>,
@@ -1307,10 +1307,12 @@ impl RunningSandbox {
                 return Err(Status::internal(reason));
             }
         };
-        if let Err(err) = storage::attach_volumes(&vm, hotplugged, spec.guest).await {
+        if let Err(err) = storage::attach_volumes(&vm, hotplugged, 0, spec.guest).await {
             let _ = vm.kill().await;
             return Err(err);
         }
+        let guest_os = spec.guest;
+        storage::describe_volumes(&mut spec, hotplugged, guest_os);
         trace.mark("volumes");
         let handshook = guestconn::handshake_upgrading(
             agent,
@@ -1848,9 +1850,13 @@ impl RunningSandbox {
                 capture,
             )
             .await?;
-        let (kernel, inspection_root) = {
+        let (kernel, inspection_root, volumes) = {
             let record = self.base_record.lock().unwrap();
-            (record.kernel.clone(), record.inspection_root_digest.clone())
+            (
+                record.kernel.clone(),
+                record.inspection_root_digest.clone(),
+                record.policy.clone().unwrap_or_default().volumes,
+            )
         };
         let cpu = self.recorded_cpu();
         Ok(crate::snapshot::Staged {
@@ -1871,6 +1877,7 @@ impl RunningSandbox {
             inspection_root,
             is_disk_only: false,
             cpu,
+            volumes,
         })
     }
 
@@ -1907,6 +1914,7 @@ impl RunningSandbox {
             inspection_root: String::new(),
             is_disk_only: true,
             cpu: crate::cpuid::host().clone(),
+            volumes: Vec::new(),
         })
     }
 }

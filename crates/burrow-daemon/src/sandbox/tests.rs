@@ -4368,3 +4368,330 @@ async fn an_eviction_waits_for_an_upload_in_flight() {
     evicting.await.unwrap().unwrap();
     assert!(manager.sandboxes.lock().await.is_empty());
 }
+
+fn volume_mount(volume: &str, path: &str) -> common::VolumeMount {
+    common::VolumeMount {
+        volume: volume.into(),
+        path: path.into(),
+        ..Default::default()
+    }
+}
+
+/// A snapshot of a guest that had volume `cache` mounted at `/cache`,
+/// held by `manager`'s store and restorable by its hypervisor.
+async fn snapshot_with_a_volume(manager: &SandboxManager) {
+    let mut manifest =
+        crate::snapshot::tests::manifest("snap_vol", "sbx_src", "2026-12-01T00:00:00Z");
+    manifest.hypervisor_version = manager.config.firecracker_version.clone();
+    manifest.volumes = vec![crate::snapshot::Mount::from(&volume_mount(
+        "cache", "/cache",
+    ))];
+    manager.storage.snapshots.hold_for_tests(&manifest).await;
+}
+
+async fn create_from(
+    manager: &SandboxManager,
+    snapshot: &str,
+    volumes: Vec<common::VolumeMount>,
+) -> Result<common::Sandbox, Status> {
+    manager
+        .create_from_snapshot(
+            "sbx_new".into(),
+            snapshot.into(),
+            common::Policy {
+                volumes,
+                ..Default::default()
+            },
+            HashMap::new(),
+            "node1".into(),
+            String::new(),
+            String::new(),
+            SavedMemory::default(),
+        )
+        .await
+}
+
+/// A snapshot records the mounts its guest had, and a listing reports them,
+/// so a create from it is placed where they are.
+#[tokio::test]
+async fn a_snapshot_records_the_volumes_its_guest_had() {
+    let manager = manager().await;
+    snapshot_with_a_volume(&manager).await;
+    let manifest = manager
+        .storage
+        .snapshots
+        .manifest_for_restore("snap_vol")
+        .await
+        .unwrap();
+    assert_eq!(manifest.mounts(), [volume_mount("cache", "/cache")]);
+    let listed = manager.storage.snapshots.get("snap_vol").await.unwrap();
+    assert_eq!(listed.volumes, [volume_mount("cache", "/cache")]);
+}
+
+/// A create from a snapshot whose guest had a volume mounted is refused,
+/// naming the volume, when the volume is gone or another sandbox writes
+/// it, and when it names other mounts than the snapshot's.
+#[tokio::test]
+async fn a_create_from_a_snapshot_with_a_volume_is_refused_plainly() {
+    let manager = manager().await;
+    snapshot_with_a_volume(&manager).await;
+
+    let gone = create_from(&manager, "snap_vol", Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(gone.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        gone.message(),
+        "snapshot snap_vol's guest has volume cache mounted at /cache, and there is no volume \
+         cache on this node: it was deleted, or is held by another node"
+    );
+
+    manager.storage.volumes.hold_for_tests("cache", 4).await;
+    manager
+        .storage
+        .volumes
+        .claim("sbx_other", &[volume_mount("cache", "/cache")])
+        .unwrap();
+    let held = create_from(&manager, "snap_vol", Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(held.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        held.message(),
+        "volume cache is already attached writable to sandbox sbx_other"
+    );
+
+    let other = create_from(&manager, "snap_vol", vec![volume_mount("other", "/other")])
+        .await
+        .unwrap_err();
+    assert!(
+        other
+            .message()
+            .starts_with("snapshot snap_vol's guest has volume cache mounted writable at /cache"),
+        "{}",
+        other.message()
+    );
+    assert_eq!(
+        manager.storage.volumes.writer("cache").as_deref(),
+        Some("sbx_other")
+    );
+    assert!(manager.creating.lock().await.is_empty());
+}
+
+/// A create from a snapshot takes the volume its guest had, with or
+/// without naming it, and gives the claim back when the restore fails.
+#[tokio::test]
+async fn a_create_from_a_snapshot_claims_its_volume_and_gives_it_back_on_failure() {
+    let manager = manager().await;
+    snapshot_with_a_volume(&manager).await;
+    manager.storage.volumes.hold_for_tests("cache", 4).await;
+    for asked in [Vec::new(), vec![volume_mount("cache", "/cache")]] {
+        // The test has no VMM, so the restore fails past the claims.
+        let failed = create_from(&manager, "snap_vol", asked).await.unwrap_err();
+        assert!(!failed.message().contains("volume"), "{}", failed.message());
+        assert_eq!(manager.storage.volumes.writer("cache"), None);
+    }
+}
+
+/// A sandbox with `volumes` in its record, in `state`.
+fn sandbox_with_volumes(
+    workdir: std::path::PathBuf,
+    volumes: Vec<common::VolumeMount>,
+    state: common::SandboxState,
+) -> Arc<RunningSandbox> {
+    let sandbox = Arc::new(sandbox_in(workdir));
+    {
+        let mut record = sandbox.base_record.lock().unwrap();
+        record.hypervisor_version = "v1.16.1-burrow.1+0123abcd".into();
+        record.policy = Some(common::Policy {
+            volumes,
+            ..Default::default()
+        });
+    }
+    sandbox
+        .state
+        .store(state as i32, std::sync::atomic::Ordering::Relaxed);
+    sandbox
+}
+
+/// A fork's guest has its source's volumes mounted too, so a running source
+/// writing one is refused before it is paused, and a suspended one's fork
+/// takes the volume under the usual claims.
+#[tokio::test]
+async fn a_fork_mounts_its_sources_volumes_under_the_claims() {
+    let manager = manager().await;
+    manager.storage.volumes.hold_for_tests("cache", 4).await;
+    let workdir = std::env::temp_dir().join(format!(
+        "burrow-fork-volume-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&workdir).unwrap();
+    let fork = |policy: Option<common::Policy>| {
+        manager.fork(
+            "sbx_a",
+            "sbx_child".into(),
+            policy,
+            "node1".into(),
+            String::new(),
+            SavedMemory::default(),
+        )
+    };
+
+    let running = sandbox_with_volumes(
+        workdir.clone(),
+        vec![volume_mount("cache", "/cache")],
+        common::SandboxState::Running,
+    );
+    manager
+        .sandboxes
+        .lock()
+        .await
+        .insert("sbx_a".into(), running);
+    let refused = fork(None).await.unwrap_err();
+    assert_eq!(
+        refused.message(),
+        "sandbox sbx_a has volume cache mounted writable, and its fork's guest has it mounted \
+         too; a writable volume takes one sandbox at a time, so suspend sbx_a and fork it \
+         suspended"
+    );
+
+    let suspended = sandbox_with_volumes(
+        workdir.clone(),
+        vec![volume_mount("cache", "/cache")],
+        common::SandboxState::Suspended,
+    );
+    manager
+        .sandboxes
+        .lock()
+        .await
+        .insert("sbx_a".into(), suspended);
+    let other = fork(Some(common::Policy {
+        volumes: vec![volume_mount("other", "/other")],
+        ..Default::default()
+    }))
+    .await
+    .unwrap_err();
+    assert!(
+        other
+            .message()
+            .starts_with("sandbox sbx_a's guest has volume cache mounted writable at /cache"),
+        "{}",
+        other.message()
+    );
+    manager
+        .storage
+        .volumes
+        .claim("sbx_other", &[volume_mount("cache", "/cache")])
+        .unwrap();
+    let held = fork(None).await.unwrap_err();
+    assert_eq!(
+        held.message(),
+        "volume cache is already attached writable to sandbox sbx_other"
+    );
+    assert!(manager.creating.lock().await.is_empty());
+    let _ = std::fs::remove_dir_all(&workdir);
+}
+
+/// The volumes a guest's state holds keep the drives they were attached
+/// under, after the root disk and the data disks, whether they arrived at
+/// boot or by hotplug, under either hypervisor; a mount a restore adds
+/// arrives after them under an id of its own.
+#[tokio::test]
+async fn a_restore_describes_the_volume_drives_its_state_holds() {
+    let manager = manager().await;
+    let lease = AddressPool::default().warm_lease();
+    let data_disks = [crate::datadisk::DataDisk {
+        serial: "db".into(),
+        bytes: 1 << 30,
+    }];
+    let saved = [
+        volume_mount("cache", "/cache"),
+        common::VolumeMount {
+            path: "/scratch".into(),
+            is_tmpfs: true,
+            ..Default::default()
+        },
+        common::VolumeMount {
+            is_read_only: true,
+            ..volume_mount("dataset", "/data")
+        },
+    ];
+    let restored = crate::volume::restored_mounts(
+        "snapshot snap_vol",
+        &saved,
+        vec![
+            volume_mount("cache", "/cache"),
+            common::VolumeMount {
+                is_read_only: true,
+                ..volume_mount("dataset", "/data")
+            },
+            volume_mount("more", "/more"),
+        ],
+    )
+    .unwrap();
+    for hypervisor in [Hypervisor::Firecracker, Hypervisor::CloudHypervisor] {
+        let spec_of = |volumes: &[common::VolumeMount]| {
+            crate::spec::sandbox(
+                &manager.config,
+                &crate::spec::Guest {
+                    id: "sbx_a",
+                    workdir: Path::new("/nonexistent"),
+                    hypervisor,
+                    guest_os: burrow_vmm::Guest::LINUX_DISK,
+                    root: crate::spec::Root {
+                        partuuid: "f0a5ad09-8f2d-4c9b-9f5b-0d7a5e6b1c2d",
+                        fstype: "ext4",
+                        is_agent_delivered: true,
+                        data_disks: &data_disks,
+                    },
+                    lease: &lease,
+                    tap: "tap0",
+                },
+                &crate::spec::Sandbox {
+                    resources: &Default::default(),
+                    volumes,
+                    systemd: None,
+                    is_console_verbose: false,
+                    is_tpm: false,
+                    display: None,
+                    bandwidth: Default::default(),
+                    disk_io: Default::default(),
+                },
+            )
+        };
+        let drives = |spec: &MachineSpec| -> Vec<(String, String, bool)> {
+            spec.devices
+                .drives
+                .iter()
+                .map(|drive| (drive.id.clone(), drive.path.clone(), drive.is_read_only))
+                .collect()
+        };
+        let booted = spec_of(&saved);
+        let mut hotplugged = spec_of(&[]);
+        storage::describe_volumes(&mut hotplugged, &saved, burrow_vmm::Guest::LINUX_DISK);
+        assert_eq!(drives(&hotplugged), drives(&booted), "{hypervisor}");
+        assert_eq!(
+            drives(&booted),
+            [
+                ("rootfs".into(), crate::rootdisk::ROOT_DISK.into(), false),
+                ("db".into(), "data1.disk".into(), false),
+                ("volume0".into(), volume_image(0), false),
+                ("volume1".into(), volume_image(1), true),
+            ],
+            "{hypervisor}"
+        );
+        let restore = spec_of(&restored);
+        assert_eq!(drives(&restore)[..4], drives(&booted)[..], "{hypervisor}");
+        let added: Vec<String> = crate::volume::block_mounts(&restored)
+            .skip(2)
+            .map(|(index, mount)| {
+                crate::volume::drive(index, mount, burrow_vmm::Guest::LINUX_DISK).id
+            })
+            .collect();
+        assert_eq!(added, ["volume2"], "{hypervisor}");
+        assert_eq!(drives(&restore)[4].0, "volume2", "{hypervisor}");
+    }
+    let told = crate::volume::agent_mounts(&restored, burrow_vmm::Guest::LINUX_DISK, 1);
+    let devices: Vec<&str> = told.iter().map(|mount| mount.device.as_str()).collect();
+    assert_eq!(devices, ["/dev/vdc", "/dev/vdd", "/dev/vde"]);
+}

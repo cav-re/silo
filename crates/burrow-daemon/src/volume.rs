@@ -288,6 +288,29 @@ impl VolumeStore {
             .map_err(|err| Status::internal(format!("writing volume metadata: {err}")))
     }
 
+    /// Holds a volume of `size_mib` with an empty image, as one never
+    /// mounted has.
+    #[cfg(test)]
+    pub(crate) async fn hold_for_tests(&self, name: &str, size_mib: u64) {
+        tokio::fs::create_dir_all(self.dir(name)).await.unwrap();
+        tokio::fs::File::create(self.image(name))
+            .await
+            .unwrap()
+            .set_len(size_mib << 20)
+            .await
+            .unwrap();
+        self.write_meta(&Meta {
+            name: name.to_string(),
+            size_mib,
+            created_at_ms: 0,
+            labels: HashMap::new(),
+            guest_os: String::new(),
+            is_lost: false,
+        })
+        .await
+        .unwrap();
+    }
+
     pub async fn meta(&self, name: &str) -> Result<Meta, Status> {
         validate_name(name)?;
         let bytes = tokio::fs::read(self.dir(name).join(META))
@@ -1359,6 +1382,71 @@ pub fn drive_id(index: usize, guest_os: burrow_vmm::Guest) -> String {
     }
 }
 
+/// The drive a block mount is attached as.
+pub fn drive(
+    index: usize,
+    mount: &common::VolumeMount,
+    guest_os: burrow_vmm::Guest,
+) -> burrow_vmm::DriveSpec {
+    burrow_vmm::DriveSpec {
+        id: drive_id(index, guest_os),
+        path: crate::sandbox::volume_image(index),
+        is_root: false,
+        is_read_only: mount.is_read_only,
+        partuuid: None,
+    }
+}
+
+/// The mounts of a sandbox restored from saved state, `source`'s, whose
+/// guest had `saved` when the state was saved.
+///
+/// The state holds the saved volumes' drives, read-only or writable as they
+/// were, and the guest may have them mounted, so they come back as the same
+/// volumes at the same drives: the first block mounts of `asked` are
+/// `saved`'s, at the same paths, as writable and in the same order, and
+/// further ones follow. With nothing asked, the restore takes `saved`.
+#[allow(clippy::result_large_err)]
+pub fn restored_mounts(
+    source: &str,
+    saved: &[common::VolumeMount],
+    asked: Vec<common::VolumeMount>,
+) -> Result<Vec<common::VolumeMount>, Status> {
+    if asked.is_empty() {
+        return Ok(saved.to_vec());
+    }
+    let mut asked = asked;
+    for mount in &mut asked {
+        mount.generation = 0;
+    }
+    let mut blocks = asked.iter_mut().filter(|mount| !mount.is_tmpfs);
+    for (_, kept) in block_mounts(saved) {
+        match blocks.next() {
+            Some(mount)
+                if mount.volume == kept.volume
+                    && mount.path == kept.path
+                    && mount.is_read_only == kept.is_read_only =>
+            {
+                mount.generation = kept.generation;
+            }
+            _ => {
+                return Err(Status::failed_precondition(format!(
+                    "{source}'s guest has volume {} mounted {} at {}, and its saved state holds \
+                     the volume's drive; mount the same volumes at the same paths, the same way \
+                     and before any other, or name no mounts to take {source}'s",
+                    kept.volume,
+                    if kept.is_read_only {
+                        "read-only"
+                    } else {
+                        "writable"
+                    },
+                    kept.path
+                )));
+            }
+        }
+    }
+    Ok(asked)
+}
+
 /// What the guest is told: devices rather than volume names, since the name is
 /// a host-side handle and the guest only has the block device. A macOS or
 /// Windows guest is told the disk's identifier instead, since it names disks
@@ -1519,6 +1607,78 @@ mod tests {
         assert_eq!(meta.len(), 64 << 20);
         assert!(meta.blocks() * 512 < 1 << 20);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A restore takes its state's mounts when none are named, and otherwise
+    /// needs them first, as they were, with new ones after them.
+    #[test]
+    fn a_restore_mounts_the_volumes_its_state_holds_first() {
+        let mut reader = mount("dataset", "/data", true);
+        reader.generation = 7;
+        let saved = [
+            mount("cache", "/cache", false),
+            tmpfs("/scratch", 0, ""),
+            reader,
+        ];
+        assert_eq!(
+            restored_mounts("snapshot snap_a", &saved, Vec::new()).unwrap(),
+            saved
+        );
+
+        let mut asked = vec![
+            mount("cache", "/cache", false),
+            mount("dataset", "/data", true),
+            mount("more", "/more", false),
+        ];
+        asked[2].generation = 9;
+        let restored = restored_mounts("snapshot snap_a", &saved, asked).unwrap();
+        let blocks: Vec<(usize, &str, u64)> = block_mounts(&restored)
+            .map(|(index, mount)| (index, mount.volume.as_str(), mount.generation))
+            .collect();
+        assert_eq!(blocks, [(0, "cache", 0), (1, "dataset", 7), (2, "more", 0)]);
+
+        for asked in [
+            vec![mount("more", "/more", false)],
+            vec![
+                mount("dataset", "/data", true),
+                mount("cache", "/cache", false),
+            ],
+            vec![
+                mount("cache", "/elsewhere", false),
+                mount("dataset", "/data", true),
+            ],
+            vec![
+                mount("cache", "/cache", true),
+                mount("dataset", "/data", true),
+            ],
+            vec![mount("cache", "/cache", false)],
+        ] {
+            let refused = restored_mounts("snapshot snap_a", &saved, asked).unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+            assert!(
+                refused
+                    .message()
+                    .starts_with("snapshot snap_a's guest has volume "),
+                "{}",
+                refused.message()
+            );
+        }
+        let refused = restored_mounts(
+            "snapshot snap_a",
+            &saved,
+            vec![
+                mount("cache", "/cache", true),
+                mount("dataset", "/data", true),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            refused
+                .message()
+                .starts_with("snapshot snap_a's guest has volume cache mounted writable at /cache"),
+            "{}",
+            refused.message()
+        );
     }
 
     /// A tmpfs takes no drive, so the volumes around it keep the devices they

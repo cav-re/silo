@@ -522,11 +522,21 @@ impl ApiService {
                 limits.cpus,
                 limits.reserved_cpus,
             );
-            let mounts = req
-                .policy
-                .as_ref()
-                .map(|p| p.volumes.clone())
-                .unwrap_or_default();
+            // With none named, the node mounts the snapshot's own, whose
+            // drives its saved state holds.
+            let mounts = match req.policy.as_ref().map(|p| p.volumes.clone()) {
+                Some(asked) if !asked.is_empty() => asked,
+                _ => snapshot.volumes.clone(),
+            };
+            for mount in snapshot.volumes.iter().filter(|mount| !mount.is_tmpfs) {
+                if self.volume(&mount.volume).await.is_none() {
+                    return Err(Status::failed_precondition(format!(
+                        "snapshot {}'s guest has volume {} mounted at {}, and there is no volume \
+                         {}: it was deleted, so nothing can restore the snapshot",
+                        snapshot.id, mount.volume, mount.path, mount.volume
+                    )));
+                }
+            }
             self.require_volume_lessee(&mounts, &lessee).await?;
             if let Some(node) = self.node_for_volumes(&mounts).await?
                 && node != node_id

@@ -169,6 +169,55 @@ pub struct Manifest {
     /// guest's, whose saved state restores only on the Mac that wrote it. A
     /// sandbox made from it boots cold.
     pub is_disk_only: bool,
+    /// The mounts its guest had, whose drives its saved state holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<Mount>,
+}
+
+/// A mount a snapshot's guest had; see [`common::VolumeMount`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mount {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub volume: String,
+    pub path: String,
+    #[serde(default)]
+    pub is_read_only: bool,
+    #[serde(default)]
+    pub is_tmpfs: bool,
+    #[serde(default)]
+    pub size_mib: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+    #[serde(default)]
+    pub generation: u64,
+}
+
+impl From<&common::VolumeMount> for Mount {
+    fn from(mount: &common::VolumeMount) -> Self {
+        Self {
+            volume: mount.volume.clone(),
+            path: mount.path.clone(),
+            is_read_only: mount.is_read_only,
+            is_tmpfs: mount.is_tmpfs,
+            size_mib: mount.size_mib,
+            mode: mount.mode.clone(),
+            generation: mount.generation,
+        }
+    }
+}
+
+impl From<&Mount> for common::VolumeMount {
+    fn from(mount: &Mount) -> Self {
+        Self {
+            volume: mount.volume.clone(),
+            path: mount.path.clone(),
+            is_read_only: mount.is_read_only,
+            is_tmpfs: mount.is_tmpfs,
+            size_mib: mount.size_mib,
+            mode: mount.mode.clone(),
+            generation: mount.generation,
+        }
+    }
 }
 
 impl Manifest {
@@ -232,6 +281,11 @@ impl Manifest {
         }
     }
 
+    /// The mounts its guest had.
+    pub fn mounts(&self) -> Vec<common::VolumeMount> {
+        self.volumes.iter().map(common::VolumeMount::from).collect()
+    }
+
     fn to_proto(&self) -> common::Snapshot {
         common::Snapshot {
             id: self.id.clone(),
@@ -253,6 +307,7 @@ impl Manifest {
                 .hypervisor()
                 .map_or_else(|_| self.hypervisor.clone(), |h| h.to_string()),
             inspection_root_digest: burrow_common::build::prefixed(&self.inspection_root),
+            volumes: self.mounts(),
         }
     }
 }
@@ -441,6 +496,8 @@ pub struct Staged {
     pub is_disk_only: bool,
     /// What the guest's saved memory records of its CPU.
     pub cpu: crate::cpuid::Cpu,
+    /// See [`Manifest::volumes`].
+    pub volumes: Vec<common::VolumeMount>,
 }
 
 impl SnapshotStore {
@@ -595,6 +652,7 @@ impl SnapshotStore {
             data_digests: Vec::new(),
             inspection_root: burrow_common::build::key_form(&staged.inspection_root).to_string(),
             is_disk_only: staged.is_disk_only,
+            volumes: staged.volumes.iter().map(Mount::from).collect(),
         };
         write_manifest(&dir, &manifest).await?;
         // Every file on the disk, then the directory, before the rename that
@@ -1882,6 +1940,7 @@ pub(crate) mod tests {
             data_digests: Vec::new(),
             inspection_root: String::new(),
             is_disk_only: false,
+            volumes: Vec::new(),
         }
     }
 
@@ -2349,6 +2408,7 @@ pub(crate) mod tests {
             inspection_root: String::new(),
             is_disk_only: true,
             cpu: Default::default(),
+            volumes: Vec::new(),
         };
         taken.publish(&id, staged, 0).await.unwrap();
         let taken = SnapshotStore::new(
@@ -2466,6 +2526,7 @@ pub(crate) mod tests {
             inspection_root: String::new(),
             is_disk_only: false,
             cpu: Default::default(),
+            volumes: Vec::new(),
         };
         store.publish(&id, staged, 0).await.unwrap();
 

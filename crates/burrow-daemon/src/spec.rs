@@ -99,13 +99,9 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
     // After the sandbox's own disks, so the guest devices follow them and
     // match what the handshake tells the agent to mount.
     for (index, mount) in crate::volume::block_mounts(sandbox.volumes) {
-        spec.devices.drives.push(DriveSpec {
-            id: crate::volume::drive_id(index, guest_os),
-            path: crate::sandbox::volume_image(index),
-            is_root: false,
-            is_read_only: mount.is_read_only,
-            partuuid: None,
-        });
+        spec.devices
+            .drives
+            .push(crate::volume::drive(index, mount, guest_os));
     }
     spec.is_nested_virt_enabled = resources.is_nested_virt_enabled;
     boot(
