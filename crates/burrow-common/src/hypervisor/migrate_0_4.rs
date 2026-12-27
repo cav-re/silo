@@ -1,18 +1,17 @@
-//! The upgrade bridge from VMM versions that name no snapshot format,
-//! deleted in 0.6.0.
+//! The upgrade bridge from the VMM versions of 0.4, which name no snapshot
+//! format, deleted in 0.6.0.
 //!
-//! The fork builds the node image pinned before versions named a format,
-//! Firecracker v1.16.2-cav.7 and Cloud Hypervisor v54.1-cav.14, write the
-//! first format of each fork. Cloud Hypervisor's next builds write the same
-//! format. Firecracker's write format 2 and also read format 1 for one
-//! release, so a snapshot of v1.16.2-cav.7 is read as format 2.
+//! 0.4's Firecracker and Cloud Hypervisor write the first format of each
+//! fork. Cloud Hypervisor's later builds write the same format. Firecracker's
+//! write format 2 and also read format 1 for one release, so a snapshot of
+//! 0.4's Firecracker is read as format 2.
 
 use std::borrow::Cow;
 
-/// What those builds report, and the format their snapshots restore under.
+/// What 0.4's builds report, and the format their snapshots restore under.
 const PUBLISHED: [(&str, u32); 2] = [
-    ("v1.16.2-burrow.7+9453d60f", 2),
-    ("v54.1.0-burrow.14+6d5cd735", 1),
+    ("v1.16.2-burrow.2+d01c41fd", 2),
+    ("v54.1.0-burrow.9+8850a314", 1),
 ];
 
 /// `version` with the format its snapshots restore under, before any
@@ -33,24 +32,49 @@ mod tests {
     use super::super::restores_under;
 
     #[test]
-    fn the_builds_before_formats_restore_under_the_formats_that_read_them() {
-        let ch = "v54.1.0-burrow.14+6d5cd735";
+    fn the_builds_of_0_4_restore_under_the_formats_that_read_them() {
+        let ch = "v54.1.0-burrow.9+8850a314";
         assert!(restores_under(ch, ch));
-        assert!(restores_under(ch, "v54.2.0-burrow.37+0123abcd.snapshot.1"));
-        assert!(!restores_under(ch, "v54.2.0-burrow.38+0123abcd.snapshot.2"));
-        let fc = "v1.16.2-burrow.7+9453d60f.mmio";
-        assert!(restores_under(
-            fc,
-            "v1.16.2-burrow.21+0123abcd.snapshot.2.mmio"
-        ));
-        assert!(!restores_under(fc, "v1.16.2-burrow.21+0123abcd.snapshot.2"));
+        assert!(restores_under(ch, "v54.2.0-burrow.38+08f15394.snapshot.1"));
+        assert!(!restores_under(ch, "v54.2.0-burrow.39+0123abcd.snapshot.2"));
+        for fc in ["v1.16.2-burrow.2+d01c41fd", "v1.16.2-burrow.2+d01c41fd.mmio"] {
+            let transport = fc.strip_prefix("v1.16.2-burrow.2+d01c41fd").unwrap();
+            assert!(restores_under(
+                fc,
+                &format!("v1.16.2-burrow.23+0123abcd.snapshot.2{transport}")
+            ));
+            assert!(!restores_under(
+                fc,
+                &format!("v1.16.2-burrow.24+0123abcd.snapshot.3{transport}")
+            ));
+        }
         assert!(!restores_under(
-            fc,
-            "v1.16.2-burrow.22+0123abcd.snapshot.3.mmio"
+            "v1.16.2-burrow.2+d01c41fd.mmio",
+            "v1.16.2-burrow.23+0123abcd.snapshot.2"
         ));
         assert!(!restores_under(
-            "v1.16.2-burrow.6+0123abcd",
-            "v1.16.2-burrow.21+0123abcd.snapshot.2"
+            "v1.16.2-burrow.2+d01c41fd",
+            "v1.16.2-burrow.23+0123abcd.snapshot.2.mmio"
         ));
+    }
+
+    #[test]
+    fn unreleased_builds_without_a_format_restore_under_no_other() {
+        for (written, running) in [
+            (
+                "v1.16.2-burrow.7+9453d60f",
+                "v1.16.2-burrow.23+0123abcd.snapshot.2",
+            ),
+            (
+                "v54.1.0-burrow.14+6d5cd735",
+                "v54.2.0-burrow.38+08f15394.snapshot.1",
+            ),
+            (
+                "v1.16.2-burrow.6+0123abcd",
+                "v1.16.2-burrow.23+0123abcd.snapshot.2",
+            ),
+        ] {
+            assert!(!restores_under(written, running));
+        }
     }
 }
