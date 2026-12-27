@@ -32,6 +32,8 @@
 
 #![allow(clippy::result_large_err)]
 
+mod migrate_0_4;
+
 use std::path::{Path, PathBuf};
 
 use std::collections::HashMap;
@@ -1737,9 +1739,12 @@ pub(crate) fn is_unmigrated_0_3(dir: &Path) -> bool {
 
 /// A manifest of this build's format, or `None` for another build's.
 pub(crate) fn parse_manifest(bytes: &[u8]) -> serde_json::Result<Option<Manifest>> {
-    let manifest: serde_json::Value = serde_json::from_slice(bytes)?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(bytes)?;
     match manifest["format"].as_u64() == Some(MANIFEST_FORMAT.into()) {
-        true => serde_json::from_value(manifest).map(Some),
+        true => {
+            migrate_0_4::fill(&mut manifest);
+            serde_json::from_value(manifest).map(Some)
+        }
         false => Ok(None),
     }
 }
