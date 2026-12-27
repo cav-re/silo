@@ -148,7 +148,15 @@ impl SandboxManager {
         };
         if let Some(hypervisor) = Hypervisor::from_record(&stored.hypervisor) {
             self.reown(&row.id, hypervisor, block, lease.index).await;
-            let workdir = self.config.sandbox_dir(&row.id, hypervisor);
+            // A sandbox 0.4 ran unjailed still has its files under
+            // `sandboxes/`, which recovery moves into its jail with the mark.
+            let mut workdir = self.config.sandbox_dir(&row.id, hypervisor);
+            let unjailed = self.config.data_dir.join("sandboxes").join(&row.id);
+            if !tokio::fs::try_exists(&workdir).await.unwrap_or(true)
+                && tokio::fs::try_exists(&unjailed).await.unwrap_or(false)
+            {
+                workdir = unjailed;
+            }
             if let Err(err) = tokio::fs::write(workdir.join(READDRESSED), b"").await {
                 tracing::warn!(sandbox = row.id, %err, "could not mark the sandbox re-addressed");
             }
@@ -609,6 +617,51 @@ mod tests {
             manager.store.list_sandboxes().await.unwrap()[0].lease_index,
             1
         );
+        tokio::fs::remove_dir_all(&data_dir).await.ok();
+    }
+
+    /// A sandbox whose VMM 0.4 ran unjailed is marked re-addressed in the
+    /// files it left under `sandboxes/`, and keeps the mark in its jail, so
+    /// that its resumed guest is told its new address.
+    #[tokio::test]
+    async fn a_sandbox_0_4_ran_unjailed_keeps_its_readdressed_mark_in_its_jail() {
+        use super::super::tests::{recovering, row};
+        let id = "ghost-unjailed-0-4";
+        let (mut manager, data_dir) = recovering("unjailed-0-4").await;
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&data_dir).unwrap());
+        manager.config_mut().jail = super::super::JailConfig {
+            jailer: data_dir.join("jailer"),
+            layout: burrow_vmm::JailLayout {
+                chroot_base: data_dir.join("jail"),
+            },
+            uids: burrow_vmm::UidRange {
+                base: uid.saturating_sub(1),
+                count: burrow_net::ipam::MAX_ADDRESSES,
+            },
+        };
+        let unjailed = data_dir.join("sandboxes").join(id);
+        std::fs::create_dir_all(&unjailed).unwrap();
+        let layout = Hypervisor::Firecracker.layout();
+        for file in [layout.state, crate::rootdisk::ROOT_DISK] {
+            std::fs::write(unjailed.join(file), b"kept").unwrap();
+        }
+        let mut leased = row(id, common::SandboxState::Suspended, (1 << 31) + 3);
+        leased.tap = "bt3".into();
+        let record = common::Sandbox {
+            id: id.into(),
+            hypervisor: Hypervisor::Firecracker.as_str().into(),
+            guest_ip: "10.99.0.6".into(),
+            ..Default::default()
+        };
+        leased.record = prost::Message::encode_to_vec(&record);
+        manager.store.put_sandbox(&leased).await.unwrap();
+
+        manager.recover().await;
+        manager.readdress_0_4().await;
+        let workdir = manager.config.sandbox_dir(id, Hypervisor::Firecracker);
+        assert!(workdir.join(layout.state).exists());
+        assert!(workdir.join(READDRESSED).exists());
         tokio::fs::remove_dir_all(&data_dir).await.ok();
     }
 
