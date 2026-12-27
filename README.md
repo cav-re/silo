@@ -4,7 +4,7 @@ The zero-trust fast microVM sandboxes for untrusted code on your own hardware.
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/cav-re/silo?display_name=tag)](https://github.com/cav-re/silo/releases)
-[![TypeScript SDK](https://img.shields.io/npm/v/%40pixec%2Fburrow?label=npm&cacheSeconds=3600)](https://www.npmjs.com/package/@pixec/burrow)
+[![TypeScript SDK](https://img.shields.io/npm/v/%40cav-re%2Fsilo-sdk?label=npm&cacheSeconds=3600)](https://www.npmjs.com/package/@cav-re/silo-sdk)
 [![Python SDK](https://img.shields.io/pypi/v/pixec-burrow?label=pypi&cacheSeconds=3600)](https://pypi.org/project/pixec-burrow/)
 
 ## Sponsors

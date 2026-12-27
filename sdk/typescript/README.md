@@ -1,20 +1,20 @@
-# @pixec/burrow
+# @cav-re/silo-sdk
 
 The TypeScript SDK for [Cav Silo](https://cav.re/introduction/): zero-trust fast microVM sandboxes for untrusted code on your own hardware.
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![npm](https://img.shields.io/npm/v/%40pixec%2Fburrow?label=npm&cacheSeconds=3600)](https://www.npmjs.com/package/@pixec/burrow)
+[![npm](https://img.shields.io/npm/v/%40cav-re%2Fsilo-sdk?label=npm&cacheSeconds=3600)](https://www.npmjs.com/package/@cav-re/silo-sdk)
 
 ## Install
 
 ```sh
-npm install @pixec/burrow
+npm install @cav-re/silo-sdk
 ```
 
 Node 18 or newer.
 
 ```ts
-import { Sandbox } from "@pixec/burrow";
+import { Sandbox } from "@cav-re/silo-sdk";
 
 await using sandbox = await Sandbox.create({ template: "python" });
 const { stdout } = await sandbox.execFile("echo", ["hello"]);
