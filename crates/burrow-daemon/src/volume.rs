@@ -77,6 +77,14 @@ pub struct Meta {
     pub is_lost: bool,
 }
 
+/// The owner and mode a volume image had before a jail was given it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Owner {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
 /// Who currently holds one volume.
 ///
 /// Readers and a writer are mutually exclusive, so only one of the two is ever
@@ -93,7 +101,7 @@ struct Claim {
     /// it, so that chown lands on storage every future sandbox will mount. It
     /// is put back the moment the claim goes, which makes the grant last
     /// exactly as long as the mount: see [`VolumeStore::remember_owner`].
-    restore_owner: Option<(u32, u32)>,
+    restore_owner: Option<Owner>,
     /// Readers attached over a journal nobody could replay, because a
     /// suspended writer still has the filesystem mounted. Replaying under
     /// them would move the disk beneath their caches, so it waits for them to
@@ -528,7 +536,11 @@ impl VolumeStore {
         let Ok(meta) = tokio::fs::metadata(self.image(volume)).await else {
             return;
         };
-        let owner = (meta.uid(), meta.gid());
+        let owner = Owner {
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode() & 0o7777,
+        };
         let mut claims = self.claims.lock().unwrap();
         if let Some(claim) = claims.get_mut(volume) {
             // Only the first writer of a claim records one; a resume re-taking
@@ -585,7 +597,7 @@ impl VolumeStore {
 
     /// Forgets the claims nobody holds, naming the images whose ownership has
     /// to travel back with them.
-    fn drop_free(claims: &mut HashMap<String, Claim>) -> Vec<(String, (u32, u32))> {
+    fn drop_free(claims: &mut HashMap<String, Claim>) -> Vec<(String, Owner)> {
         let mut restore = Vec::new();
         claims.retain(|name, claim| {
             if !claim.is_free() {
@@ -605,10 +617,16 @@ impl VolumeStore {
     /// as one uid, so an image left owned by it is host-level writable by every
     /// other sandbox on the node for as long as the volume exists, whether or
     /// not they were ever allowed to mount it.
-    fn restore_owners(&self, restore: Vec<(String, (u32, u32))>) {
-        for (name, (uid, gid)) in restore {
+    fn restore_owners(&self, restore: Vec<(String, Owner)>) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (name, owner) in restore {
             let image = self.image(&name);
-            if let Err(err) = std::os::unix::fs::chown(&image, Some(uid), Some(gid)) {
+            let put_back = std::os::unix::fs::chown(&image, Some(owner.uid), Some(owner.gid))
+                .and_then(|()| {
+                    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(owner.mode))
+                });
+            if let Err(err) = put_back {
                 tracing::warn!(
                     volume = name,
                     %err,
@@ -1748,6 +1766,30 @@ mod tests {
         store.release_all("sbx_c");
         store.release_all("sbx_d");
         assert!(store.claim("sbx_b", &writable).is_ok());
+    }
+
+    /// A writable mount's release puts back the mode as well as the owner,
+    /// so a read-only mount after it can still open the image.
+    #[tokio::test]
+    async fn a_release_puts_back_the_mode_a_writer_changed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = VolumeStore::new(dir.path());
+        let image = store.image("cache");
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        std::fs::write(&image, b"").unwrap();
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        store
+            .claim("sbx_a", &[mount("cache", "/data", false)])
+            .unwrap();
+        store.remember_owner("cache").await;
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o600)).unwrap();
+        store.release_all("sbx_a");
+
+        let mode = std::fs::metadata(&image).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
     }
 
     /// A sandbox that cannot have every volume it asked for takes none, so it
